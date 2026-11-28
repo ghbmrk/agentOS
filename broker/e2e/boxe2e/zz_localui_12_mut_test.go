@@ -227,10 +227,17 @@ func TestLocalUI12PlugModemGivesTheSlave(t *testing.T) {
 		t.Skip("no /dev/ptmx")
 	}
 	if os.Getuid() != 0 {
+		before := ptyFds(t)
 		m, err := plugModem(modem.NewCarrier(), os.Getuid()+1)
 		if err == nil {
 			m.Close()
 			t.Fatal("plugged with a slave given to another user")
+		}
+		if !errors.Is(err, unix.EPERM) {
+			t.Fatalf("slave given to another user: %v, want the chown's EPERM", err)
+		}
+		if after := ptyFds(t); after > before {
+			t.Fatalf("a refused plug left %d pty descriptors open", after-before)
 		}
 		return
 	}
@@ -247,6 +254,22 @@ func TestLocalUI12PlugModemGivesTheSlave(t *testing.T) {
 	if st.Uid != uid || st.Mode&0o777 != 0o600 {
 		t.Fatalf("slave owner %d mode %o", st.Uid, st.Mode&0o777)
 	}
+}
+
+// ptyFds counts this process's descriptors on /dev/ptmx or a /dev/pts
+// slave.
+func ptyFds(t *testing.T) int {
+	es, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range es {
+		if l, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && (l == "/dev/ptmx" || strings.HasPrefix(l, "/dev/pts/")) {
+			n++
+		}
+	}
+	return n
 }
 
 // Close closes the held slave as well as the master.
@@ -322,6 +345,14 @@ func TestLocalUI12PlugModemUnderAnFdLimit(t *testing.T) {
 	if _, err := os.Stat("/dev/ptmx"); err != nil {
 		t.Skip("no /dev/ptmx")
 	}
+	// One plug in this process too, so its coverage names this test for
+	// the lines the children's limits reach (mutgate picks a line's tests
+	// by the coverage of each test run alone).
+	m, err := plugModem(modem.NewCarrier(), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
 	// once is one child's result at k; a child stopped at its minute, or
 	// killed by the runtime's throw when its poller started inside the
 	// limit, reads "no result". The child gets no -test.timeout: its timer
