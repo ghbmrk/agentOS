@@ -24,6 +24,7 @@ import (
 // mutgate reads as order-dependent, so a new top-level test changes the run
 // list and makes every localui test a changed test (#6000).
 func recoveryEdges(t *testing.T) {
+	localui2Kills(t)
 	t.Run("CancelWipesWhatItHeld", cancelWipesWhatItHeld)
 	t.Run("CallsReleaseTheirContexts", callsReleaseTheirContexts)
 	t.Run("FactorUnreadableForm", factorUnreadableForm)
