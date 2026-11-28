@@ -91,7 +91,7 @@ func TestEachEraseSeedWalksItsPinnedPath(t *testing.T) {
 	for seed := range want {
 		h := sha256.New()
 		for at := 0; ; at++ {
-			r, err := sim.RunErase(uint64(seed), at)
+			r, err := sim.RunErase(uint64(seed), at, sim.MutantNone)
 			if err != nil {
 				t.Fatalf("seed %d crash at write %d: %v", seed, at, err)
 			}
