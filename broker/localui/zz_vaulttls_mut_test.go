@@ -74,7 +74,7 @@ func unlockClientWire(t *testing.T) {
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/status":
-			w.Write([]byte(`{"state":"locked"}`))
+			w.Write([]byte(`{"state":"pending","expires":"2099-01-02T03:04:05Z"}`))
 		case "/unlock":
 			w.Write([]byte(`{"state":"pending","ticket":"tkt"}`))
 		case "/unlock-pin":
@@ -86,7 +86,7 @@ func unlockClientWire(t *testing.T) {
 	}
 	u := unixVault(t, reply, nil)
 	ctx := context.Background()
-	if st, err := u.Status(ctx); err != nil || st.State != "locked" {
+	if st, err := u.Status(ctx); err != nil || st.State != "pending" || !st.Expires.Equal(time.Date(2099, 1, 2, 3, 4, 5, 0, time.UTC)) {
 		t.Fatalf("status %+v, %v", st, err)
 	}
 	if _, tk, err := u.Unlock(ctx, "words"); err != nil || tk != "tkt" {
@@ -109,6 +109,13 @@ func unlockClientWire(t *testing.T) {
 	var none context.Context
 	if _, err := u.Status(none); err == nil {
 		t.Error("a nil context made a request")
+	}
+	// An unlock reply without a ticket is an error.
+	bare := unixVault(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"state":"pending"}`))
+	}, nil)
+	if _, _, err := bare.Unlock(ctx, "words"); err == nil {
+		t.Error("an unlock with no ticket succeeded")
 	}
 	gone := NewUnlockClient(filepath.Join(t.TempDir(), "none.sock"))
 	if _, err := gone.Status(ctx); err == nil {
@@ -204,8 +211,8 @@ func vaultPassphraseFormBounds(t *testing.T) {
 	// A form post is read to 16 KiB at most: a longer one is not read.
 	pad := url.Values{"step": {"pin"}, "pin": {"0000"}, "pad": {strings.Repeat("a", 20<<10)}}
 	w := vaultDo(r, "10.42.0.60:1", "POST", []byte(pad.Encode()), "application/x-www-form-urlencoded", nil)
-	if len(fv.pins) != 0 || w.Code != http.StatusOK {
-		t.Errorf("an oversized form was read: %v", fv.pins)
+	if len(fv.pins) != 0 || w.Code != http.StatusOK || strings.Count(w.Body.String(), "<!doctype html>") != 1 {
+		t.Errorf("an oversized form was read: %v\n%.300s", fv.pins, w.Body)
 	}
 	// A multipart post with no boundary is refused, not read.
 	w = vaultDo(r, "10.42.0.61:1", "POST", []byte("x"), "multipart/form-data", nil)
