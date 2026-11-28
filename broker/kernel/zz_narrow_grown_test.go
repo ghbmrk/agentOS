@@ -151,7 +151,11 @@ func TestNarrowingNeverRaisesWorth(t *testing.T) {
 			vs = verbs[:1]
 		}
 		root := key.Issue(r.owner.pass, key.Root{Clerk: "mail", Verbs: vs, Serial: "g"})
-		ck, err := key.ClerkKey(root, r.owner.pass, r.holder.pub, 0, int64(1+rng.IntN(1<<20)))
+		var cav []key.Caveat // half the clerk keys keep only some of the root's verbs
+		if sub := slices.DeleteFunc(slices.Clone(vs), func(key.Verb) bool { return rng.IntN(2) == 0 }); len(sub) > 0 && rng.IntN(2) == 0 {
+			cav = append(cav, key.LimitVerbs(sub...))
+		}
+		ck, err := key.ClerkKey(root, r.owner.pass, r.holder.pub, 0, int64(1+rng.IntN(1<<20)), cav...)
 		must(t, err)
 		must(t, r.issue(0, root, ck))
 		keys := []key.Key{root, ck, {Root: r.ck.Root}, r.ck}
@@ -311,4 +315,30 @@ func TestCallsNarrowsFirstAndSkipsRevoked(t *testing.T) {
 	}
 	r.replays()
 	r2.replays()
+}
+
+// A broken log logs no declaration and no narrowing, and says so: the
+// error reaches the caller of DeclareReach and of Calls (KRN-5).
+func TestABrokenLogRefusesTheNarrowing(t *testing.T) {
+	broken := func(r *rig) {
+		r.anchor.down = true // a widening the anchor never confirms breaks the log
+		if err := r.issue(2, key.Issue(r.owner.pass, key.Root{Clerk: "mail", Verbs: []key.Verb{key.Draft}, Serial: "b"})); err == nil {
+			t.Fatal("an unconfirmed grant must report it")
+		}
+	}
+	r := newRig(t)
+	must(t, r.k.OpenTask(1, "t1", 0))
+	broken(r)
+	if err := r.k.DeclareReach(3, bankReset()); err == nil {
+		t.Fatal("a declaration on a broken log reported nothing")
+	}
+	if _, err := r.k.Calls(1 + kernel.TaskTimeout + 1); err == nil {
+		t.Fatal("a task end due on a broken log reported nothing")
+	}
+	r = newRig(t)
+	must(t, kernel.Emit(r.k, 1, kernel.TDeclReach, bankReset())) // the declaration alone
+	broken(r)
+	if _, err := r.k.Calls(3); err == nil || len(narrowed(t, r)) != 0 {
+		t.Fatalf("a narrowing on a broken log: %v, logged %d", err, len(narrowed(t, r)))
+	}
 }
