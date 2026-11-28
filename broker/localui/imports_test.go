@@ -55,4 +55,5 @@ func TestThePageLinksNoPageAuthority(t *testing.T) {
 			}
 		}
 	}
+	localui5Kills(t) // MUT-kill-localui-5 (#6769): subtests, so mutgate's targets stay theirs
 }
