@@ -26,6 +26,7 @@ import (
 // every localui test a changed test.
 func localui6Kills(t *testing.T) {
 	t.Run("LostTextNamesEachRefusal", lostTextNamesEachRefusal)
+	t.Run("RecoveryTextNamesTheLastRefusals", recoveryTextNamesTheLastRefusals)
 	t.Run("LostWithdrawAndRestartRefusals", lostWithdrawAndRestartRefusals)
 	t.Run("LostTapPageMethodAndHeaders", lostTapPageMethodAndHeaders)
 	t.Run("LostCardPageNoSession", lostCardPageNoSession)
@@ -107,6 +108,22 @@ func lostTextNamesEachRefusal(t *testing.T) {
 	err := fmt.Errorf("display: %w", card.ErrNoAuthority)
 	if got := r.srv.lostCardText(context.Background(), "", err); got != firstboot.ErrNoAuthority.Error() || got == lostText(err) {
 		t.Errorf("no authority: %q", got)
+	}
+}
+
+// lostText falls back to recoveryText, which these subtests reach, so its
+// last three refusals have their own lines, not the default
+// (recovery.go:225, :227, :229).
+func recoveryTextNamesTheLastRefusals(t *testing.T) {
+	other := recoveryText(errors.New("down"))
+	for code, want := range map[string]string{
+		localapi.ErrRecoverySetup: "Finish setup first.",
+		localapi.ErrLimited:       "Too many tries. Wait a minute, then try again.",
+		localapi.ErrUnauthorized:  "Your sign-in ended. Sign in again, then start again.",
+	} {
+		if got := recoveryText(Refused(code)); got != want || got == other {
+			t.Errorf("%s: %q", code, got)
+		}
 	}
 }
 
