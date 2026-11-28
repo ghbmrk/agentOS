@@ -227,22 +227,49 @@ func l3FinishingSetupPageOnlyRedirects(t *testing.T) {
 	}
 }
 
+// l3Unlocked fails unless u.mu is free: a refusal that kept it locked
+// would hang the page's next request.
+func l3Unlocked(t *testing.T, u *setup, what string) {
+	t.Helper()
+	if !u.mu.TryLock() {
+		t.Fatalf("%s left setup locked", what)
+	}
+	u.mu.Unlock()
+}
+
 // The texted number code is refused once paired, before one was sent,
-// and when it does not match; none of these pairs.
+// after it expired, and when it does not match; none of these pairs, and
+// each releases the lock. An expired code, or the last wrong try, forgets
+// the code.
 func l3NumberCodeRefusals(t *testing.T) {
+	const expired, wrong = "That code has expired. Send a new one.", "That code did not match."
 	code := func(form string) *http.Request { return l3Form("/setup/number-code", url.Values{"code": {form}}) }
 	u := l3Setup(&fakeHooks{}, SetupState{Owner: "+15550100", Device: "k"}, nil)
 	if err := u.numberCode(code(""), "k"); !errors.Is(err, errElsewhere) {
 		t.Fatalf("once paired: %v", err)
 	}
+	l3Unlocked(t, u, "a paired refusal")
 	u = l3Setup(&fakeHooks{}, SetupState{}, nil)
-	if err := u.numberCode(code(""), "k"); err == nil || err.Error() != "That code has expired. Send a new one." || u.st.Owner != "" {
+	if err := u.numberCode(code(""), "k"); err == nil || err.Error() != expired || u.st.Owner != "" {
 		t.Fatalf("no code sent: %v, owner %q", err, u.st.Owner)
 	}
-	u.numCode, u.numTo, u.numDevice, u.numExpires = "123456", "+15550100", "k", l3When().Add(time.Minute)
-	if err := u.numberCode(code("000000"), "k"); err == nil || err.Error() != "That code did not match." || u.st.Owner != "" {
-		t.Fatalf("a wrong code: %v, owner %q", err, u.st.Owner)
+	l3Unlocked(t, u, "a refusal of no code")
+	u.numCode, u.numTo, u.numDevice, u.numExpires = "123456", "+15550100", "k", l3When()
+	if err := u.numberCode(code("123456"), "k"); err == nil || err.Error() != expired || u.numCode != "" || u.numTo != "" || u.numDevice != "" {
+		t.Fatalf("an expired code: %v, code %q to %q device %q", err, u.numCode, u.numTo, u.numDevice)
 	}
+	l3Unlocked(t, u, "an expired code")
+	u.numCode, u.numTo, u.numDevice, u.numExpires = "123456", "+15550100", "k", l3When().Add(time.Minute)
+	for try := 1; try < numberCodeTries; try++ {
+		if err := u.numberCode(code("000000"), "k"); err == nil || err.Error() != wrong || u.st.Owner != "" || u.numTries != try || u.numCode != "123456" {
+			t.Fatalf("wrong try %d: %v, owner %q, %d tries, code %q", try, err, u.st.Owner, u.numTries, u.numCode)
+		}
+		l3Unlocked(t, u, "a wrong code")
+	}
+	if err := u.numberCode(code("000000"), "k"); err == nil || err.Error() != wrong || u.numCode != "" || u.numTo != "" || u.numDevice != "" {
+		t.Fatalf("the last wrong try: %v, code %q to %q device %q", err, u.numCode, u.numTo, u.numDevice)
+	}
+	l3Unlocked(t, u, "the last wrong try")
 }
 
 // The right number code pairs, then forgets the code and every phone's
@@ -290,6 +317,7 @@ func l3ClaimBeforePairingPasses(t *testing.T) {
 	if err := u.claim(l3Claim("123456"), "k"); err != nil || len(h.sent) != 0 || len(u.texts) != 0 {
 		t.Fatalf("claim before pairing: %v, sent %v", err, h.sent)
 	}
+	l3Unlocked(t, u, "a claim before pairing")
 }
 
 // The right page code claims setup for the phone and is then forgotten.
@@ -316,10 +344,11 @@ func l3ClaimCountsTextsInTheHour(t *testing.T) {
 	for len(u.texts) < NumberTextsPerHour {
 		u.texts = append(u.texts, l3When())
 	}
-	u.claimCode = ""
-	if err := u.claim(l3Claim("000000"), "k"); err == nil || err.Error() != "Too many tries. Try again in an hour." || len(h.sent) != 1 {
-		t.Fatalf("over the limit: %v, sent %v", err, h.sent)
+	u.claimTries = numberCodeTries
+	if err := u.claim(l3Claim("000000"), "k"); err == nil || err.Error() != "Too many tries. Try again in an hour." || len(h.sent) != 1 || u.claimCode != "" {
+		t.Fatalf("over the limit: %v, sent %v, code %q", err, h.sent, u.claimCode)
 	}
+	l3Unlocked(t, u, "a claim over the limit")
 }
 
 // A page code the box cannot draw fails with the draw's error, texting
@@ -332,6 +361,7 @@ func l3ClaimNamesARandFailure(t *testing.T) {
 	if err := u.claim(l3Claim("000000"), "k"); !errors.Is(err, bad) || len(h.sent) != 0 || len(u.texts) != 0 {
 		t.Fatalf("a failed draw: %v, sent %v, texts %d", err, h.sent, len(u.texts))
 	}
+	l3Unlocked(t, u, "a failed draw")
 }
 
 // Before pairing the names form says to text the box first.
