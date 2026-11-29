@@ -74,7 +74,10 @@ func aliasesPicture(img image.Image) bool {
 // planar wraps the decoded planes without converting them, which is what the
 // bitstream already holds.
 func planar(pic, alpha *hevc.Picture) (image.Image, bool) {
-	if pic.BitDepth != 8 {
+	// agentos: by the planes' storage, not the luma depth: hevc stores them
+	// 16-bit when either depth exceeds 8, so 8-bit luma with 10-bit chroma
+	// has no 8-bit planes to wrap.
+	if pic.Y16 != nil {
 		return nil, false
 	}
 
@@ -112,7 +115,7 @@ func planar(pic, alpha *hevc.Picture) (image.Image, bool) {
 		return &yc, true
 	}
 
-	if alpha.BitDepth != 8 || alpha.ChromaFormat != 0 {
+	if alpha.Y16 != nil || alpha.ChromaFormat != 0 {
 		return nil, false
 	}
 
