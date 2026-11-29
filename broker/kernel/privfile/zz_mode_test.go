@@ -16,8 +16,15 @@ import (
 // 0600 under any umask. A mode another uid could write, or one with a bit
 // outside the permission bits, is refused before anything is written.
 func TestWriteAtomicModeSetsTheModeBeforeTheRename(t *testing.T) {
-	old := syscall.Umask(0o177) // would make a 0600 create 0400 and a 0644 one 0400
-	defer syscall.Umask(old)
+	// Only the writes run under the umask: 0277 strips the owner's write bit,
+	// so a create without the chmod would leave 0600 as 0400 and 0644 as 0400.
+	// t.TempDir runs outside it, as a non-root test could not use a directory
+	// made under it.
+	masked := func(f func() error) error {
+		old := syscall.Umask(0o277)
+		defer syscall.Umask(old)
+		return f()
+	}
 	mode := func(path string) (os.FileMode, bool) {
 		fi, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -33,11 +40,13 @@ func TestWriteAtomicModeSetsTheModeBeforeTheRename(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "f")
 			if prior {
-				if err := WriteAtomicMode(dir, "f", []byte("old"), 0o644, nil); err != nil {
+				if err := masked(func() error { return WriteAtomicMode(dir, "f", []byte("old"), 0o644, nil) }); err != nil {
 					t.Fatal(err)
 				}
 			}
-			err := WriteAtomicMode(dir, "f", []byte("new"), 0o644, func(at int) bool { return at == i })
+			err := masked(func() error {
+				return WriteAtomicMode(dir, "f", []byte("new"), 0o644, func(at int) bool { return at == i })
+			})
 			if !errors.Is(err, ErrStopped) {
 				t.Fatalf("stop after step %d: %v", i, err)
 			}
@@ -54,14 +63,14 @@ func TestWriteAtomicModeSetsTheModeBeforeTheRename(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	if err := WriteAtomic(dir, "p", []byte("canary"), nil); err != nil {
+	if err := masked(func() error { return WriteAtomic(dir, "p", []byte("canary"), nil) }); err != nil {
 		t.Fatal(err)
 	}
 	if m, _ := mode(filepath.Join(dir, "p")); m != 0o600 {
-		t.Errorf("WriteAtomic under umask 0177: %v, want -rw-------", m)
+		t.Errorf("WriteAtomic under umask 0277: %v, want -rw-------", m)
 	}
 	for _, m := range []os.FileMode{0o755, 0o644, 0o600, 0o400, 0} {
-		if err := WriteAtomicMode(dir, "ok", []byte("canary"), m, nil); err != nil {
+		if err := masked(func() error { return WriteAtomicMode(dir, "ok", []byte("canary"), m, nil) }); err != nil {
 			t.Errorf("mode %v: %v", m, err)
 		} else if got, _ := mode(filepath.Join(dir, "ok")); got != m {
 			t.Errorf("mode %v: the file is at %v", m, got)
