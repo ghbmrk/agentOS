@@ -30,13 +30,15 @@ type fakeQuota struct {
 	tags   map[string]uint32 // directory -> project
 	limits map[uint32][2]int64
 	tagged []string // "dir=project", every Tag
+	// layered holds, for each Usage call, whether dir held a layer then.
+	layered map[string][]bool
 }
 
 // fakeFSSize is what a fake project without limits reads.
 const fakeFSSize = 1 << 40
 
 func newFakeQuota() *fakeQuota {
-	return &fakeQuota{dirs: map[uint32]string{}, tags: map[string]uint32{}, limits: map[uint32][2]int64{}}
+	return &fakeQuota{dirs: map[uint32]string{}, tags: map[string]uint32{}, limits: map[uint32][2]int64{}, layered: map[string][]bool{}}
 }
 
 // setPools is the pre-step: it sets every pool cfg's machines are given.
@@ -66,8 +68,10 @@ func (q *fakeQuota) TagDir(dir string, p uint32) error {
 }
 
 func (q *fakeQuota) Usage(dir string, p uint32) (quota.Usage, error) {
+	_, serr := os.Lstat(filepath.Join(dir, "upper"))
 	q.mu.Lock()
 	tag, l, ok := q.tags[dir], q.limits[p], q.limits[p] != [2]int64{}
+	q.layered[dir] = append(q.layered[dir], serr == nil)
 	q.mu.Unlock()
 	if tag != p {
 		return quota.Usage{}, fmt.Errorf("fake: %s is tagged %d, not %d", dir, tag, p)

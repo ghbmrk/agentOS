@@ -58,6 +58,11 @@ func TestOpenRefusesPoolsThePreStepDidNotSet(t *testing.T) {
 		"machines only":  machinesOnly,
 		"other budgets":  newFakeQuota().setPools(other),
 		"other machines": newFakeQuota().setPools(Config{MachineDiskBytes: 32 << 20, WorkerLayerBytes: 16 << 20}),
+		// The bytes right, the inodes not: a pre-step that set only byte
+		// limits, or a file system with fewer inodes than the budget,
+		// whose count statfs reads instead.
+		"other inodes": newFakeQuota().setPools(Config{MachineDiskBytes: 64 << 20, WorkerLayerBytes: 16 << 20, MaxLayerInodes: 1000}),
+		"no inodes":    noInodes(newFakeQuota().setPools(e.cfg)),
 	} {
 		e.cfg.Quota = q
 		if _, err := Open(bg, e.cfg); !errors.Is(err, ErrQuotaLimit) {
@@ -87,11 +92,23 @@ func TestAStartRefusesAProjectWithoutItsBudget(t *testing.T) {
 	if !errors.Is(err, ErrQuotaLimit) {
 		t.Fatalf("started under a project with no limit: %v", err)
 	}
+	// Refused when its directory is tagged, before any layer is written
+	// into a project no limit covers.
+	if l := q.layered[filepath.Join(e.cfg.StateDir, "machines", "b", "disk")]; len(l) == 0 || l[0] {
+		t.Fatalf("checks of b's limits, each with a layer there or not: %v", l)
+	}
 	if _, err := e.m.Get("b"); err == nil {
 		t.Fatal("refused machine kept")
 	}
 	if _, err := os.Stat(filepath.Join(e.cfg.StateDir, "machines", "b")); !os.IsNotExist(err) {
 		t.Fatal("refused machine left on disk")
+	}
+	// A pool project with its bytes and no inode limit is refused too.
+	q.mu.Lock()
+	q.limits[projectBase+2] = [2]int64{64 << 20, fakeFSSize}
+	q.mu.Unlock()
+	if _, err := e.m.Create(bg, "c", Spec{Image: "base", Class: admission.Accepted, MemMB: 100}); !errors.Is(err, ErrQuotaLimit) {
+		t.Fatalf("started under a project with no inode limit: %v", err)
 	}
 	// A limit changed under a running guest stops every admission.
 	q.mu.Lock()
@@ -102,6 +119,14 @@ func TestAStartRefusesAProjectWithoutItsBudget(t *testing.T) {
 	if err := e.m.Resume(bg, "a"); !errors.Is(err, ErrQuotaLimit) {
 		t.Fatalf("resumed under a project with no limit: %v", err)
 	}
+}
+
+// noInodes drops every inode limit q holds, keeping the byte limits.
+func noInodes(q *fakeQuota) *fakeQuota {
+	for p, l := range q.limits {
+		q.limits[p] = [2]int64{l[0], fakeFSSize}
+	}
+	return q
 }
 
 // The pools are finite: with every project held, a new machine is refused;
@@ -192,6 +217,9 @@ func TestTheBrokerReadsThePreStepsLimits(t *testing.T) {
 	e := newEnv(t, 8192)
 	e.cfg.StateDir = filepath.Join(root, "state")
 	e.cfg.NoQuota, e.cfg.Quota, e.cfg.MachineDiskBytes, e.cfg.WorkerLayerBytes = false, fs, 16<<20, 8<<20
+	// Below the file system's inode count, which statfs caps a project's
+	// limit at; the default budget reads as that count here.
+	e.cfg.MaxLayerInodes = 10_000
 	if _, err := Open(bg, e.cfg); !errors.Is(err, ErrQuotaLimit) {
 		t.Fatalf("opened without the pre-step: %v", err)
 	}
@@ -205,7 +233,7 @@ func TestTheBrokerReadsThePreStepsLimits(t *testing.T) {
 	e.guestWrite("a", "big", strings.Repeat("x", 2<<20))
 	u, err := fs.Usage(filepath.Join(e.cfg.StateDir, "machines", "a", "disk"), a.Project)
 	must(t, err)
-	if u.LimitBytes != 16<<20 || u.LimitInodes != 200_000 || u.Bytes < 2<<20 {
+	if u.LimitBytes != 16<<20 || u.LimitInodes != 10_000 || u.Bytes < 2<<20 {
 		t.Fatalf("machine use %+v", u)
 	}
 	if u, err := fs.Usage(filepath.Join(e.cfg.StateDir, "machines", w.ID, "disk"), w.Project); err != nil || u.LimitBytes != 8<<20 {

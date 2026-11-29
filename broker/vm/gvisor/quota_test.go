@@ -32,6 +32,9 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 	r := newRigOn(t, 4096, nil, state, func(c *vm.Config) {
 		c.NoQuota, c.Quota, c.MachineDiskBytes = false, q, budget
 		c.DiskReserveBytes = 16 << 20
+		// Below the test file system's inode count, which statfs caps a
+		// project's limit at (IMG-quota-out-of-core-1).
+		c.MaxLayerInodes = 10_000
 		setPools(t, q, *c)
 	})
 	r.create("m1", admission.Accepted)

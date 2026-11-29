@@ -287,6 +287,9 @@ func TestIntegrationExhaustionProbeInAGuest(t *testing.T) {
 	r := newRigOn(t, 4096, svc, state, func(c *vm.Config) {
 		c.NoQuota, c.Quota, c.MachineDiskBytes = false, q, 64<<20
 		c.DiskReserveBytes = 16 << 20
+		// Below the test file system's inode count, which statfs caps a
+		// project's limit at (IMG-quota-out-of-core-1).
+		c.MaxLayerInodes = 10_000
 		setPools(t, q, *c)
 	})
 	ctx := context.Background()

@@ -9,7 +9,8 @@
 // one class budget each). The broker itself only tags directories with a
 // pool ID (FS_IOC_FSSETXATTR: the owner or CAP_FOWNER, in the initial user
 // namespace) and reads a tagged directory's use and limits through statfs
-// (Usage), so a broker taken over cannot raise a machine's limit.
+// (Usage), so it needs no CAP_SYS_ADMIN for quotas. It can still retag a
+// tree with a project that has no limit: quotas bind its guests, not it.
 //
 // ext4 lets a writer holding CAP_SYS_RESOURCE past a hard limit, and
 // agentosd runs as root with it. So whatever writes into a limited tree on
