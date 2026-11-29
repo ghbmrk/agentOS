@@ -391,6 +391,11 @@ __asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jm
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
 __asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp dlsym@PLT+4\n.size fix_lookup,.-fix_lookup\n");
 """, "fix_lookup"),
+    # The other session's c31f9723: ld writes a relaxed call as "addr32 call"; a prefix must not hide a target.
+    "an addr32 call to dlsym": (r"""
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  addr32 call dlsym@PLT\n  ret\n"
+ ".size fix_lookup,.-fix_lookup\n");
+""", "fix_lookup"),
     "the lazy resolver's GOT slots": (r"""
 #include <dlfcn.h>
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
@@ -441,6 +446,7 @@ __asm__(".text\n.byte 0x48,0xb8\n.type fix_open,@function\nfix_open:\n  lea .Ls(
                                       "  call 3b\n  ret", False),
             "a writable string": ("lea fix_buf(%rip),%rsi\n  jmp dlsym@PLT", False),
             "fixed, through the GOT slot": ("lea .Ls(%rip),%rsi\n  jmp *dlsym@GOTPCREL(%rip)", True),
+            "an undecodable byte between": ("lea .Ls(%rip),%rsi\n  .byte 0x06\n  jmp dlsym@PLT", False),
         }
         for case, (body, fixed) in shapes.items():
             src = ("#include <dlfcn.h>\n__attribute__((used)) static char fix_buf[8] = \"fix_rw\";\nvoid fix_put(void) {}\n__asm__(\".text\\n.globl fix_lookup\\n"
@@ -472,6 +478,15 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(set(got), {(PLACE, sha), ("/usr/lib/x86_64-linux-gnu/libother.so.1", "ef" * 32)})
             self.assertIn(HAND, got[(PLACE, sha)])
             self.assertEqual(wr.check(a, wr.read_listing(listing)), [])
+
+
+class ParseTest(unittest.TestCase):
+    def test_a_prefix_hides_no_target(self):
+        for text in ("addr32 call 1130 <dlsym@plt>", "bnd jmp 1130 <dlsym@plt>", "fs addr32 call 1130 <x>",
+                     "rex.W call 1130 <dlsym@plt>"):
+            with self.subTest(text=text):
+                self.assertEqual(wr.parse_insn(0x10, text).target, 0x1130)
+        self.assertEqual(wr.parse_insn(0x10, "addr32 call 1130 <dlsym@plt>").mnem, "call")
 
 
 class CheckTest(unittest.TestCase):

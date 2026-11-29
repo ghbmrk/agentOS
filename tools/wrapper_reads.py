@@ -29,8 +29,8 @@ bytes a changed upstream binary may hold, not only a compiler's output:
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
      or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
      rebound by the loader to another definition), writes %rsi in the call's basic block; the
-     instructions between name no form of %rsi, write it implicitly (string instructions), branch or
-     call; no direct transfer of any kind lands after the load; and the function holds no indirect jump.
+     instructions between name no form of %rsi, write it implicitly (string instructions), branch,
+     call or fail to decode ("(bad)"); no direct transfer of any kind lands after the load; and the function holds no indirect jump.
   3. Every other call is open, and passes only with a hand line tied to its pin. The read walks no
      callers and trusts no export: who enters a function, and how, is the hand read's to answer.
 
@@ -88,7 +88,8 @@ REG["rip"] = "rip"
 for _n in range(8, 16):
     REG.update({"r%d%s" % (_n, s): "r%d" % _n for s in ("", "d", "w", "b")})
 
-PREFIXES = {"notrack", "bnd", "lock", "rep", "repz", "repnz", "repe", "repne", "data16", "cs", "ds"}
+PREFIXES = {"notrack", "bnd", "lock", "rep", "repz", "repnz", "repe", "repne", "data16", "addr32", "cs", "ds", "es", "fs",
+            "gs", "ss", "xacquire", "xrelease"}  # addr32: ld relaxes a call through a GOTPCRELX slot to "addr32 call"
 # Instructions that write %rsi without naming it: the string instructions.
 IMPLICIT_ARG = re.compile(r"^(movs|lods|cmps|scas|outs|stos|ins)[bwlqd]?$")
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
@@ -133,8 +134,8 @@ def parse_insn(addr, text):
     mnem, rest = words[0], (words[1] if len(words) > 1 else "")
     ref = int(comment.split()[0], 16) if comment.strip() and re.match(r"^[0-9a-f]+$", comment.split()[0]) else None
     target = None
-    m = re.match(r"^([0-9a-f]+) <", rest)
-    if m:  # objdump spells a direct branch, call, loop or xbegin target as "HEX <label>"
+    m = re.search(r"(?:^|\s)([0-9a-f]+) <[^>]*>$", text.strip())
+    if m:  # objdump spells a direct branch, call, loop or xbegin target as "HEX <label>", behind any prefix
         target, rest = int(m.group(1), 16), ""
     return Insn(addr, mnem, split_ops(rest) if rest else [], ref, target)
 
@@ -365,7 +366,7 @@ class Reader:
                         and i.ref not in L.kinds:  # a RELATIVE slot: a symbol's GOT or data slot may be rebound
                     return L.string(L.relocs[i.ref][1])
                 return None
-            if i.mnem.startswith(("call", "j", "ret", "loop", "xbegin")) or IMPLICIT_ARG.match(i.mnem) \
+            if i.mnem.startswith(("call", "j", "ret", "loop", "xbegin", "(bad)")) or IMPLICIT_ARG.match(i.mnem) \
                     or any(REG.get(r) == reg for r in re.findall(r"%(\w+)", " ".join(i.ops))):
                 return None
         return None
