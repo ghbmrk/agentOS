@@ -1,8 +1,8 @@
 """VULN-wrapper-audit-script (#6872, re-planned on #6877): tools/wrapper_reads.py lists, from a [wrapper]
-library's bytes and its debug symbols, each function calling dlsym or dlvsym, the exports reaching it, and
-the names read as fixed under the one strict shape; every other call is open, and the check holds an open
-call to LOOKUP_FUNCS or to a hand line tied to its pin, so a pin bump of image/import_sweep.allow's
-[wrapper] section is a diff of tools/wrapper_reads.txt."""
+library's bytes and its debug symbols, each function calling dlsym or dlvsym and the names read as fixed
+under the one strict shape; every other call is open, and the check holds each open call to a hand line
+tied to its pin, so a pin bump of image/import_sweep.allow's [wrapper] section is a diff of
+tools/wrapper_reads.txt."""
 # REQ: EVL-5
 import hashlib
 import pathlib
@@ -23,7 +23,7 @@ PLACE = "/usr/lib/x86_64-linux-gnu/libfix.so.1"
 NOT_FIXED = "the name is not a fixed string loaded just before the call"
 
 # A stand-in wrapper: a fixed name loaded just before its call (fixed), and a static helper taking the name
-# as its argument (libpam's _pam_dlsym, open) whose only exported caller is a LOOKUP_FUNCS name.
+# as its argument (libpam's _pam_dlsym, open, so read by hand) whose only exported caller is a LOOKUP_FUNCS name.
 BASE = r'''
 #include <dlfcn.h>
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
@@ -110,26 +110,26 @@ class ReadTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_the_callers_their_names_and_exports_are_listed(self):
+    def test_the_callers_and_their_names_are_listed(self):
         self.assertEqual(self.listing[0], "[%s sha256=%s]" % (PLACE, self.old_sha))
-        self.assertEqual(lines_of(self.listing, "call fix_open dlsym"), ["  reached fix_open", '  name "fix_init"'])
-        self.assertEqual(lines_of(self.listing, "call look dlsym"),
-                         ["  reached DSO_bind_func",
-                          "  open look: " + NOT_FIXED])
+        self.assertEqual(lines_of(self.listing, "call fix_open dlsym"), ['  name "fix_init"'])
+        self.assertEqual(lines_of(self.listing, "call look dlsym"), ["  open look: " + NOT_FIXED])
 
-    def test_an_open_call_reached_only_by_lookup_exports_holds(self):
-        self.assertEqual(wr.check(self.allow_old, self.text), [])
-
-    def test_a_new_forwarding_export_differs_and_fails(self):
-        new = wr.read(self.new, self.allow_new)[0]
-        self.assertEqual(lines_of(new, "call look dlsym"), ["  reached DSO_bind_func fix_lookup", "  open look: " + NOT_FIXED])
-        errs = wr.check(self.allow_new, "\n".join(new) + "\n")
+    def test_an_open_call_needs_a_hand_line_even_behind_a_lookup_export(self):
+        errs = wr.check(self.allow_old, self.text)
         self.assertEqual(len(errs), 1)
-        self.assertIn("look: %s, reached by DSO_bind_func fix_lookup: read by hand" % NOT_FIXED, errs[0])
+        self.assertIn("look: %s: read by hand" % NOT_FIXED, errs[0])
+        self.assertEqual(wr.check(self.allow_old, self.text + "hand look forwards DSO_bind_func (#6877)\n"), [])
+
+    def test_new_bytes_drop_the_hand_line_and_a_new_forwarder_fails(self):
+        kept = self.text + "hand look forwards DSO_bind_func (#6877)\n"
+        new = wr.read(self.new, self.allow_new, kept)[0]
+        self.assertEqual(lines_of(new, "call look dlsym"), ["  open look: " + NOT_FIXED])
+        self.assertFalse(any(l.startswith("hand ") for l in new))
         errs = wr.check(self.allow_new, "\n".join(new + ["hand look forwards DSO_bind_func fix_lookup (#6877)"]))
         self.assertEqual(errs, ["%s: fix_lookup forwards a caller's name through look and is not in LOOKUP_FUNCS" % PLACE])
         # The committed listing of the old bytes no longer answers the new pin.
-        self.assertEqual(wr.check(self.allow_new, self.text), [
+        self.assertEqual(wr.check(self.allow_new, kept), [
             "%s sha256=%s has no block: read it again (tools/wrapper_reads.py read)" % (PLACE, self.new_sha),
             "%s sha256=%s is no [wrapper] pin: drop its block" % (PLACE, self.old_sha)])
 
@@ -150,7 +150,7 @@ class ReadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             a = allow(pathlib.Path(d, "a.allow"), build(d, TABLE))
             got = wr.read(d, a)[0]
-            self.assertEqual(lines_of(got, "call fix_bind dlsym"), ["  reached fix_bind", "  open fix_bind: " + NOT_FIXED])
+            self.assertEqual(lines_of(got, "call fix_bind dlsym"), ["  open fix_bind: " + NOT_FIXED])
             self.assertEqual(len(wr.check(a, "\n".join(got))), 1)
             self.assertEqual(wr.check(a, "\n".join(got + ["hand fix_bind forwards none (#6877)"])), [])
 
@@ -174,10 +174,10 @@ class PointerTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_a_pointer_reached_call_fails_closed(self):
-        self.assertEqual(lines_of(self.read_old, "call dl_bind dlsym"), ["  reached (pointer)", "  open dl_bind: " + NOT_FIXED])
+        self.assertEqual(lines_of(self.read_old, "call dl_bind dlsym"), ["  open dl_bind: " + NOT_FIXED])
         errs = wr.check(self.allow_old, "\n".join(self.read_old) + "\n")
         self.assertEqual(len(errs), 1)
-        self.assertIn("dl_bind: %s, reached by (pointer)" % NOT_FIXED, errs[0])
+        self.assertIn("dl_bind: %s: read by hand" % NOT_FIXED, errs[0])
 
     def test_a_hand_line_of_lookup_exports_holds_and_is_carried_while_the_pin_holds(self):
         listed = "\n".join(self.read_old + [HAND]) + "\n"
@@ -202,29 +202,29 @@ BIND = r" sub $8,%rsp\n call dlsym@PLT\n add $8,%rsp\n ret\n"
 
 
 # Every reviewer probe on #6877 (L3, Security, the combined lens): an export outside LOOKUP_FUNCS hands its
-# caller's name to dlsym in a shape the read does not model. Each must fail the check, naming the call.
+# caller's name to dlsym. Each must fail the check for want of a hand line on the function named.
 FALSE_PASSES = {
     "a sink's address stored in a writable pointer": (r"""
 #include <dlfcn.h>
 void *(*volatile sym)(void *, const char *) = dlsym;
 void *fix_lookup(void *h, const char *n) { return sym(h, n); }
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
-""", "sym: the address of dlsym is taken"),
+""", "sym"),
     "a sink's address in a read-only table": (r"""
 #include <dlfcn.h>
 typedef void *(*bind_fn)(void *, const char *);
 static bind_fn const meth[] = { dlsym };
 const bind_fn *fix_meth(void) { return meth; }
-""", "meth: the address of dlsym is taken"),
+""", "meth"),
     "a sink's address loaded in code": (r"""
 #include <dlfcn.h>
 void *fix_lookup(void *h, const char *n) { void *(*volatile p)(void *, const char *) = dlsym; return p(h, n); }
-""", "fix_lookup: the address of dlsym is taken"),
+""", "fix_lookup"),
     "a sink's address taken in a LOOKUP_FUNCS export": (r"""
 #include <dlfcn.h>
 void *(*fix_saved)(void *, const char *);
 void DSO_global_lookup(void) { void *(*volatile p)(void *, const char *) = dlsym; fix_saved = p; }
-""", "DSO_global_lookup: the address of dlsym is taken"),
+""", "DSO_global_lookup"),
     "a jump-table target with a direct predecessor": (r"""
 #include <dlfcn.h>
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
@@ -235,7 +235,7 @@ __asm__(
 ".Lc0:\n  lea .Ls2(%rip),%rsi\n.Lsink:\n  jmp dlsym@PLT\n.size fix_lookup,.-fix_lookup\n"
 ".section .rodata\n.align 4\n.Ltbl:\n  .long .Lc0-.Ltbl\n  .long .Lsink-.Ltbl\n"
 ".Ls1: .string \"fix_one\"\n.Ls2: .string \"fix_two\"\n.text\n");
-""", "fix_lookup: "),
+""", "fix_lookup"),
     "an indirect jump the read cannot place": (r"""
 #include <dlfcn.h>
 __asm__(
@@ -243,24 +243,24 @@ __asm__(
 "  lea .Lx(%rip),%rax\n  test %edx,%edx\n  je .Lsink\n  lea .Ls1(%rip),%rsi\n  jmp *%rax\n"
 ".Lx:\n  nop\n.Lsink:\n  jmp dlsym@PLT\n.size fix_lookup,.-fix_lookup\n"
 ".section .rodata\n.Ls1: .string \"fix_one\"\n.text\n");
-""", "fix_lookup: "),
+""", "fix_lookup"),
     "a stack slot written through its address": (r"""
 #include <dlfcn.h>
 __attribute__((noinline,noipa)) void fix_put(const char **p, const char *n) { *p = n; }
 void *fix_lookup(void *h, const char *n) { const char *s = "fix_one"; fix_put(&s, n); return dlsym(h, s); }
-""", "fix_lookup: "),
+""", "fix_lookup"),
     # L3 on the re-plan: a name the loader can rebind (an exported string read through the GOT), and an export
     # outside LOOKUP_FUNCS passing its caller's name to a LOOKUP_FUNCS export of the same library.
     "an interposable name read through the GOT": (r"""
 #include <dlfcn.h>
 const char fix_name[] = "fix_init";
 void *fix_open(void *h) { return dlsym(h, fix_name); }
-""", "fix_open: "),
+""", "fix_open"),
     "an export through a LOOKUP_FUNCS export": (r"""
 #include <dlfcn.h>
 __attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
 void *other_export(void *h, const char *n) { return DSO_bind_func(h, n); }
-""", "other_export: "),
+""", "DSO_bind_func"),
     # Security on the re-plan: a call or loop into the fixed block, and a jump into another function's middle.
     "a call into the fixed block": (r"""
 #include <dlfcn.h>
@@ -269,14 +269,14 @@ __asm__(
 "  sub $8,%rsp\n  call .Lmid\n  add $8,%rsp\n  ret\n"
 "  lea .Ls1(%rip),%rsi\n.Lmid:\n  jmp dlsym@PLT\n.size fix_lookup,.-fix_lookup\n"
 ".section .rodata\n.Ls1: .string \"fix_one\"\n.text\n");
-""", "fix_lookup: "),
+""", "fix_lookup"),
     "a jump into another function's middle": (r"""
 #include <dlfcn.h>
 __asm__(
 ".text\n.type helper,@function\nhelper:\n  nop\n.Lin:\n  jmp dlsym@PLT\n.size helper,.-helper\n"
 ".globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_func:\n  jmp helper\n.size DSO_bind_func,.-DSO_bind_func\n"
 ".globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lin\n.size fix_lookup,.-fix_lookup\n");
-""", "helper: "),
+""", "helper"),
     "a loop into the fixed block": (r"""
 #include <dlfcn.h>
 __asm__(
@@ -284,7 +284,7 @@ __asm__(
 "  mov $1,%ecx\n  loop .Lskip\n  lea .Ls1(%rip),%rsi\n.Lmid:\n  jmp dlsym@PLT\n.Lskip:\n  mov $1,%ecx\n  loop .Lmid\n  ret\n"
 ".size fix_lookup,.-fix_lookup\n"
 ".section .rodata\n.Ls1: .string \"fix_one\"\n.text\n");
-""", "fix_lookup: "),
+""", "fix_lookup"),
     # Security delta 1: a jump-table entry outside the function, and a slot aliased across %rsp and %rbp.
     "a jump-table entry outside the function": (r"""
 #include <dlfcn.h>
@@ -297,7 +297,7 @@ __asm__(
 ".type fix_lookup.cold,@function\nfix_lookup.cold:\n.Lcold:\n  xor %eax,%eax\n  ret\n.size fix_lookup.cold,.-fix_lookup.cold\n"
 ".section .rodata\n.align 4\n.Ltbl:\n  .long .Lc0-.Ltbl\n  .long .Lcold-.Ltbl\n  .long .Lsink-.Ltbl\n"
 ".Ls1: .string \"fix_one\"\n.Ls2: .string \"fix_two\"\n.text\n");
-""", "fix_lookup: "),
+""", "fix_lookup"),
     "a slot aliased across %rsp and %rbp (Security)": (r"""
 #include <dlfcn.h>
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
@@ -306,7 +306,7 @@ __asm__(
 "  push %rbp\n  mov %rsp,%rbp\n  sub $16,%rsp\n  lea .Lt1(%rip),%rax\n  mov %rax,(%rsp)\n"
 "  mov %rsi,-0x10(%rbp)\n  mov (%rsp),%rsi\n  call dlsym@PLT\n  leave\n  ret\n.size fix_lookup,.-fix_lookup\n"
 ".section .rodata\n.Lt1: .string \"fix_one\"\n.text\n");
-""", "fix_lookup: "),
+""", "fix_lookup"),
     # L3 delta: one slot reached as both -8(%rbp) and 8(%rsp), and %rbp as a general register.
     "a slot aliased across %rsp and %rbp (L3)": (r"""
 #include <dlfcn.h>
@@ -317,7 +317,7 @@ __asm__(".text\n.globl fix_fwd\n.type fix_fwd,@function\nfix_fwd:\n"
  " mov %rsi,8(%rsp)\n"
  " mov -8(%rbp),%rsi\n call dlsym@PLT\n leave\n ret\n.size fix_fwd,.-fix_fwd\n");
 void *keep(void){ return (void*)fixed; }
-""", "fix_fwd: "),
+""", "fix_fwd"),
     "%rbp as a general register (L3)": (r"""
 #include <dlfcn.h>
 static const char fixed[] = "fix_init";
@@ -328,14 +328,14 @@ __asm__(".text\n.globl fix_obj\n.type fix_obj,@function\nfix_obj:\n"
  " mov %rsi,8(%rax)\n"
  " mov 8(%rbp),%rsi\n call dlsym@PLT\n add $8,%rsp\n pop %rbx\n pop %rbp\n ret\n.size fix_obj,.-fix_obj\n");
 void *keep(void){ return (void*)fixed; }
-""", "fix_obj: "),
+""", "fix_obj"),
     # Security delta 3: a tail jump to dlsym in code under no function symbol.
     "a dlsym call under no function symbol (Security)": (r"""
 #include <dlfcn.h>
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
 __asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lorphan\n"
  ".size fix_lookup,.-fix_lookup\n.Lorphan:\n  jmp dlsym@PLT\n");
-""", "the call is in code under no function symbol, reached by (unowned)"),
+""", "(code@"),
     # L3 and combined on a42e655a: a LOOKUP_FUNCS export entered other than by a call or jmp to its start.
     "a LOOKUP_FUNCS export's address in a table (L3)": (r"""
 #include <dlfcn.h>
@@ -343,76 +343,84 @@ __attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p 
 typedef struct { void *(*bind)(void *, const char *); } OPS;
 const OPS fix_ops = { DSO_bind_func };
 void *fix_lookup(const OPS *o, void *h, const char *n) { return o->bind(h, n); }
-""", "reached by (pointer) DSO_bind_func"),
+""", "DSO_bind_func"),
     "a LOOKUP_FUNCS export's address loaded from the GOT": (r"""
 #include <dlfcn.h>
 __attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
 void *(*volatile keep)(void *, const char *);
 void fix_set(void) { keep = DSO_bind_func; }
 void *fix_lookup(void *h, const char *n) { return keep(h, n); }
-""", "reached by (pointer) DSO_bind_func"),
+""", "DSO_bind_func"),
     "a conditional tail call to a LOOKUP_FUNCS export (combined)": (r"""
 #include <dlfcn.h>
 __attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
 __asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
  "  test %edx,%edx\n  jne DSO_bind_func\n  xor %eax,%eax\n  ret\n.size fix_lookup,.-fix_lookup\n");
-""", "reached by (entry) DSO_bind_func"),
+""", "DSO_bind_func"),
     "a jump into a LOOKUP_FUNCS export's interior (combined)": (r"""
 #include <dlfcn.h>
 __asm__(".text\n.globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_func:\n  nop\n.Lin:\n  jmp dlsym@PLT\n"
  ".size DSO_bind_func,.-DSO_bind_func\n"
  ".globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lin\n.size fix_lookup,.-fix_lookup\n");
-""", "reached by (entry) DSO_bind_func"),
+""", "DSO_bind_func"),
     # L3 and combined on 7038ccc4: ways into an export that are no transfer. The read covers any bytes.
     "a function with no ret running into a LOOKUP_FUNCS export (L3)": (FALL % (
-        r" nop\n.size fix_lookup,.-fix_lookup\n", r" jmp dlsym@PLT\n", ""), "reached by (entry) DSO_bind_func"),
+        r" nop\n.size fix_lookup,.-fix_lookup\n", r" jmp dlsym@PLT\n", ""), "DSO_bind_func"),
     "a fall-through into a LOOKUP_FUNCS export (combined)": (FALL % (
-        r" mov %rdx,%rsi\n.size fix_lookup,.-fix_lookup\n", BIND, ""), "reached by (entry) DSO_bind_func"),
+        r" mov %rdx,%rsi\n.size fix_lookup,.-fix_lookup\n", BIND, ""), "DSO_bind_func"),
     "an extent covering a LOOKUP_FUNCS export (combined)": (FALL % (
-        r" ret\n", BIND, r".size fix_lookup,.-fix_lookup\n"), "reached by (entry) DSO_bind_func"),
+        r" ret\n", BIND, r".size fix_lookup,.-fix_lookup\n"), "DSO_bind_func"),
     "a returning call, then a fall-through (combined)": (FALL % (
         r" push %rsi\n call fix_helper\n pop %rsi\n.size fix_lookup,.-fix_lookup\n", BIND,
         r".type fix_helper,@function\nfix_helper:\n ret\n.size fix_helper,.-fix_helper\n"),
-     "reached by (entry) DSO_bind_func"),
+     "DSO_bind_func"),
+    # Combined on f9540729: a jump into the padding before an export, and a call to an import named as if it
+    # never returned (the executable may define exit).
+    "a jump into the padding before a LOOKUP_FUNCS export (combined)": (FALL % (
+        r" mov %rdx,%rsi\n jmp .Lpad\n.size fix_lookup,.-fix_lookup\n.Lpad:\n nop\n", BIND, ""), "DSO_bind_func"),
+    "a call to exit, then a fall-through (combined)": (FALL % (
+        r" mov %rdx,%rsi\n call exit@PLT\n.size fix_lookup,.-fix_lookup\n", BIND, ""), "DSO_bind_func"),
+    # Ways to dlsym the call-site rule must still see: a call hidden inside another instruction's bytes, and
+    # the lazy resolver reached without dlsym's stub.
+    "a call hidden inside an instruction": (r"""
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lh+2\n"
+ ".Lh:\n  .byte 0x48,0xb8\n  jmp dlsym@PLT\n  .byte 0,0,0\n  ret\n.size fix_lookup,.-fix_lookup\n");
+""", "fix_lookup"),
+    "a jump into dlsym's PLT stub past its start": (r"""
+#include <dlfcn.h>
+void *fix_open(void *h) { return dlsym(h, "fix_init"); }
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp dlsym@PLT+4\n.size fix_lookup,.-fix_lookup\n");
+""", "fix_lookup"),
+    "the lazy resolver's GOT slots": (r"""
+#include <dlfcn.h>
+void *fix_open(void *h) { return dlsym(h, "fix_init"); }
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
+ "  lea _GLOBAL_OFFSET_TABLE_(%rip),%rax\n  push $0\n  jmp *16(%rax)\n.size fix_lookup,.-fix_lookup\n");
+""", "fix_lookup"),
 }
 
 
 @NEEDS_TOOLS
 class FalsePassTest(unittest.TestCase):
     def test_each_shape_the_read_does_not_model_fails(self):
-        for case, (src, err) in FALSE_PASSES.items():
+        for case, (src, func) in FALSE_PASSES.items():
             with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
                 a = allow(pathlib.Path(d, "a.allow"), build(d, src))
                 errs = wr.check(a, "\n".join(wr.read(d, a)[0]) + "\n")
-                self.assertTrue(any(err in e for e in errs), errs)
+                self.assertTrue(any(e.startswith("%s: %s" % (PLACE, func)) and "read by hand" in e for e in errs), errs)
 
-    def test_a_call_through_a_got_slot_takes_no_address(self):
-        # Control for the GOT-load case: systemd's and libcrypto's exports call each other through RELATIVE .got
-        # slots; a slot only called through is a call, so the export's walk stops without "(pointer)".
+    def test_a_function_after_data_in_the_text_is_decoded_from_its_start(self):
+        # libcrypto's perlasm banners sit in .text outside any symbol; a sweep that ran on across the start of
+        # fix_open (local, so the stripped library names no symbol there) would miss its call.
         src = r"""
-#include <dlfcn.h>
-__attribute__((noinline, visibility("protected"))) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
-__asm__(".text\n.globl fix_open\n.type fix_open,@function\nfix_open:\n  sub $8,%rsp\n  lea .Ls(%rip),%rsi\n"
- "  .byte 0xff,0x15\n  .reloc ., R_X86_64_GOTPCREL, DSO_bind_func-4\n  .long 0\n  add $8,%rsp\n  ret\n"
- ".size fix_open,.-fix_open\n.section .rodata\n.Ls: .string \"fix_init\"\n.text\n");
+__asm__(".text\n.byte 0x48,0xb8\n.type fix_open,@function\nfix_open:\n  lea .Ls(%rip),%rsi\n"
+ "  jmp dlsym@PLT\n.size fix_open,.-fix_open\n.section .rodata\n.Ls: .string \"fix_init\"\n.text\n");
 """
         with tempfile.TemporaryDirectory() as d:
             a = allow(pathlib.Path(d, "a.allow"), build(d, src))
             got = wr.read(d, a)[0]
-            self.assertEqual(got[1:], ["call DSO_bind_func dlsym", "  reached DSO_bind_func",
-                                       "  open DSO_bind_func: " + wr.OPEN_NAME, "call fix_open DSO_bind_func",
-                                       "  reached fix_open", '  name "fix_init"', ""])
+            self.assertEqual(lines_of(got, "call fix_open dlsym"), ['  name "fix_init"'])
             self.assertEqual(wr.check(a, "\n".join(got) + "\n"), [])
-
-    def test_an_end_before_an_export_is_no_entry(self):
-        # Controls for the fall-through rule: an end that never runs on, padding after it, is a clean start.
-        for end in ("ret", "jmp fix_lookup", "ud2", "hlt", "int3", "call __stack_chk_fail@PLT"):
-            with self.subTest(end=end), tempfile.TemporaryDirectory() as d:
-                src = FALL % (r" %s\n.size fix_lookup,.-fix_lookup\n.p2align 4\n" % end, BIND, "")
-                a = allow(pathlib.Path(d, "a.allow"), build(d, src))
-                got = wr.read(d, a)[0]
-                self.assertIn("  reached DSO_bind_func", got)
-                self.assertEqual(wr.check(a, "\n".join(got) + "\n"), [])
 
     def test_the_fixed_shape_is_strict(self):
         # Mutation controls on the one shape: a fixed name passes, and each break of the shape is open.
@@ -432,6 +440,7 @@ __asm__(".text\n.globl fix_open\n.type fix_open,@function\nfix_open:\n  sub $8,%
             "a call into the block": ("test %edx,%edx\n  jne 4f\n  lea .Ls(%rip),%rsi\n3:\n  jmp dlsym@PLT\n4:\n"
                                       "  call 3b\n  ret", False),
             "a writable string": ("lea fix_buf(%rip),%rsi\n  jmp dlsym@PLT", False),
+            "fixed, through the GOT slot": ("lea .Ls(%rip),%rsi\n  jmp *dlsym@GOTPCREL(%rip)", True),
         }
         for case, (body, fixed) in shapes.items():
             src = ("#include <dlfcn.h>\n__attribute__((used)) static char fix_buf[8] = \"fix_rw\";\nvoid fix_put(void) {}\n__asm__(\".text\\n.globl fix_lookup\\n"
@@ -451,24 +460,18 @@ class UpdateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             t = pathlib.Path(d)
             sha = build(str(t / "root"), METHOD)
-            other = "[/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s]\ncall f dlsym\n  reached f\n  name \"x\"\n" % ("ef" * 32)
+            other = "[/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s]\ncall f dlsym\n  name \"x\"\n" % ("ef" * 32)
             a = t / "a.allow"
             a.write_text("[wrapper]\n%s sha256=%s\n/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s\n" % (PLACE, sha, "ef" * 32))
             listing = t / "wrapper_reads.txt"
             first = wr.read(str(t / "root"), a)[0]
             listing.write_text("\n".join(first + [HAND, ""]) + other + "[/usr/lib/x86_64-linux-gnu/libgone.so.1 sha256=%s]\n"
-                               "call f dlsym\n  reached f\n  name \"x\"\n" % ("aa" * 32))
+                               "call f dlsym\n  name \"x\"\n" % ("aa" * 32))
             self.assertEqual(wr.update(str(t / "root"), a, listing), {(PLACE, sha)})
             got = wr.blocks(listing.read_text())
             self.assertEqual(set(got), {(PLACE, sha), ("/usr/lib/x86_64-linux-gnu/libother.so.1", "ef" * 32)})
             self.assertIn(HAND, got[(PLACE, sha)])
             self.assertEqual(wr.check(a, wr.read_listing(listing)), [])
-
-
-class LookupArgsTest(unittest.TestCase):
-    def test_every_lookup_function_has_its_name_register(self):
-        # A new LOOKUP_FUNCS name must say where it takes its name before its calls inside a library are read.
-        self.assertEqual(set(wr.LOOKUP_ARGS), set(sweep.LOOKUP_FUNCS))
 
 
 class CheckTest(unittest.TestCase):
@@ -482,27 +485,24 @@ class CheckTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_fixed_names_and_lookup_reached_opens_hold(self):
-        self.assertEqual(wr.check(self.allow, self.head + 'call f dlsym\n  reached f\n  name "x"\n'
-                                  "call g dlsym\n  reached DSO_bind_func DSO_METHOD_openssl\n  open g: why\n"), [])
+    def test_fixed_names_hold(self):
+        self.assertEqual(wr.check(self.allow, self.head + 'call f dlsym\n  name "x"\n'), [])
 
-    def test_an_open_call_reached_past_lookup_funcs_needs_a_hand_line(self):
-        for reach in ("f g", "-", "(pointer)", "DSO_bind_func (address)"):
-            with self.subTest(reached=reach):
-                errs = wr.check(self.allow, self.head + "call f dlsym\n  reached %s\n  open f: why\n" % reach)
-                self.assertEqual(len(errs), 1)
-                self.assertIn('f: why, reached by %s: read by hand where its names come from, then add the line '
-                              '"hand f forwards EXPORT ... (#ISSUE)" or "hand f forwards none (#ISSUE)"'
-                              % (reach if reach != "-" else "no export"), errs[0])
-                self.assertEqual(wr.check(self.allow, self.head + "call f dlsym\n  reached %s\n  open f: why\n"
-                                          "hand f forwards none (#1)\n" % reach), [])
+    def test_every_open_call_needs_a_hand_line(self):
+        errs = wr.check(self.allow, self.head + "call g dlsym\n  open g: why\n")
+        self.assertEqual(errs, ['%s: g: why: read by hand where its names come from, then add the line '
+                                '"hand g forwards EXPORT ... (#ISSUE)" or "hand g forwards none (#ISSUE)"' % PLACE])
+        for fw in ("none", "DSO_bind_func DSO_METHOD_openssl"):
+            with self.subTest(forwards=fw):
+                self.assertEqual(wr.check(self.allow, self.head + "call g dlsym\n  open g: why\nhand g forwards %s (#1)\n"
+                                          % fw), [])
 
     def test_hand_lines_are_held(self):
-        body = "call g dlsym\n  reached (pointer)\n  open g: why\n"
+        body = "call g dlsym\n  open g: why\n"
         self.assertEqual(wr.check(self.allow, self.head + body + "hand g forwards DSO_bind_func\n")[0],
                          "%s: hand g forwards DSO_bind_func is not %s" % (PLACE, wr.HAND_FORMAT))
-        self.assertEqual(wr.check(self.allow, self.head + 'call f dlsym\n  reached f\n  name "x"\nhand g forwards none (#1)\n'),
-                         ["%s: hand g names no call the block lists open past LOOKUP_FUNCS: drop it" % PLACE])
+        self.assertEqual(wr.check(self.allow, self.head + 'call f dlsym\n  name "x"\nhand g forwards none (#1)\n'),
+                         ["%s: hand g names no call the block lists open: drop it" % PLACE])
         self.assertEqual(wr.check(self.allow, self.head + body + "hand g forwards fix_other (#1)\n"),
                          ["%s: fix_other forwards a caller's name through g and is not in LOOKUP_FUNCS" % PLACE])
 

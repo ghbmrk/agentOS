@@ -17,51 +17,41 @@ library's bytes and its debug symbols, so a new pin's reading is a diff of tools
   missing, or holds another build ID, is an error.
 
 The read, per library (objdump and readelf from binutils; all addresses from the library itself, function
-names and extents from the debug file's symbol table), trusts one shape and nothing else (#6877):
-  1. dlsym's and dlvsym's PLT stubs and GOT slots come from the relocations; every call or tail jump to
-     one, direct or through the slot, is a call site, in the function holding it. Any other reference
-     to a sink (a lea or load of its stub or slot, a data relocation naming it) takes its address: the
-     holder is listed open, reached by "(address)". A call inside the library to one of its own
-     LOOKUP_FUNCS exports (DSO_bind_func, a systemd sentinel) is a call site too, judged on the register
-     that export takes its name in (LOOKUP_ARGS; the variadic sentinels' calls are always open). Code
-     outside the PLT under no function symbol owns its sites as "(code@ADDR)", always open, reached by
-     "(unowned)", and a call or jump from it into a function adds "(unowned)" to that function's walk.
+names and extents from the debug file's symbol table), trusts one shape and nothing else (#6877), for any
+bytes a changed upstream binary may hold, not only a compiler's output:
+  1. Every call site is listed, in the function holding it, or as "(code@ADDR)" for code outside the PLT
+     under no function symbol (always open). A call site is a call or jmp to dlsym's or dlvsym's PLT stub,
+     or through its GOT slot. Any other reference to a sink's stub or slot (a lea or load in code, a data
+     relocation) takes its address, and its holder is listed open. A transfer into the PLT other than to
+     an import stub's start, or a read of the lazy resolver's reserved GOT slots, is listed open as
+     "(resolver)". A direct transfer that lands inside a decoded instruction, or on bytes the disassembly
+     did not decode, is listed open as "(hidden)".
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
      or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
-     rebound by the loader to another definition), writes the name register in the call's basic block, and the instructions
-     between name no form of %rsi, write it implicitly (string instructions), branch or call, and no
-     direct transfer of any kind (jump, call, loop) lands after the load; and the
-     function holds no indirect jump (which could land between them). Every other call is open: a
-     caller's argument, a table, a stack slot, a loop, a switch. The read models no stack, memory or
-     control flow beyond that, so nothing it models can be wrong in a way that passes.
-  3. The exports reaching a function are the first exports met walking back over direct calls and tail
-     jumps, a transfer into another function's interior counting as a call of it; a function on that walk
-     whose address (start or interior) is taken by a lea or a relocation adds "(pointer)", since its
-     callers through the pointer are not read, and an export the walk stops at that is entered other than
-     by a call or jmp to its start (a conditional or loop transfer, a jump into its interior, another
-     function's extent covering its start, or an instruction before it, padding skipped, that can run on
-     into it) adds "(entry)"; each such way in is a caller edge too. Every rule holds for any bytes, not
-     only a compiler's output.
+     rebound by the loader to another definition), writes %rsi in the call's basic block; the
+     instructions between name no form of %rsi, write it implicitly (string instructions), branch or
+     call; no direct transfer of any kind lands after the load; and the function holds no indirect jump.
+  3. Every other call is open, and passes only with a hand line tied to its pin. The read walks no
+     callers and trusts no export: who enters a function, and how, is the hand read's to answer.
 
-The listing, one block per pinned file, sorted, with no addresses so that only a change of what the
-library does changes it:
+The listing, one block per pinned file, sorted, with no addresses (but "(code@ADDR)") so that only a
+change of what the library does changes it:
   [GLOB sha256=HEX]
-  call FUNCTION SINK            a function calling dlsym or dlvsym (SINK), or taking its address
-    reached EXPORT ...          the exports reaching it, "(pointer)", "(address)", "(entry)", "(unowned)",
-                                or "-" for none
+  call FUNCTION SINK            a function calling dlsym or dlvsym (SINK), taking its address, or
+                                reaching "(resolver)" or "(hidden)" code
     name "NAME"                 a call whose name is fixed
     open FUNCTION: WHY          a call whose name is not
   hand FUNCTION forwards EXPORT ... (#ISSUE)   written by a person, never by `read` (below)
 
 `check` (CI, tests/test_wrapper_reads.py) needs no binaries: the listing holds one block per [wrapper]
-pin and no other; an open call passes when every entry of its reached line is an export in
-LOOKUP_FUNCS (the sweep counts each as a lookup of its own); any other open call fails until the block
-holds a hand line for its function, written after reading by hand where its names come from, naming
-each export that forwards a caller's name (each in LOOKUP_FUNCS) or none, and the issue of that read.
-`read` updates the listing in place: it replaces the block of each pin it read, keeps the blocks of
-pins not under ROOT, and carries a block's hand lines only while its pin is unchanged, so new bytes
-are read by hand again. A pin bump so fails until the listing is read at the new bytes, and the diff
-is the review.
+pin and no other, and every open call has a hand line for its function in its block. A hand line is
+written after reading by hand where the function's names come from, over every way it is entered (calls,
+pointers, fall-through, in-library callers of the exports it names), and names each export that forwards
+a caller's name (each in LOOKUP_FUNCS, which the sweep counts as a lookup of its own) or none, and the
+issue of that read. `read` updates the listing in place: it replaces the block of each pin it read,
+keeps the blocks of pins not under ROOT, and carries a block's hand lines only while its pin is
+unchanged, so new bytes are read by hand again. A pin bump so fails until the listing is read at the new
+bytes, and the diff is the review.
 x86-64 code only. Standard library, readelf and
 objdump only. Exit 0 on success, 1 on a failed check, 2 on bad input.
 """
@@ -101,11 +91,6 @@ for _n in range(8, 16):
 PREFIXES = {"notrack", "bnd", "lock", "rep", "repz", "repnz", "repe", "repne", "data16", "cs", "ds"}
 # Instructions that write %rsi without naming it: the string instructions.
 IMPLICIT_ARG = re.compile(r"^(movs|lods|cmps|scas|outs|stos|ins)[bwlqd]?$")
-# The register each LOOKUP_FUNCS export takes its name in (#6877: a call to one inside its own library is a
-# call site too); None for the variadic sentinels, whose names no register holds; "-" for an export that
-# takes no name (DSO_METHOD_openssl returns its table, read as a pointer instead).
-LOOKUP_ARGS = {"dlsym": "rsi", "dlvsym": "rsi", "DSO_bind_func": "rsi", "DSO_global_lookup": "rdi",
-               "dlsym_many_or_warn_sentinel": None, "dlopen_many_sym_or_warn_sentinel": None, "DSO_METHOD_openssl": "-"}
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
 
 
@@ -154,11 +139,6 @@ def parse_insn(addr, text):
     return Insn(addr, mnem, split_ops(rest) if rest else [], ref, target)
 
 
-def padding(i):
-    """Whether I is alignment padding: a nop of any width (outside every function's extent, by the caller)."""
-    return i.mnem in ("nop", "nopw", "nopl", "nopq") or (i.mnem == "xchg" and i.ops == ["%ax", "%ax"])
-
-
 class Library:
     """One library's code and data, as readelf and objdump read them, with names from its debug file."""
 
@@ -175,12 +155,6 @@ class Library:
             t = l.split()
             if t and t[0] == "GNU_RELRO":
                 self.relro.append((int(t[2], 16), int(t[2], 16) + int(t[5], 16)))
-        self.exports = collections.defaultdict(set)  # address -> export names
-        for l in tool("readelf", "-W", "--dyn-syms", str(path)).splitlines():
-            t = l.split()
-            if len(t) >= 8 and t[0].endswith(":") and t[3] in ("FUNC", "IFUNC") and t[6] != "UND" \
-                    and t[4] in ("GLOBAL", "WEAK") and t[5] in ("DEFAULT", "PROTECTED"):
-                self.exports[int(t[1], 16)].add(t[7].split("@")[0])
         self.relocs, self.kinds = {}, {}  # slot address -> ("addr", target) | ("sym", name); -> relocation type
         for l in tool("readelf", "-W", "-r", str(path)).splitlines():
             t = l.split()
@@ -228,7 +202,9 @@ class Library:
             if m:
                 self.insns.append(parse_insn(int(m.group(1), 16), m.group(2)))
                 stub.append(section.startswith(".plt"))
+        self._resync(stub)
         self.at = {i.addr: n for n, i in enumerate(self.insns)}
+        self.plt_starts = sorted(self.plt)
         self.unowned, run = {}, None  # insn index -> UNOWNED owner of code outside PLT under no function symbol
         for n, i in enumerate(self.insns):
             if stub[n] or self.func_at(i.addr) is not None:
@@ -247,6 +223,21 @@ class Library:
                 if f is not None:
                     self.indirect.add(f)
 
+    def _resync(self, stub):
+        """Decode each function from its own start: a linear sweep that met data in the text (an assembler's
+        tables) can run on across a start, so each such function, to the next start, is decoded again."""
+        addrs = [i.addr for i in self.insns]
+        have, code = set(addrs), [(x[1], x[1] + x[2]) for x in self.sections if "X" in x[4]]
+        top = max(b for a, b in code) if code else 0
+        redo = [(s, self.starts[k + 1] if k + 1 < len(self.starts) else top) for k, s in enumerate(self.starts)
+                if s not in have and any(a <= s < b for a, b in code)]
+        for s, end in reversed(redo):  # from the last, so earlier indexes stand
+            new = [parse_insn(int(m.group(1), 16), m.group(2)) for m in map(LINE.match, tool(
+                "objdump", "-d", "-w", "--no-show-raw-insn", "--start-address=%d" % s, "--stop-address=%d" % end,
+                str(self.path)).splitlines()) if m]
+            lo, hi = bisect.bisect_left(addrs, s), bisect.bisect_left(addrs, end)
+            self.insns[lo:hi], stub[lo:hi] = new, [False] * len(new)
+
     def func_at(self, addr):
         """The start of the function holding ADDR, or None."""
         k = bisect.bisect_right(self.starts, addr) - 1
@@ -257,14 +248,22 @@ class Library:
     def name(self, start):
         return self.funcs[start][0] if start in self.funcs else "0x%x" % start
 
-    def slot_func(self, off):
-        """The function whose address the .got slot at OFF holds, or None. Code reads the GOT rip-relative, so the
-        code loading the slot, not the slot, takes the address; a call or jmp through it is a call."""
-        if off not in self.relocs or (self.section_of(off) or ("",))[0] != ".got":
+    def plt_kind(self, addr):
+        """None outside the PLT; "import" at a stub's start for another import; the sink's name anywhere in its
+        stub; else "resolver" (the lazy-binding entry, a stub's interior, a lazy slot's push-and-jump)."""
+        s = self.section_of(addr)
+        if not s or not s[0].startswith(".plt"):
             return None
-        kind, v = self.relocs[off]
-        c = self.by_name(v) if kind == "sym" else ("func", self.func_at(v))
-        return c[1] if c[0] == "func" else None
+        k = bisect.bisect_right(self.plt_starts, addr) - 1
+        a = self.plt_starts[k] if k >= 0 else None
+        if a is not None and self.plt[a] in SINKS and self.section_of(a) == s:
+            return self.plt[a]
+        return "import" if addr in self.plt else "resolver"
+
+    def reserved(self, addr):
+        """Whether ADDR is in .got.plt's three reserved slots (the dynamic section, the link map, the resolver)."""
+        s = next((s for s in self.sections if s[0] == ".got.plt"), None)
+        return bool(s) and s[1] <= addr < s[1] + 24
 
     def section_of(self, addr):
         for s in self.sections:
@@ -297,163 +296,63 @@ class Library:
             return None
         return raw.decode()
 
-    def callee(self, insn):
-        """What a call or jump INSN goes to: ("sink", name), ("func", start), ("import", name) or None."""
-        if insn.target is not None:
-            if insn.target in self.plt:
-                n = self.plt[insn.target]
-                return self.by_name(n)
-            if insn.target in self.funcs:
-                return ("func", insn.target)
-            return None
-        if insn.ops and insn.ops[0].startswith("*") and insn.ref is not None and insn.ref in self.relocs:
-            r = self.relocs[insn.ref]
-            if r[0] == "sym":
-                return self.by_name(r[1])
-            if r[1] in self.funcs:
-                return ("func", r[1])
-        return None
-
-    def by_name(self, n):
-        if n in SINKS:
-            return ("sink", n)
-        for a, names in self.exports.items():
-            if n in names and a in self.funcs:
-                return ("func", a)
-        return ("import", n)
-
-
 class Reader:
-    """The call sites, their fixed names and the exports reaching them, of one Library."""
+    """The call sites of dlsym and dlvsym in one Library, with their fixed names."""
 
     def __init__(self, lib):
         self.lib = L = lib
-        self.callers = collections.defaultdict(set)  # function start -> {caller start}
-        self.takers = collections.defaultdict(set)  # function or object start -> {holder: start or "(section)"}
-        self.sites = []  # (insn index, function start, sink)
-        self.taken = set()  # (holder: function or object start, or "(section)"; sink): a sink's address taken
-        self.entered = set()  # function starts entered other than by a call or jmp to the start (jcc, loop, interior)
+        self.sites = []  # (insn index, owner: function start or "(code@ADDR)", sink)
+        self.opens = set()  # (holder: function or object start, or a string; sink or marker; why)
         slots = {off: v[1] for off, v in L.relocs.items() if v[0] == "sym" and v[1] in SINKS}
-        stubs = {a: n for a, n in L.plt.items() if n in SINKS}
         for off, sink in slots.items():
             if L.kinds.get(off) not in ("JUMP_SLOT", "GLOB_DAT"):  # a data relocation naming it: stored
-                o = L.object_of(off)
-                self.taken.add((o[0] if o else "(%s)" % (L.section_of(off) or ("data",))[0], sink))
-        for n, i in enumerate(L.insns):
-            f = L.func_at(i.addr)
-            if f is None:
-                f = L.unowned.get(n)  # code no symbol covers is a caller of its own, always read as open
-                if f is None:
-                    continue  # a PLT stub
-            branch = i.mnem.startswith(("call", "jmp"))
-            through = branch and i.ops and i.ops[0].startswith("*")
-            if (i.ref in slots or i.ref in stubs) and not through:
-                self.taken.add((f, slots.get(i.ref) or stubs[i.ref]))
-            if i.target in stubs and not branch:
-                self.taken.add((f, stubs[i.target]))
-            if branch:
-                c = L.callee(i)
-                if c and c[0] == "sink":
-                    self.sites.append((n, f, c[1]))
-                elif c and c[0] == "func" and c[1] != f:
-                    self.callers[c[1]].add(f)
-                    for e in sorted(L.exports.get(c[1], ())):
-                        if LOOKUP_ARGS.get(e, "-") != "-":  # a lookup export called inside its own library
-                            self.sites.append((n, f, e))
-                    continue
-            if i.target is not None:
-                g = L.func_at(i.target)  # a transfer into another function's interior calls it too
-                if g is not None and g != f:
-                    self.callers[g].add(f)
-                    self.entered.add(g)
-            if i.ref is not None and not through:
-                tgt = L.slot_func(i.ref) or L.func_at(i.ref) or (L.object_of(i.ref) or (None,))[0]  # a GOT load takes it
-                if tgt is not None and tgt != f:
-                    self.takers[tgt].add(f)
+                self.opens.add((self.holder(off), sink, TAKEN % sink))
         for off, (kind, v) in L.relocs.items():
-            if kind != "addr" or L.slot_func(off):  # a GOT slot holds its address only for the code loading it
-                continue
-            tgt = L.func_at(v) or (L.object_of(v) or (None,))[0]
-            if tgt is None:
-                continue
-            o = L.object_of(off)
-            holder = o[0] if o else "(%s)" % ((L.section_of(off) or ("data",))[0])
-            if holder != tgt:
-                self.takers[tgt].add(holder)
-        self._fallen_into()
-        self._reached = {}
+            k = L.plt_kind(v) if kind == "addr" else None
+            if k not in (None, "import"):
+                self.opens.add((self.holder(off), k if k != "resolver" else RESOLVER, TAKEN % k if k in SINKS
+                                else OPEN_RESOLVER))
+        for n, i in enumerate(L.insns):
+            f = L.func_at(i.addr) or L.unowned.get(n)  # code no symbol covers is an owner of its own, always open
+            if f is None:
+                continue  # a PLT stub
+            branch = i.mnem.startswith(("call", "jmp"))
+            through = branch and bool(i.ops) and i.ops[0].startswith("*")
+            if i.ref is not None:
+                if through and i.ref in slots:
+                    self.sites.append((n, f, slots[i.ref]))
+                elif i.ref in slots:
+                    self.opens.add((f, slots[i.ref], TAKEN % slots[i.ref]))
+                elif L.reserved(i.ref):
+                    self.opens.add((f, RESOLVER, OPEN_RESOLVER))
+                k = L.plt_kind(i.ref)
+                if k in SINKS:
+                    self.opens.add((f, k, TAKEN % k))
+                elif k == "resolver":
+                    self.opens.add((f, RESOLVER, OPEN_RESOLVER))
+            if i.target is not None:
+                k = L.plt_kind(i.target)
+                if k in SINKS and branch and i.target in L.plt:
+                    self.sites.append((n, f, k))
+                elif k in SINKS:  # a jcc, loop or other transfer to the stub, or into it
+                    self.opens.add((f, k, TAKEN % k))
+                elif k == "resolver":
+                    self.opens.add((f, RESOLVER, OPEN_RESOLVER))
+                elif k is None and i.target not in L.at:
+                    self.opens.add((f, HIDDEN, OPEN_HIDDEN))
 
-    def _fallen_into(self):
-        """Ways into a function that are no transfer, read for any bytes, not only a compiler's: the last
-        instruction before its start, padding skipped, can run on into it (it is no ret, jmp, ud2, hlt or int3,
-        nor a call to an import that never returns), or another function's extent covers its start. Each is a
-        caller edge from the code it comes from, and marks the function entered."""
-        L, addrs, open_ = self.lib, [i.addr for i in self.lib.insns], []  # open_: (end, start) of extents begun
-        for s in L.starts:
-            k = L.at.get(s)
-            open_ = [(e, g) for e, g in open_ if e > s]
-            froms = {g for e, g in open_}  # extents covering S
-            open_.append((L.funcs[s][1], s))
-            if k is None:  # the start is inside an instruction the disassembly decoded across it
-                froms.add(self.owner(bisect.bisect_left(addrs, s) - 1))
-            else:
-                k -= 1
-                while k >= 0 and padding(L.insns[k]) and L.func_at(L.insns[k].addr) is None:  # a function's nop runs
-                    k -= 1
-                if k >= 0 and not self.ends(L.insns[k]):
-                    froms.add(self.owner(k))
-            froms.discard(s)
-            if froms:
-                self.entered.add(s)
-                self.callers[s] |= froms
+    def holder(self, off):
+        o = self.lib.object_of(off)
+        return o[0] if o else "(%s)" % (self.lib.section_of(off) or ("data",))[0]
 
-    def owner(self, k):
-        """The function, or the unowned-code owner, holding instruction K."""
-        L = self.lib
-        if k < 0:
-            return UNOWNED % 0
-        return L.func_at(L.insns[k].addr) or L.unowned.get(k) or UNOWNED % L.insns[k].addr
-
-    def ends(self, i):
-        """Whether execution never runs on past instruction I."""
-        if i.mnem.startswith(("ret", "jmp", "iret")) or i.mnem in ("ud0", "ud1", "ud2", "hlt", "int3"):
-            return True
-        c = self.lib.callee(i) if i.mnem.startswith("call") else None
-        return bool(c and c[0] == "import" and c[1] in NORETURN)
-
-    def reached(self, start):
-        """The first exports met walking back over direct calls and tail jumps from START, plus POINTER_MARK when
-        the walk meets a function whose address is taken: its callers through that pointer are not read."""
-        if start in self._reached:
-            return self._reached[start]
-        seen, todo, out = {start}, [start], set()
-        while todo:
-            s = todo.pop()
-            if isinstance(s, str):  # code under no function symbol: its callers are not read
-                out.add(UNOWNED_MARK)
-                continue
-            if self.takers.get(s):
-                out.add(POINTER_MARK)
-            if s in self.lib.exports:  # the walk stops here only if every way in is a call or jmp to the start
-                out |= self.lib.exports[s]
-                if s in self.entered:
-                    out.add(ENTRY_MARK)
-                continue
-            for nxt in self.callers.get(s, ()):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    todo.append(nxt)
-        self._reached[start] = out
-        return out
-
-    def fixed(self, n, reg):
-        """The name the call at instruction N is given in register REG, when it is in the one shape read as
-        fixed: a rip-relative lea of a read-only string, or a load into REG of a RELRO pointer to one that only a
+    def fixed(self, n):
+        """The name the call at instruction N is given in %rsi, when it is in the one shape read as fixed: a
+        rip-relative lea of a read-only string, or a load into %rsi of a RELRO pointer to one that only a
         RELATIVE relocation (no symbol, so the loader cannot rebind it) fills, in the call's basic block, with only
-        instructions between that name no form of REG and neither branch nor call nor write it implicitly; in a
+        instructions between that name no form of %rsi and neither branch nor call nor write it implicitly; in a
         function holding no indirect jump. Else None."""
-        L, f = self.lib, self.lib.func_at(self.lib.insns[n].addr)
-        if reg is None or f is None or f in L.indirect:
+        L, f, reg = self.lib, self.lib.func_at(self.lib.insns[n].addr), "rsi"
+        if f is None or f in L.indirect:
             return None
         for k in range(n - 1, max(n - 1 - WINDOW, -1), -1):
             i, after = L.insns[k], L.insns[k + 1]
@@ -475,19 +374,14 @@ class Reader:
         """The listing lines of this library (no header)."""
         L, calls = self.lib, collections.defaultdict(set)
         for n, f, sink in self.sites:
-            name = self.fixed(n, LOOKUP_ARGS[sink])
-            why = OPEN_UNOWNED if isinstance(f, str) else OPEN_VARIADIC if LOOKUP_ARGS[sink] is None \
-                else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
-            calls[(f if isinstance(f, str) else L.name(f), f, sink)].add(("name", name) if name is not None else ("open", why))
-        for holder, sink in self.taken:
-            calls[(describe(L, holder) if not isinstance(holder, str) else holder, holder, sink)].add(
-                ("open", TAKEN % sink))
+            name = self.fixed(n)
+            why = OPEN_UNOWNED if isinstance(f, str) else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
+            calls[(f if isinstance(f, str) else L.name(f), sink)].add(("name", name) if name is not None else ("open", why))
+        for holder, sink, why in self.opens:
+            calls[(holder if isinstance(holder, str) else describe(L, holder), sink)].add(("open", why))
         lines = []
-        for (fname, f, sink), leaves in sorted(calls.items(), key=lambda kv: (kv[0][0], kv[0][2])):
-            reach = {UNOWNED_MARK} if f in L.unowned.values() else set() if isinstance(f, str) else self.reached(f)
-            if any(o == ("open", TAKEN % sink) for o in leaves):
-                reach = reach | {TAKEN_MARK}
-            lines += ["call %s %s" % (fname, sink), "  reached " + (" ".join(sorted(reach)) or "-")]
+        for (fname, sink), leaves in sorted(calls.items()):
+            lines.append("call %s %s" % (fname, sink))
             lines += sorted('  name "%s"' % o[1] if o[0] == "name" else "  open %s: %s" % (fname, o[1]) for o in leaves)
         return lines
 
@@ -511,16 +405,13 @@ def build_id(path):
 
 HAND = re.compile(r"^hand (\S+) forwards (none|\S+(?: \S+)*) \(#\d+\)$")
 TAKEN = "the address of %s is taken"
-POINTER_MARK, TAKEN_MARK, UNOWNED_MARK, ENTRY_MARK = "(pointer)", "(address)", "(unowned)", "(entry)"  # in a reached line: callers the read cannot see
+RESOLVER, HIDDEN = "(resolver)", "(hidden)"
+OPEN_RESOLVER = "it reaches the PLT other than at an import stub's start, or the lazy resolver's GOT slots"
+OPEN_HIDDEN = "a direct transfer lands on bytes the disassembly did not decode as an instruction start"
 UNOWNED = "(code@%x)"  # the owner of a run of code under no function symbol (hand assembly without .type/.size)
 OPEN_NAME = "the name is not a fixed string loaded just before the call"
 OPEN_INDIRECT = "the function holds an indirect jump"
-OPEN_VARIADIC = "the names are variadic arguments"
 OPEN_UNOWNED = "the call is in code under no function symbol"
-NORETURN = {"__stack_chk_fail", "__stack_chk_fail_local", "__fortify_fail", "__chk_fail", "abort", "exit", "_exit",
-            "_Exit", "quick_exit", "__assert_fail", "__assert_perror_fail", "__libc_fatal", "longjmp", "_longjmp",
-            "siglongjmp", "__longjmp_chk", "pthread_exit", "err", "errx", "verr", "verrx", "__cxa_throw",
-            "__cxa_rethrow", "_Unwind_Resume"}  # imports that never return (glibc's and libgcc's noreturn)
 WINDOW = 16  # instructions read back from a call for its name
 
 
@@ -614,12 +505,9 @@ def check(allow, listing_text):
         for l in lines:
             t = l.split()
             if t[0] == "call":
-                call, reach = t[1], []
-            elif t[0] == "reached":
-                reach = [e for e in t[1:] if e != "-"]
+                call = t[1]
             elif t[0] == "open" and call is not None:
-                if not reach or any(e not in sweep.LOOKUP_FUNCS for e in reach):
-                    needs.setdefault(call, (l.split(": ", 1)[1], reach))
+                needs.setdefault(call, l.split(": ", 1)[1])
             elif t[0] == "hand":
                 m = HAND.match(l)
                 if not m:
@@ -627,12 +515,11 @@ def check(allow, listing_text):
                     continue
                 hand[m.group(1)] = m.group(2).split()
         for f in sorted(set(needs) - set(hand)):
-            why, reach = needs[f]
-            errs.append('%s: %s: %s, reached by %s: read by hand where its names come from, then add the line '
+            errs.append('%s: %s: %s: read by hand where its names come from, then add the line '
                         '"hand %s forwards EXPORT ... (#ISSUE)" or "hand %s forwards none (#ISSUE)"'
-                        % (g, f, why, " ".join(reach) or "no export", f, f))
+                        % (g, f, needs[f], f, f))
         for f in sorted(set(hand) - set(needs)):
-            errs.append("%s: hand %s names no call the block lists open past LOOKUP_FUNCS: drop it" % (g, f))
+            errs.append("%s: hand %s names no call the block lists open: drop it" % (g, f))
         for f, es in sorted(hand.items()):
             for e in es:
                 if e != "none" and e not in sweep.LOOKUP_FUNCS:
