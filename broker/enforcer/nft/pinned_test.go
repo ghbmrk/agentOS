@@ -101,3 +101,21 @@ func TestPairDeviceFirst(t *testing.T) {
 		t.Errorf("a pair naming no device: paths %v (err %v)", got, err)
 	}
 }
+
+// TestPairsRefusesAnUnknownDevice (NET-3): pairs itself refuses a pair
+// naming no device of the document, rather than relying on policy.Encode
+// having refused it first in compiled (defence in depth). Mutant: the
+// `dev == nil` clause gone, which reads a nil device's network.
+func TestPairsRefusesAnUnknownDevice(t *testing.T) {
+	d, l := fixturePolicy(), fixtureLayout()
+	devs, err := devices(d, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []policy.Pair{{A: "nobody", B: "printer"}, {A: "printer", B: "nobody"}} {
+		d.Pairs = []policy.Pair{p}
+		if got, err := pairs(d, l, devs); !errors.Is(err, ErrPolicy) || got != nil {
+			t.Errorf("pair %v: paths %v (err %v), want ErrPolicy", p, got, err)
+		}
+	}
+}
