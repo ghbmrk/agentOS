@@ -28,9 +28,9 @@ bytes a changed upstream binary may hold, not only a compiler's output:
      did not decode, is listed open as "(hidden)".
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
      or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
-     rebound by the loader to another definition), writes %rsi in the call's basic block; the
-     instructions between name no form of %rsi, write it implicitly (string instructions), branch,
-     call or fail to decode ("(bad)"); no direct transfer of any kind lands after the load; and the function holds no indirect jump.
+     rebound by the loader to another definition), with no prefix, writes %rsi in the call's basic block; each
+     instruction between is a no-op or a mov from one general register to another, neither %rsi,
+     whatever its prefixes (an allow-test: any other instruction breaks the shape); no direct transfer of any kind lands after the load; and the function holds no indirect jump.
   3. Every other call is open, and passes only with a hand line tied to its pin. The read walks no
      callers and trusts no export: who enters a function, and how, is the hand read's to answer.
 
@@ -90,8 +90,7 @@ for _n in range(8, 16):
 
 PREFIXES = {"notrack", "bnd", "lock", "rep", "repz", "repnz", "repe", "repne", "data16", "addr32", "cs", "ds", "es", "fs",
             "gs", "ss", "xacquire", "xrelease"}  # addr32: ld relaxes a call through a GOTPCRELX slot to "addr32 call"
-# Instructions that write %rsi without naming it: the string instructions.
-IMPLICIT_ARG = re.compile(r"^(movs|lods|cmps|scas|outs|stos|ins)[bwlqd]?$")
+REX = re.compile(r"^rex(\.[WRXB]+)?$")  # objdump prints a REX byte the instruction does not need as a word of its own
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
 
 
@@ -119,25 +118,37 @@ def split_ops(s):
     return out + [cur.strip()] if cur.strip() else out
 
 
-Insn = collections.namedtuple("Insn", "addr mnem ops ref target")
+Insn = collections.namedtuple("Insn", "addr mnem ops ref target pre")  # PRE: the prefix words, in order
 
 
 def parse_insn(addr, text):
     """The Insn of one objdump line: REF is the address a rip-relative operand names (objdump's # comment),
     TARGET the address a direct call or jump goes to."""
     text, _, comment = text.partition("#")
-    words = text.split(None, 1)
-    while words and words[0] in PREFIXES and len(words) > 1:
+    words, pre = text.split(None, 1), []
+    while words and (words[0] in PREFIXES or REX.match(words[0])) and len(words) > 1:
+        pre.append(words[0])
         words = words[1].split(None, 1)
     if not words:
-        return Insn(addr, "", [], None, None)
+        return Insn(addr, "", [], None, None, ())
     mnem, rest = words[0], (words[1] if len(words) > 1 else "")
     ref = int(comment.split()[0], 16) if comment.strip() and re.match(r"^[0-9a-f]+$", comment.split()[0]) else None
     target = None
     m = re.search(r"(?:^|\s)([0-9a-f]+) <[^>]*>$", text.strip())
     if m:  # objdump spells a direct branch, call, loop or xbegin target as "HEX <label>", behind any prefix
         target, rest = int(m.group(1), 16), ""
-    return Insn(addr, mnem, split_ops(rest) if rest else [], ref, target)
+    return Insn(addr, mnem, split_ops(rest) if rest else [], ref, target, tuple(pre))
+
+
+def plain(i, reg):
+    """Whether I, between a name's load and its call, is one of the two forms that cannot change REG or leave
+    the block: a no-op, or a mov from one general register to another, neither of them REG."""
+    if i.target is not None:
+        return False
+    if i.mnem in ("nop", "nopw", "nopl", "nopq"):
+        return True
+    return i.mnem in ("mov", "movq", "movl") and len(i.ops) == 2 \
+        and all(o.startswith("%") and REG.get(o[1:]) not in (None, reg, "rip") for o in i.ops)
 
 
 class Library:
@@ -349,9 +360,8 @@ class Reader:
     def fixed(self, n):
         """The name the call at instruction N is given in %rsi, when it is in the one shape read as fixed: a
         rip-relative lea of a read-only string, or a load into %rsi of a RELRO pointer to one that only a
-        RELATIVE relocation (no symbol, so the loader cannot rebind it) fills, in the call's basic block, with only
-        instructions between that name no form of %rsi and neither branch nor call nor write it implicitly; in a
-        function holding no indirect jump. Else None."""
+        RELATIVE relocation (no symbol, so the loader cannot rebind it) fills, with no prefix, in the call's basic
+        block, with only plain() instructions between; in a function holding no indirect jump. Else None."""
         L, f, reg = self.lib, self.lib.func_at(self.lib.insns[n].addr), "rsi"
         if f is None or f in L.indirect:
             return None
@@ -360,14 +370,15 @@ class Reader:
             if after.addr in L.jumpers or after.addr in L.funcs or L.func_at(i.addr) != f:
                 return None  # the block starts after i: another path may reach the call
             if len(i.ops) == 2 and i.ops[1] == "%" + reg and i.ops[0].endswith("(%rip)") and i.ref is not None:
+                if i.pre or not re.match(r"^-?0x[0-9a-f]+\(%rip\)$", i.ops[0]):  # a segment ("%fs:") or other
+                    return None  # prefix moves the address read: not the shape
                 if i.mnem == "lea":
                     return L.string(i.ref)
                 if i.mnem in ("mov", "movq") and L.constant(i.ref) and L.relocs.get(i.ref, ("",))[0] == "addr" \
                         and i.ref not in L.kinds:  # a RELATIVE slot: a symbol's GOT or data slot may be rebound
                     return L.string(L.relocs[i.ref][1])
                 return None
-            if i.mnem.startswith(("call", "j", "ret", "loop", "xbegin", "(bad)")) or IMPLICIT_ARG.match(i.mnem) \
-                    or any(REG.get(r) == reg for r in re.findall(r"%(\w+)", " ".join(i.ops))):
+            if not plain(i, reg):  # an allow-test: anything the read does not know as harmless breaks the shape
                 return None
         return None
 

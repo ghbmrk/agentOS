@@ -447,6 +447,16 @@ __asm__(".text\n.byte 0x48,0xb8\n.type fix_open,@function\nfix_open:\n  lea .Ls(
             "a writable string": ("lea fix_buf(%rip),%rsi\n  jmp dlsym@PLT", False),
             "fixed, through the GOT slot": ("lea .Ls(%rip),%rsi\n  jmp *dlsym@GOTPCREL(%rip)", True),
             "an undecodable byte between": ("lea .Ls(%rip),%rsi\n  .byte 0x06\n  jmp dlsym@PLT", False),
+            # Security on c0d0dade: a call behind a REX byte objdump prints as a word of its own.
+            "a REX-prefixed call between": ("lea .Ls(%rip),%rsi\n  .byte 0x48\n  call fix_put\n  jmp dlsym@PLT", False),
+            "a call behind data16 data16 rex": ("lea .Ls(%rip),%rsi\n  .byte 0x66,0x66,0x48\n  call fix_put\n  jmp dlsym@PLT",
+                                                False),
+            "a REX-prefixed indirect call between": ("lea .Ls(%rip),%rsi\n  lea fix_buf(%rip),%rax\n  .byte 0x48\n"
+                                                     "  call *%rax\n  jmp dlsym@PLT", False),
+            "a register mov between": ("lea .Ls(%rip),%rsi\n  mov %r15,%rdi\n  nop\n  jmp dlsym@PLT", True),
+            "a memory mov between": ("lea .Ls(%rip),%rsi\n  mov (%rdx),%rdi\n  jmp dlsym@PLT", False),
+            "any other instruction between": ("lea .Ls(%rip),%rsi\n  add $1,%rdi\n  jmp dlsym@PLT", False),
+            "a segment prefix on the load": ("fs lea .Ls(%rip),%rsi\n  jmp dlsym@PLT", False),
         }
         for case, (body, fixed) in shapes.items():
             src = ("#include <dlfcn.h>\n__attribute__((used)) static char fix_buf[8] = \"fix_rw\";\nvoid fix_put(void) {}\n__asm__(\".text\\n.globl fix_lookup\\n"
