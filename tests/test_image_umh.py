@@ -1,0 +1,106 @@
+"""IMG-usermode-helper-pins (#6897): every target the kernel runs as a usermode helper is pinned in the image.
+The built-in sysctls (kernel.modprobe, kernel.poweroff_cmd; kernel.core_pattern in IMG-nodump) name programs
+on the verified /usr, the kernel's fixed /sbin paths resolve through the merged-/usr link, and the modules
+whose helper path is a root-writable parameter, and binfmt_misc, never load. mkosi.finalize's umh_violations
+and bluetooth_violations check them as systemd-sysctl and kmod read them; tests/test_hostcheck.py reads them
+on a boot."""
+
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from test_image import HELPER_BLOCK, MK, check, clean_tree, without_exec_allow, write  # noqa: E402
+
+HELPERS = {"drbd", "nfsd", "nfs", "ocfs2_stackglue", "uvesafb", "binfmt_misc"}
+WHY = "so the kernel runs only the program on the verified /usr (#6897)"
+SBIN_WHY = ("the kernel's fixed helper paths (/sbin/reboot, /sbin/request-key) must resolve into the verified "
+            "/usr (#6897)")
+
+
+class UsermodeHelperTest(unittest.TestCase):
+    # REQ: KRN-2
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        clean_tree(self.root)
+        without_exec_allow(self)
+
+    def refusal(self, key, v):
+        return "99-agentos-umh.conf: %s is %s; must be %s, %s" % (key, v, dict(check.UMH_SYSCTLS)[key], WHY)
+
+    def test_the_image_pins_each_sysctl_target_and_the_tree_check_runs_it(self):
+        self.assertEqual(check.UMH_SYSCTL, "usr/lib/sysctl.d/99-agentos-umh.conf")
+        self.assertEqual(check.UMH_SYSCTLS, (("kernel.modprobe", "/usr/sbin/modprobe"),
+                                             ("kernel.poweroff_cmd", "/usr/sbin/poweroff")))
+        self.assertEqual(check.CORE_PATTERN, "|/usr/bin/false")
+        shipped = (MK / "mkosi.extra" / check.UMH_SYSCTL).read_text()
+        self.assertEqual([x for x in shipped.splitlines() if not x.startswith("#")],
+                         ["%s=%s" % kv for kv in check.UMH_SYSCTLS])
+        self.assertEqual(check.umh_violations(self.root), [])
+        self.assertEqual(check.violations(self.root), [])
+        # A build that drops any one pin fails, naming it.
+        for key, want in check.UMH_SYSCTLS:
+            with self.subTest(key=key):
+                line = "%s=%s\n" % (key, want)
+                self.assertIn(line, shipped)
+                write(self.root, check.UMH_SYSCTL, shipped.replace(line, ""))
+                got = check.umh_violations(self.root)
+                self.assertIn(self.refusal(key, None), check.violations(self.root))
+                write(self.root, check.UMH_SYSCTL, shipped)
+                self.assertEqual(got, [self.refusal(key, None)])
+
+    def test_a_sysctl_that_moves_or_unsets_a_target_is_refused(self):
+        for rel, text, key, v in (
+                ("usr/lib/sysctl.d/99-zz.conf", "kernel.modprobe=/sbin/modprobe\n", "kernel.modprobe", "/sbin/modprobe"),
+                ("etc/sysctl.d/99-agentos-umh.conf", "kernel.modprobe=/usr/sbin/modprobe\n", "kernel.poweroff_cmd", None),
+                ("usr/lib/sysctl.d/99-zz.conf", "kernel/poweroff_cmd = /tmp/x\n", "kernel.poweroff_cmd", "/tmp/x"),
+                ("usr/lib/sysctl.d/99-zz.conf", "-kernel.modprobe\n", "kernel.modprobe", None),
+                ("usr/lib/sysctl.d/99-zz.conf", "kernel.modprobe=\n", "kernel.modprobe", "")):
+            with self.subTest(rel=rel, text=text):
+                f = write(self.root, rel, text)
+                got = check.umh_violations(self.root)
+                f.unlink()
+                self.assertEqual(got, [self.refusal(key, v)])
+        # An earlier file is overridden by the image's, as systemd-sysctl applies it.
+        write(self.root, "usr/lib/sysctl.d/10-early.conf", "kernel.modprobe=/tmp/x\nkernel.poweroff_cmd=/tmp/y\n")
+        self.assertEqual(check.umh_violations(self.root), [])
+
+    def test_sbin_must_be_the_merged_usr_link(self):
+        sbin = self.root / "sbin"
+        sbin.unlink()
+        self.assertEqual(check.umh_violations(self.root), ["/sbin: not a link to usr/sbin (not a link); " + SBIN_WHY])
+        sbin.mkdir()
+        self.assertEqual(check.umh_violations(self.root), ["/sbin: not a link to usr/sbin (not a link); " + SBIN_WHY])
+        sbin.rmdir()
+        sbin.symlink_to("var/sbin")
+        self.assertEqual(check.umh_violations(self.root), ["/sbin: not a link to usr/sbin (var/sbin); " + SBIN_WHY])
+        sbin.unlink()
+        sbin.symlink_to("/usr/sbin")
+        self.assertEqual(check.umh_violations(self.root), [])
+
+    def test_each_helper_module_stays_blocked(self):
+        self.assertEqual({m for m, why in check.BLOCKED_MODULES.items() if "#6897" in why}, HELPERS)
+        shipped = (MK / "mkosi.extra" / HELPER_BLOCK).read_text()
+        for m in sorted(HELPERS):
+            with self.subTest(m=m):
+                line = "install %s /bin/false\n" % m
+                self.assertIn(line, shipped)
+                self.assertIn("blacklist %s\n" % m, shipped)
+                write(self.root, HELPER_BLOCK, shipped.replace(line, ""))
+                got = check.violations(self.root)
+                write(self.root, HELPER_BLOCK, shipped)
+                self.assertEqual(got, ["modprobe.d: %s is not blocked (install %s /bin/false); %s"
+                                       % (m, m, check.BLOCKED_MODULES[m])])
+        # An earlier install line wins in kmod, so a drop-in sorted first undoes the block.
+        f = write(self.root, "etc/modprobe.d/00-x.conf", "install nfsd /sbin/modprobe --ignore-install nfsd\n")
+        self.assertIn("nfsd is not blocked", " ".join(check.violations(self.root)))
+        f.unlink()
+        self.assertEqual(check.violations(self.root), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

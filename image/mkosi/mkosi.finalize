@@ -99,8 +99,16 @@ WIFI_COMMAND_DIRS = ("usr/sbin", "usr/bin")
 WIFI_AGENTOS = ("usr/lib/agentos/agentos-ap", "usr/lib/agentos/agentos-netjoin")
 WIFI_UNITS = ("agentos-ap.service", "agentos-netjoin.service", "hostapd.service", "NetworkManager.service",
               "wpa_supplicant.service", "wpa_supplicant@.service")
-# The same chip's Bluetooth half, which nothing uses: these modules must never load (#1415).
-BLOCKED_MODULES = ("btusb", "btmtk")
+# Modules that must never load, with why: the same chip's Bluetooth half, which nothing uses (#1415), and
+# IMG-usermode-helper-pins (#6897): Linux 6.12's modules whose usermode helper root can point anywhere
+# through a module parameter or sysctl (drbd usermode_helper, nfsd cltrack_prog, nfs cache_getent,
+# ocfs2_stackglue hb_ctl_path, uvesafb v86d), and binfmt_misc, whose registered interpreters the kernel
+# runs for every exec they match (image/ASSUMPTIONS.md IMG-usermode-helper-pins-1 lists the whole class).
+BT_WHY = "the image ships no Bluetooth"
+HELPER_WHY = "its kernel usermode helper's path is a root-writable parameter (#6897)"
+BLOCKED_MODULES = {"btusb": BT_WHY, "btmtk": BT_WHY, "drbd": HELPER_WHY, "nfsd": HELPER_WHY, "nfs": HELPER_WHY,
+                   "ocfs2_stackglue": HELPER_WHY, "uvesafb": HELPER_WHY,
+                   "binfmt_misc": "a registered interpreter would run for every exec it matches (#6897)"}
 # kmod 34's modprobe.d directories (default_config_paths in libkmod/libkmod.c), highest precedence
 # first, without /run (a tmpfs on the box).
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/local/lib/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d")
@@ -586,7 +594,7 @@ def _violations(root):
             + noexec_violations(root)
             + keeper_violations(root) + isolate_violations(root) + ram_kept_violations(root)
             + kexec_loader_violations(root) + kexec_sysctl_violations(root) + bpf_violations(root)
-            + clerk_key_violations(root)
+            + umh_violations(root) + clerk_key_violations(root)
             + assembly_violations(root) + driver_violations(root) + e2e_violations(root) + package_file_violations(root))
 
 
@@ -3278,6 +3286,38 @@ def bpf_violations(root):
     return out
 
 
+# IMG-usermode-helper-pins (#6897): the kernel runs a usermode helper as root with every capability, in the
+# init namespaces, outside any unit's confinement. Linux 6.12 (Debian 6.12.107's config) names its targets
+# three ways: built-in sysctls (UMH_SYSCTLS here, and kernel.core_pattern, which dump_violations pins to
+# CORE_PATTERN), fixed /sbin paths (reboot, request-key, bridge-stp, nfsd-recall-failed), and parameters of
+# the modules BLOCKED_MODULES keeps from loading. Each sysctl must end, after every sysctl.d file, naming its
+# program on the verified /usr, and the tree's /sbin must be the merged-/usr link, so every fixed path
+# resolves into /usr too. CONFIG_UEVENT_HELPER (kernel.hotplug) is off in that kernel; the boot check reads
+# that it is absent.
+UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
+UMH_SYSCTLS = (("kernel.modprobe", "/usr/sbin/modprobe"), ("kernel.poweroff_cmd", "/usr/sbin/poweroff"))
+UMH_SBIN = ("usr/sbin", "/usr/sbin")
+
+
+def umh_violations(root):
+    """IMG-usermode-helper-pins (#6897): each UMH_SYSCTLS key ends up its value after every sysctl.d file,
+    and /sbin is a link to usr/sbin."""
+    out = []
+    for key, want in UMH_SYSCTLS:
+        v = sysctl(str(root), key)
+        if v != want:
+            out.append("%s: %s is %s; must be %s, so the kernel runs only the program on the verified /usr "
+                       "(#6897)" % (UMH_SYSCTL.rsplit("/", 1)[-1], key, v, want))
+    try:
+        to = tree_readlink(str(root), "sbin")
+    except OSError:
+        to = None
+    if to not in UMH_SBIN:
+        out.append("/sbin: not a link to usr/sbin (%s); the kernel's fixed helper paths (/sbin/reboot, "
+                   "/sbin/request-key) must resolve into the verified /usr (#6897)" % (to or "not a link"))
+    return out
+
+
 def bus_keep_violations(root, dirs):
     """#6037: each BUS_UNITS unit, its file (none for the transient agentos-kernel-reboot.service) and every
     drop-in systemd applies to it, lifts only BUS_DIR from the main side's mask: its InaccessiblePaths= is
@@ -4072,7 +4112,7 @@ def bluetooth_violations(root):
         for name, command in kmod_installs(data, (b"install", b"remove")):
             why = bypass_reason(command)
             if why:
-                out.append("%s: install/remove %s runs %s; it could load Bluetooth past its install line (#1528)"
+                out.append("%s: install/remove %s runs %s; it could load a blocked module past its install line (#1528)"
                            % (f.rel, name.decode(errors="backslashreplace"), why))
         for name, command in kmod_installs(data):
             if b"[" in name or b"\\" in name:
@@ -4082,8 +4122,8 @@ def bluetooth_violations(root):
             for m in BLOCKED_MODULES:
                 if fnmatch.fnmatchcase(m.encode(), name):
                     first.setdefault(m, command.strip(b"\t ").decode(errors="replace"))
-    return out + ["modprobe.d: %s is not blocked (install %s %s); the image ships no Bluetooth"
-                  % (m, m, REFUSE[0]) for m in BLOCKED_MODULES if first.get(m) not in REFUSE]
+    return out + ["modprobe.d: %s is not blocked (install %s %s); %s"
+                  % (m, m, REFUSE[0], why) for m, why in BLOCKED_MODULES.items() if first.get(m) not in REFUSE]
 
 
 # tmpfiles.d as systemd-tmpfiles 257.13 lists it (conf_files, highest precedence first), with a

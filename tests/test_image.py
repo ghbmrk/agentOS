@@ -86,13 +86,23 @@ NODUMP_SRC = {"usr/lib/systemd/system/agentos-localui.service":
 KEXEC_SYSCTL = "usr/lib/sysctl.d/99-agentos-kexec.conf"
 # The image's bpf sysctl (#6826), which the tree check also refuses a tree without.
 BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
+# The image's usermode-helper sysctl (#6897), which the tree check also refuses a tree without, and the
+# merged-/usr /sbin link it requires.
+UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
+
+
+def sbin_link(root):
+    p = pathlib.Path(root) / "sbin"
+    if not p.is_symlink():
+        p.symlink_to("usr/sbin")
 
 
 def nodump(root):
     for rel in NODUMP:
         write(root, rel, NODUMP_SRC.get(rel, MK / "mkosi.extra" / rel).read_text())
-    for rel in (KEXEC_SYSCTL, BPF_SYSCTL):
+    for rel in (KEXEC_SYSCTL, BPF_SYSCTL, UMH_SYSCTL):
         write(root, rel, (MK / "mkosi.extra" / rel).read_text())
+    sbin_link(root)
     noexec(root)
 
 
@@ -141,6 +151,7 @@ MAIN_SIDE_FILES = ("usr/lib/systemd/system/agentos-.service.d/50-main-side.conf"
 
 
 BT_BLOCK = "usr/lib/modprobe.d/agentos-no-bluetooth.conf"
+HELPER_BLOCK = "usr/lib/modprobe.d/agentos-no-helpers.conf"
 
 
 def without_exec_allow(test):
@@ -152,8 +163,10 @@ def without_exec_allow(test):
 
 
 def bt_block(root):
-    # The image's Bluetooth block (#1415); the tree check refuses a tree without it.
-    write(root, BT_BLOCK, (MK / "mkosi.extra" / BT_BLOCK).read_text())
+    # The image's Bluetooth block (#1415) and usermode-helper module block (#6897); the tree check refuses a
+    # tree without them.
+    for rel in (BT_BLOCK, HELPER_BLOCK):
+        write(root, rel, (MK / "mkosi.extra" / rel).read_text())
 
 
 UPLINK_REL = "usr/lib/systemd/network/20-agentos-uplink.network"
@@ -701,7 +714,7 @@ class TreeCheckTest(unittest.TestCase):
                      b"install snd_x sh -c 'modprobe btusb'"):
             with self.subTest(line):
                 write_b(self.root, b"usr/lib/modprobe.d/zz-x.conf", line + b"\n")
-                self.assertIn("could load Bluetooth", " ".join(check.violations(self.root)))
+                self.assertIn("could load a blocked module", " ".join(check.violations(self.root)))
         for line in (b"install snd_x /sbin/modprobe --ignore-remove snd_x", b"install snd_x /bin/true",
                      b"install snd_x modprobe -q snd_y --first-time", b"blacklist btusb",
                      b"install snd_x modprobe --ignore- snd_y"):
@@ -3220,7 +3233,7 @@ class ConfFilesTest(unittest.TestCase):
         self.assertIn("forwarding must stay 0", self.v())
         link(self.root, "etc/sysctl.d/99-sysctl.conf", "../sysctl.conf")
         self.assertEqual([f.rel for f in check.sysctl_files(self.root)][-2:],
-                         ["usr/lib/sysctl.d/99-agentos-nodump.conf", "etc/sysctl.d/99-sysctl.conf"])
+                         ["usr/lib/sysctl.d/99-agentos-umh.conf", "etc/sysctl.d/99-sysctl.conf"])
         self.assertIn("etc/sysctl.d/99-sysctl.conf: unreadable (etc/sysctl.d/99-sysctl.conf is a link to ../sysctl.conf;",
                       self.v())
 
@@ -6028,7 +6041,7 @@ class ExecAllowTest(unittest.TestCase):
                                    ("usr/lib/systemd/system-generators/y", "mask")} | {
                                    (rel, self.entry((MK / "mkosi.extra" / rel).read_text()))
                                    for rel in (self.TPM, BT_BLOCK, "usr/lib/sysctl.d/99-agentos-nodump.conf", KEXEC_SYSCTL,
-                                               BPF_SYSCTL)})
+                                               BPF_SYSCTL, UMH_SYSCTL, HELPER_BLOCK)})
         self.assertEqual(self.v(allowed), [])
         self.assertNotEqual(self.v(allowed - {("usr/lib/systemd/system-generators/y", "mask")}), [])
 
@@ -9175,7 +9188,7 @@ class EveryCheckCalledTest(unittest.TestCase):
               "credstore_violations", "stray_violations", "manager_environment_violations", "unit_made_dirs",
               "unit_made_paths", "unit_made_refusals", "user_unit_made_dir_violations", "inside_refusals", "gpt_auto_violations", "noexec_violations",
               "keeper_violations", "isolate_violations", "ram_kept_violations", "kexec_loader_violations",
-              "kexec_sysctl_violations", "bpf_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
+              "kexec_sysctl_violations", "bpf_violations", "umh_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
               "e2e_violations", "package_file_violations")
 
     def checks(self):
