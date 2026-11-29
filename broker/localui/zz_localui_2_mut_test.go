@@ -282,9 +282,9 @@ func adoptSIMNamesEachAnswer(t *testing.T) {
 	r := newRecoveryRig(t)
 	r.signIn()
 	o := wrapOwner(r.rig, nil)
-	r.post("/line/sim", url.Values{"code": {owner.UnlockProofPrefix + "x"}})
-	if o.calls[localapi.OpSIM] != 0 {
-		t.Fatal("a proof as the code reached agentosd")
+	w := r.post("/line/sim", url.Values{"code": {owner.UnlockProofPrefix + "x"}})
+	if o.calls[localapi.OpSIM] != 0 || !strings.Contains(html.UnescapeString(w.Body.String()), wrongCodeText) {
+		t.Fatalf("a proof as the code reached agentosd or was not named wrong: %d\n%s", o.calls[localapi.OpSIM], w.Body)
 	}
 	for _, c := range []struct {
 		a    localapi.Answered
@@ -322,8 +322,8 @@ func pausedAnswersAlone(t *testing.T) {
 		t.Fatalf("unknown paused path: %d %q", w.Code, w.Body)
 	}
 	big := strings.NewReader("grant=" + strings.Repeat("a", 17<<10))
-	if w := r.do("POST", "/paused/", url.Values{}, func(req *http.Request) { req.Body = noCloser{big}; req.ContentLength = -1 }); w.Code != http.StatusBadRequest {
-		t.Fatalf("oversized paused form: %d", w.Code)
+	if w := r.do("POST", "/paused/", url.Values{}, func(req *http.Request) { req.Body = noCloser{big}; req.ContentLength = -1 }); w.Code != http.StatusBadRequest || w.Body.String() != "Bad request\n" {
+		t.Fatalf("oversized paused form: %d %q", w.Code, w.Body)
 	}
 	w := httptest.NewRecorder()
 	(&Server{}).paused(w, httptest.NewRequest("GET", "/", nil))
