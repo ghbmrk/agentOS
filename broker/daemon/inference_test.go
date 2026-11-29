@@ -159,6 +159,10 @@ var netOK = map[string]allowance{
 	// swap is opened without following a link or blocking on a FIFO.
 	"loops": {"O_NOFOLLOW and O_NONBLOCK to open a guest-writable file safely; no network client",
 		[]string{"syscall.O_NOFOLLOW", "syscall.O_NONBLOCK"}},
+	// The machine uid's grant on a guest service directory or socket
+	// (#6835): one setxattr of a POSIX access ACL.
+	"machineuid": {"setxattr for the machine uid's access ACL; no network client",
+		[]string{"syscall.Setxattr"}},
 	// The atomic replace of the owner state, the setup record and the
 	// question book (#2778): a temporary opened without following a link,
 	// and the owner-only check's file owner. SyncDir opens its directory
