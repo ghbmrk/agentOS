@@ -21,6 +21,11 @@ Delegate=yes
 # No child gains privileges through a setuid or file-capability binary (agentosd L7-6): runsc
 # keeps root's full set.
 NoNewPrivileges=yes
+# No bpf() for the core or any child (IMG-core-bpf-refuse, #6826): it keeps CAP_SYS_ADMIN, which the image's
+# kernel.unprivileged_bpf_disabled=1 does not refuse (its machines' overlay mounts and runsc as root need it).
+# Measured: none of them calls bpf(). The call fails with EPERM.
+SystemCallFilter=~bpf
+SystemCallErrorNumber=EPERM
 # The Owner Card passphrase lives in this process's memory and cannot be zeroed (card C13): it
 # never dumps core (IMG-nodump; the image also discards dumps and has no swap).
 LimitCORE=0

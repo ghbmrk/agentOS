@@ -585,7 +585,8 @@ def _violations(root):
             + inside_refusals(root) + gpt_auto_violations(root)
             + noexec_violations(root)
             + keeper_violations(root) + isolate_violations(root) + ram_kept_violations(root)
-            + kexec_loader_violations(root) + kexec_sysctl_violations(root) + clerk_key_violations(root)
+            + kexec_loader_violations(root) + kexec_sysctl_violations(root) + bpf_violations(root)
+            + clerk_key_violations(root)
             + assembly_violations(root) + driver_violations(root) + e2e_violations(root) + package_file_violations(root))
 
 
@@ -3231,6 +3232,54 @@ def kexec_sysctl_violations(root):
         return []
     return ["%s: kernel.kexec_load_disabled is %s; must be 1, so no process loads a kernel that boots on memory "
             "the firmware never wiped (#6345)" % (KEXEC_SYSCTL.rsplit("/", 1)[-1], v)]
+
+
+# IMG-core-bpf-refuse (#6826): no process loads an eBPF program the image did not mean to. BPF_SYSCTL sets
+# kernel.unprivileged_bpf_disabled=1 at sysinit: Linux 6.12's bpf() (kernel/bpf/syscall.c) then refuses every
+# caller without CAP_BPF or CAP_SYS_ADMIN, and bpf_unpriv_handler takes no other value once it is 1, so root
+# cannot set it back until the next boot. The core keeps CAP_SYS_ADMIN (its machines' overlay mounts and runsc
+# as root need it), so BPF_UNIT's seccomp filter refuses it bpf() itself, and every child it starts inherits
+# the filter. The filter is read as systemd 257's config_parse_syscall_filter builds it across the unit and its
+# drop-ins: an empty assignment resets it, and its first assignment after that sets the mode. The check holds a
+# deny list naming bpf, and refuses any allow-list word after the reset, which could take bpf out of it.
+BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
+BPF_UNIT = "agentosd.service"
+
+
+def bpf_filter_why(files):
+    """Why FILES' SystemCallFilter= does not deny bpf(), or None (BPF_UNIT's rule above)."""
+    if not files:
+        return "missing"
+    try:
+        values = ini_assignments(files, "Service", "SystemCallFilter")
+    except ValueError as e:
+        return str(e)
+    allow, denied = None, set()
+    for v in (x.strip() for x in values):
+        if not v:
+            allow, denied = None, set()
+        elif v.startswith("~"):
+            denied |= {w.split(":", 1)[0] for w in v[1:].split()}
+        else:
+            allow = allow or v
+    if allow is not None:
+        return "allow-list SystemCallFilter=%s" % allow
+    return None if "bpf" in denied else "no SystemCallFilter=~... bpf"
+
+
+def bpf_violations(root):
+    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file, and
+    BPF_UNIT, with every drop-in systemd applies to it, denies bpf() (SystemCallFilter=~... bpf)."""
+    out = []
+    v = sysctl(str(root), "kernel.unprivileged_bpf_disabled")
+    if v != "1":
+        out.append("%s: kernel.unprivileged_bpf_disabled is %s; must be 1, so no unprivileged process loads an "
+                   "eBPF program and root cannot allow one again (#6826)" % (BPF_SYSCTL.rsplit("/", 1)[-1], v))
+    why = bpf_filter_why(unit_with_dropins(str(root), unit_dirs(str(root))[0], BPF_UNIT))
+    if why:
+        out.append("%s: %s; the core keeps CAP_SYS_ADMIN, so its filter must deny bpf() to it and every child "
+                   "(#6826)" % (BPF_UNIT, why))
+    return out
 
 
 def bus_keep_violations(root, dirs):
