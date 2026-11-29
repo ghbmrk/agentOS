@@ -50,6 +50,9 @@ class SitlPipHashes(unittest.TestCase):
         self.assertRegex(first, r"-r build-requirements\.txt$")
         self.assertRegex(second, r"-r requirements\.txt$")
         self.assertIn("--no-build-isolation", second.split())
+        # #6723: an install that may build an sdist in an isolated env is not credited; setuptools' only listed
+        # hash is its wheel, so the first install takes wheels only.
+        self.assertIn("--only-binary=:all:", first.split())
         build_reqs = HEREDOC.findall(BUILD.read_text())[0].split("\n")
         self.assertEqual([x.split("==")[0] for x in build_reqs], ["setuptools"])
 

@@ -49,7 +49,7 @@ python3 -m venv "$src/.venv"
   cd "$src"
   export PATH="$src/.venv/bin:$PATH"
   [ "$(command -v python3)" = "$src/.venv/bin/python3" ] || { echo "python3 is not the build venv's" >&2; exit 1; }
-  python3 -m pip install -q --disable-pip-version-check --require-hashes --no-deps -r build-requirements.txt
+  python3 -m pip install -q --disable-pip-version-check --require-hashes --no-deps --only-binary=:all: -r build-requirements.txt
   python3 -m pip install -q --disable-pip-version-check --require-hashes --no-deps --no-build-isolation -r requirements.txt
   ./waf configure --board sitl >/dev/null
   ./waf copter
