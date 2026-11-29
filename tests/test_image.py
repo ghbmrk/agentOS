@@ -6145,27 +6145,31 @@ class DiffOracleTest(unittest.TestCase):
     reference tool: systemd-tmpfiles is replaced."""
     # REQ: DEV-2, CH-9
 
-    def test_oracles_fail_when_their_subject_is_broken(self):
-        here = sys.modules[__name__]
+    # CI-image-oracle-floor (#6807): one test per oracle, so `unit_tests.py --split` can run them on
+    # different workers, and each runs only test_passed_lines_change_nothing_guarded, the test both
+    # TmpfilesDiffTest assertions sit in. Running the whole class ran that test twice more inside
+    # not_run_misses per fake (354-555 s on CI as one test).
+    def guarded_run_fails(self, fake, needle):
+        result = unittest.TestResult()
+        with unittest.mock.patch.object(sys.modules[__name__], "image_tool", lambda case, tool: [tool]), \
+                unittest.mock.patch.object(subprocess, "run", fake):
+            TmpfilesDiffTest("test_passed_lines_change_nothing_guarded").run(result)
+        self.assertFalse(result.wasSuccessful())
+        self.assertIn(needle, str(result.failures))
 
+    def test_writes_oracle_fails_when_tmpfiles_writes_nothing(self):
         def nothing(args, **kw):
             return subprocess.CompletedProcess(args, 0, b"", b"")
+        self.guarded_run_fails(nothing, "the oracle is vacuous")
 
+    def test_passed_line_oracle_fails_when_every_line_writes_proc_sys(self):
         def proc_sys(args, **kw):
             root = next(a[len("--root="):] for a in args if a.startswith("--root="))
             pathlib.Path(root, "proc/sys/net/ipv4/ip_forward").write_text("1\n")
             return subprocess.CompletedProcess(args, 0, b"", b"")
+        self.guarded_run_fails(proc_sys, "unexpectedly found")
 
-        for name, fake, needle in (("writes nothing", nothing, "the oracle is vacuous"),
-                                   ("writes /proc/sys for every line", proc_sys, "unexpectedly found")):
-            with self.subTest(name):
-                result = unittest.TestResult()
-                with unittest.mock.patch.object(here, "image_tool", lambda case, tool: [tool]), \
-                        unittest.mock.patch.object(subprocess, "run", fake):
-                    unittest.TestLoader().loadTestsFromTestCase(TmpfilesDiffTest).run(result)
-                self.assertFalse(result.wasSuccessful())
-                self.assertIn(needle, str(result.failures))
-
+    def test_must_run_oracle_fails_on_a_skip(self):
         class Skips(MustRun, unittest.TestCase):
             def test_skips(self):
                 self.skipTest("a differential test that did not run")
@@ -6175,12 +6179,13 @@ class DiffOracleTest(unittest.TestCase):
             unittest.TestLoader().loadTestsFromTestCase(Skips).run(result)
         self.assertFalse(result.wasSuccessful())
 
-    def test_allowlist_coverage_fails_on_a_harmful_group(self):
+    def allowlist_coverage_failures(self, harmful):
         # #1543 P/UX P4-1: the tests that run every group of tmpfiles.allow (TmpfilesDiffTest's
         # cases and TmpfilesAllowTest's guard loop) must reach every group: with one harmful group
         # added to the list, sorted last, both must fail on it. systemd-tmpfiles is replaced by a
         # stand-in that writes /proc/sys for exactly TmpfilesDiffTest.WRITES, so that the same run
-        # passes without the harmful group.
+        # passes without the harmful group. CI-image-oracle-floor (#6807): the two runs are two
+        # tests, so the unit-test split can run them apart.
         here = sys.modules[__name__]
         harm_rel, harm = "usr/lib/tmpfiles.d/zz-harm.conf", "f /etc/sysctl.d/zz-harm.conf - - - - net.ipv4.ip_forward=1"
         groups = dict(allow_groups(), **{harm_rel: [harm]})
@@ -6194,22 +6199,25 @@ class DiffOracleTest(unittest.TestCase):
                 pathlib.Path(root, "proc/sys/net/ipv4/ip_forward").write_text("1\n")
             return subprocess.CompletedProcess(args, 0, b"", b"")
 
-        tests = ("test_passed_lines_change_nothing_guarded", "test_every_entry_passes_the_guard_under_its_own_file")
-        for harmful in (False, True):
-            with self.subTest(harmful=harmful), contextlib.ExitStack() as stack:
-                stack.enter_context(unittest.mock.patch.object(here, "image_tool", lambda case, tool: [tool]))
-                stack.enter_context(unittest.mock.patch.object(subprocess, "run", writes))
-                if harmful:
-                    stack.enter_context(unittest.mock.patch.object(here, "allow_groups", lambda: groups))
-                    stack.enter_context(unittest.mock.patch.object(check, "tmpfiles_allowed", lambda path=None: allowed))
-                result = unittest.TestResult()
-                unittest.TestSuite([TmpfilesDiffTest(tests[0]), TmpfilesAllowTest(tests[1])]).run(result)
-                failed = [str(t) + tb for t, tb in result.failures + result.errors]
-                if not harmful:
-                    self.assertEqual(failed, [])
-                    continue
-                for name in tests:
-                    self.assertTrue(any(name in f and "zz-harm" in f for f in failed), (name, failed))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(unittest.mock.patch.object(here, "image_tool", lambda case, tool: [tool]))
+            stack.enter_context(unittest.mock.patch.object(subprocess, "run", writes))
+            if harmful:
+                stack.enter_context(unittest.mock.patch.object(here, "allow_groups", lambda: groups))
+                stack.enter_context(unittest.mock.patch.object(check, "tmpfiles_allowed", lambda path=None: allowed))
+            result = unittest.TestResult()
+            unittest.TestSuite([TmpfilesDiffTest(self.COVERAGE[0]), TmpfilesAllowTest(self.COVERAGE[1])]).run(result)
+        return [str(t) + tb for t, tb in result.failures + result.errors]
+
+    COVERAGE = ("test_passed_lines_change_nothing_guarded", "test_every_entry_passes_the_guard_under_its_own_file")
+
+    def test_allowlist_coverage_passes_without_the_harmful_group(self):
+        self.assertEqual(self.allowlist_coverage_failures(False), [])
+
+    def test_allowlist_coverage_fails_on_a_harmful_group(self):
+        failed = self.allowlist_coverage_failures(True)
+        for name in self.COVERAGE:
+            self.assertTrue(any(name in f and "zz-harm" in f for f in failed), (name, failed))
 
 
 # #1543 Security delta 4 B1: names of file-reading and stat calls, on any object (pathlib, os,
