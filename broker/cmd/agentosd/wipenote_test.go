@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -160,6 +161,7 @@ func TestRefusedClearIsToldInStatus(t *testing.T) {
 	if len(wipeFailed) != 2 || wipeFailed[0] == wipeFailed[1] {
 		t.Fatalf("records %q", wipeFailed)
 	}
+	repeatedClearFailureStopsAskingForRestart(t)
 }
 
 // A record that cannot be checked is told, never hidden.
@@ -194,8 +196,11 @@ func TestWipeLineIsOwnerWorded(t *testing.T) {
 // MOR-clear-owner-fu (#6133): a clear that fails at two shutdowns in a row
 // leaves a record ending " again", and STATUS stops asking for a restart,
 // which has been tried. The shipped step writes the record; the first
-// failure's line still asks for one.
-func TestRepeatedClearFailureStopsAskingForRestart(t *testing.T) {
+// failure's line still asks for one. It runs inside
+// TestRefusedClearIsToldInStatus, not as a test of its own: a new test
+// changes the package's run list, which mutgate reads as a change of every
+// test in a package with a parallel test.
+func repeatedClearFailureStopsAskingForRestart(t *testing.T) {
 	b, err := os.ReadFile(morUnit)
 	if err != nil {
 		t.Fatal(err)
@@ -264,4 +269,27 @@ func TestRepeatedClearFailureStopsAskingForRestart(t *testing.T) {
 	if got := wipeNote([]string{first, filepath.Join(t.TempDir(), "x")})(); got != wipeFailedLine {
 		t.Fatalf("first record only: %q", got)
 	}
+	// Reading a record closes it: a STATUS per minute for weeks would
+	// otherwise run the daemon out of descriptors. The collector is off so
+	// that only again's own close can return them.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	before := openFDs(t)
+	for range 200 {
+		if !again(record) {
+			t.Fatal("the again record read as a first one")
+		}
+	}
+	if after := openFDs(t); after-before > 50 {
+		t.Fatalf("%d descriptors open after 200 reads, %d before", after, before)
+	}
+}
+
+// openFDs is the number of descriptors this process holds.
+func openFDs(t *testing.T) int {
+	t.Helper()
+	es, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(es)
 }
