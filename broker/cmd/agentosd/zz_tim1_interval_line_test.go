@@ -12,6 +12,11 @@ import (
 
 // REQ: TIM-1, LOG-8
 
+// These checks run as subtests of TestClockLineOnlyForExceptions, not as
+// tests of their own: a new test name changes cmd/agentosd's run list,
+// which (with an order risk the package already has) puts every test of
+// the package in mutgate's scope (#6754).
+
 // statusNote is note as control.Handler's STATUS reply shows it.
 func statusNote(note string) string {
 	h := &control.Handler{Engine: statusEngine{}, Auth: statusOwner{}, Notes: []func() string{func() string { return note }}}
@@ -22,7 +27,7 @@ func statusNote(note string) string {
 // reaches the owner whole through control.Handler (100 characters, its
 // alphabet), names no restricted mode, and a disagreement names what waits
 // and its lift (LOG-8).
-func TestTIM1StatusLineIsTheInterval(t *testing.T) {
+func tim1StatusLineIsTheInterval(t *testing.T) {
 	since := time.Date(2026, 11, 28, 9, 30, 0, 0, time.UTC)
 	skews := []time.Duration{6 * time.Minute, 59 * time.Minute, time.Hour, 47 * time.Hour, 99 * 24 * time.Hour, 100 * 24 * time.Hour, math.MaxInt64, math.MinInt64}
 	var cases []clock.Status
@@ -92,7 +97,7 @@ func containsAll(s string, subs []string) bool {
 
 // With no guard open there is no interval: the line says what waits and
 // names no restricted mode, and reaches STATUS whole (#1246, #5279).
-func TestTIM1NoGuardLineNamesNoRestrictedMode(t *testing.T) {
+func tim1NoGuardLineNamesNoRestrictedMode(t *testing.T) {
 	var q questions
 	l := q.Clock()
 	if l != clockNotRunning || !strings.HasPrefix(l, "Time check: not running") || strings.Contains(strings.ToLower(l), "restricted") {

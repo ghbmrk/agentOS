@@ -149,6 +149,8 @@ func TestStatusShowsAnUnreadableClockRestriction(t *testing.T) {
 // UX-98-1: STATUS shows the time check only for exceptions. Agreement adds
 // nothing; a disagreement, a hold and every degraded check stay visible.
 func TestClockLineOnlyForExceptions(t *testing.T) {
+	t.Run("TIM1StatusLineIsTheInterval", tim1StatusLineIsTheInterval)
+	t.Run("TIM1NoGuardLineNamesNoRestrictedMode", tim1NoGuardLineNamesNoRestrictedMode)
 	if l := clockLine(clock.Status{State: clock.Agreed}, time.UTC); l != "" {
 		t.Fatalf("agreed: %q", l)
 	}
