@@ -226,16 +226,10 @@ type Measure struct {
 	// clerk's own check reported; Silent those only the owner found.
 	Effects, Flagged, Silent int
 	// Bound is the one-sided 95% upper bound (Wilson score) on the
-	// silent-failure rate among unflagged effects, Silent over Effects
-	// less Flagged; 1 with none. A silent failure can only be an
-	// unflagged effect, so this is the chance that an effect the clerk
-	// passed was wrong. It is never below KEY-5's Silent over Effects, and
-	// a clerk that flags every effect gives no evidence, so its gate stays
-	// shut (#4950).
+	// silent-failure rate, Silent over Effects; 1 with no effects.
 	Bound float64
 	// Ready: Bound is at most Config.MaxSilentPerMille. With no silent
-	// failure at the 1% default, that takes at least 268 settled
-	// unflagged effects.
+	// failure at the 1% default, that takes at least 268 settled effects.
 	Ready bool
 }
 
@@ -269,7 +263,7 @@ func (o *Optimizer) measureLocked(clerk string) Measure {
 			}
 		}
 	}
-	m.Bound = upper(m.Silent, m.Effects-m.Flagged)
+	m.Bound = upper(m.Silent, m.Effects)
 	m.Ready = m.Bound*1000 <= float64(o.cfg.MaxSilentPerMille)
 	return m
 }

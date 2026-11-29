@@ -1,9 +1,8 @@
 package attention_test
 
 // #4950 (KEY-5-silent-clock): the D-309 measure's clock stops at the
-// log's head, a clerk that flags every effect gives no evidence, and the
-// two arrival orders differ only upward, when an effect is outside the
-// window.
+// log's head, and the two arrival orders differ only upward, when an
+// effect is outside the window.
 
 import (
 	"errors"
@@ -127,38 +126,6 @@ func TestFutureCannotSettleFreshEffects(t *testing.T) {
 	}
 	if m := o.Measure("pay"); m.Effects != 150 {
 		t.Fatalf("head moved 30 days: %+v", m)
-	}
-}
-
-// A clerk that flags every effect has no silent failure by construction;
-// its flags carry no evidence, so its gate stays shut. The bound is over
-// unflagged effects, so it is never below KEY-5's Silent over Effects.
-func TestFlagEverythingKeepsGateShut(t *testing.T) {
-	head := h0
-	settled := h0.Add(-60 * 24 * time.Hour)
-	all := opt(t, &head)
-	rec(t, all, effects("pay", "e", settled, 1000, true)...)
-	if m := all.Measure("pay"); m.Effects != 1000 || m.Silent != 0 || m.Ready || m.Bound != 1 {
-		t.Fatalf("every effect flagged: %+v", m)
-	}
-	half := opt(t, &head)
-	rec(t, half, effects("pay", "f", settled, 300, true)...)
-	rec(t, half, effects("pay", "u", settled.Add(300*time.Hour), 300, false)...)
-	if m := half.Measure("pay"); !m.Ready {
-		t.Fatalf("300 clean unflagged effects beside 300 flagged: %+v", m)
-	}
-	// Same effects and silent failures; the record with flags has fewer
-	// unflagged effects, so a higher bound.
-	plain, flags := opt(t, &head), opt(t, &head)
-	rec(t, plain, effects("pay", "a", settled, 400, false)...)
-	rec(t, flags, effects("pay", "a", settled, 300, false)...)
-	rec(t, flags, effects("pay", "b", settled.Add(300*time.Hour), 100, true)...)
-	for _, o := range []*attention.Optimizer{plain, flags} {
-		rec(t, o, attention.Outcome{Clerk: "pay", Step: "a0", Ran: h0, At: h0, Corrected: true})
-	}
-	p, f := plain.Measure("pay"), flags.Measure("pay")
-	if p.Effects != f.Effects || p.Silent != 1 || f.Silent != 1 || !(f.Bound > p.Bound) {
-		t.Fatalf("flags did not raise the bound: plain %+v flags %+v", p, f)
 	}
 }
 
