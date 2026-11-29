@@ -302,3 +302,37 @@ func TestRecoveryNeedsNoHandover(t *testing.T) {
 		t.Fatal("no replacement waiting")
 	}
 }
+
+// TestEnrolFailsWhenCardUnreadable (ENF-c-7, NET-4; #6821 mutgate): after
+// the hand-over, an enrolling Finish whose Replace fails (the Owner
+// network's card cannot be read back) enrols nothing: no passkey, no
+// recovery code, no text. A new tap once the access point answers again
+// enrols. Catches an enrolment that goes ahead without the card the
+// answer must carry.
+func TestEnrolFailsWhenCardUnreadable(t *testing.T) {
+	g := newRig(t)
+	a := newAuthenticator(t)
+	id, msg, err := g.b.Begin(caseCode, a.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := a.sign(msg)
+	if _, err := g.b.Finish(id, sig); !errors.Is(err, ErrJoinOwner) {
+		t.Fatalf("first finish: %v", err)
+	}
+	if err := g.b.Handover(id); err != nil {
+		t.Fatalf("hand-over: %v", err)
+	}
+	g.ap.fail = true
+	res, err := g.b.Finish(id, sig)
+	if err == nil || errors.Is(err, ErrJoinOwner) || res != (Result{}) {
+		t.Fatalf("finish with the card unreadable: %+v %v", res, err)
+	}
+	if g.b.Phase() != Factory || g.b.Owner().Valid() || len(g.alerts.raised) != 0 {
+		t.Fatalf("enrolled without a card: phase %s alerts %v", g.b.Phase(), g.alerts.raised)
+	}
+	g.ap.fail = false
+	if res, err := g.enrol(a, caseCode); err != nil || len(res.Recovery) != CodeLen || g.b.Owner() != a.Public() {
+		t.Fatalf("retry: %+v %v", res, err)
+	}
+}
