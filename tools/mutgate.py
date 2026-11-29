@@ -69,7 +69,8 @@ A changed file of a package that is not its Go code (anything under testdata/, a
 them (data_owner, #5779): emptying a test's table weakens it with no _test.go line changed. So does
 any file, in the repository or another package, that a package's .go file names by its exact path
 from the package's directory ("../../SPEC.md"; readers, #6436). Only the tests reaching its namer
-change when that is an embedding var or recognised read calls alone (narrowing, #6458, #6657). vendor/ changes no test: CI rebuilds
+change when that is an embedding var or recognised read calls alone (narrowing, #6458, #6657), and none
+when nothing names a file in a code-less directory below the package (unnamed, #6697). vendor/ changes no test: CI rebuilds
 it with `go mod vendor` and fails any difference (is_vendored). Coverage can differ from run to run
 (a timing branch, a retry), so in CI `plan` measures it once and every shard reads that one record
 (`--targets`), never a coverage run of its own: K shards of one package then name the same lines (#4970). Gremlins mutates a package's target
@@ -667,8 +668,10 @@ def read_by(pkg, path, texts=None):
     path, a //go:embed pattern naming it, a file binding os, filepath or fs to another import, or a
     link or unreadable file. A call reading another file (its literal holds path's name only) reads
     nothing of path. A change to path then changes only the tests reaching those calls (head_tests),
-    and a read at run time by any other test fails the gate (record_for, #6657). texts is _pkg_texts'."""
-    out = {}
+    and a read at run time by any other test fails the gate (record_for, #6657). A path no literal or
+    //go:embed pattern of the package names at all is {} (narrowing decides what that means). texts is
+    _pkg_texts'."""
+    out, seen = {}, False
     for name, text in sorted(_pkg_texts(pkg, texts).items()):
         if text is None:
             return None
@@ -682,6 +685,7 @@ def read_by(pkg, path, texts=None):
             m.start(1) for m in REPORT.finditer(bare)}
         if not named:
             continue
+        seen = True
         if any(imp != READ_IMPORTS[q] for q, imp in READ_ALIAS.findall(code)):
             return None
         for m in READ_CALL.finditer(bare):
@@ -702,7 +706,7 @@ def read_by(pkg, path, texts=None):
                 out.setdefault(f"broker/{pkg}/{name}", set()).add(bare.count("\n", 0, m.start()) + 1)
         if named:
             return None  # a literal naming path outside every recognised read
-    return out or None
+    return out if out or not seen else None
 
 # inotify's open and read events (inotify(7)), and its event header: wd, mask, cookie, name length.
 IN_ACCESS, IN_OPEN, IN_EVENT = 0x1, 0x20, 16
@@ -1118,7 +1122,7 @@ def base_changed_tests(btests, pkg, mb, tests=()):
     held, state = {}, {}
     for p in tests:
         if pkg in owners(p):
-            if (got := narrowing(pkg, p, texts)) is None:
+            if (got := narrowing(pkg, p, texts, mb)) is None:
                 return None
             held = union(held, got[1])
             state = union(state, got[1]) if got[0] == "read" else state
@@ -2319,18 +2323,41 @@ def head_tests(tests, pkg):
     return reaching_tests(files, union(changed, held), state)
 
 
-def narrowing(pkg, path, texts=None):
+def narrowing(pkg, path, texts=None, mb=None):
     """("embed", held) when broker/<pkg>/'s only namer of path, its own data file, is an embedding var
     (embedded_by, #6458); else ("read", held) when only recognised read calls name it (read_by,
     #6657); else None, every test (#5779, #6436). held is {repo path: {line}} for reaching_tests.
     The whole-suite run watches an embedded file, and a run of the other tests a read one, for
-    run-time reads (record_for), so with no inotify nothing is narrowed. texts is _pkg_texts'."""
+    run-time reads (record_for), so with no inotify nothing is narrowed. texts is _pkg_texts'.
+    A path nothing names (read_by's {}) is ("read", {}), no changed test, only when it is unnamed():
+    #6697's broker/drone/sitl/build.sh, which only a comment and a report message mention."""
     if not _inotify():
         return None
     if is_data(path) and pkg == data_owner(path) and (
             got := embedded_by(pkg, path[len(f"broker/{pkg}/"):], texts)):
         return "embed", got
-    return None if (got := read_by(pkg, path, texts)) is None else ("read", got)
+    if (got := read_by(pkg, path, texts)) is None or (got == {} and not unnamed(pkg, path, mb)):
+        return None
+    return "read", got
+
+
+def unnamed(pkg, path, mb=None):
+    """Whether a path no .go file of broker/<pkg>/ names (read_by's {}) changes no test of it
+    (MUT-unnamed-data): its own data file (data_owner), outside testdata/, in a directory below the
+    package that holds no .go file, and a regular file on the side read (the head tree, or commit mb
+    for base_changed_tests). Its content then reaches a test only by a run-time open, which the
+    watched whole-suite run fails (record_for); a listing sees only names, which an edit leaves alone.
+    An added or deleted file, absent on one side, is every test: a listing sees that. A file in the
+    package's own directory or testdata/ stays every test too (#5779): a table read by a listing of
+    "." or of testdata/ is the common shape there."""
+    parts = path.split("/")
+    if not (is_data(path) and pkg == data_owner(path) and "testdata" not in parts
+            and posixpath.dirname(path) != f"broker/{pkg}"):
+        return False
+    if mb is not None:
+        return base_text(mb, path) is not None
+    f = BROKER / path.split("/", 1)[1]
+    return not f.is_symlink() and f.is_file()
 
 
 # The build tags the go toolchain itself may set (go/build's Context and cmd/go's -race, -msan, -asan):

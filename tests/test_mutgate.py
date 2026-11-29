@@ -3931,7 +3931,9 @@ class DataFiles(unittest.TestCase):
                         self.assertEqual(mutgate.touched(added, tests), {owner} - {None})
                         if owner:
                             self.assertTrue(mutgate.tests_changed(tests, owner))
-                            self.assertIsNone(mutgate.head_tests(tests, owner))  # every test
+                            # Every test, but a file nothing names in a code-less directory (unnamed, #6697).
+                            self.assertEqual(mutgate.head_tests(tests, owner),
+                                             [] if path == "broker/hint/tmpl/a.html" else None)
                             self.assertEqual(mutgate.diff_targets(added, owner), {})
                             self.assertEqual(mutgate.claimed(data_diff(path, kind), packages=[owner]), [owner])
             # A quoted name is read from its header too.
@@ -4631,6 +4633,50 @@ class ReadReach(unittest.TestCase):
                     continue
                 path = "broker/r/testdata/x.txt" if name == "a directory open" else "broker/r/cases.txt"
                 self.assertIsNone(self.reach(files, path))
+
+    def test_an_unnamed_file_changes_no_test(self):
+        # REQ: MUT-unnamed-data
+        # #6697: broker/drone/sitl/build.sh sits under the drone package, and only a comment and a report
+        # message of a sitl-tagged test mention it. No literal names it, so no read call reaches it: no
+        # changed test, and the whole suite runs with it watched (record_for), so a run-time read fails.
+        sitl = ('//go:build sitl\n\n// Built by sitl/build.sh.\npackage r\n\nimport "testing"\n\n'
+                'func TestSim(t *testing.T) { t.Fatal("build SITL with broker/r/sitl/build.sh") }\n')
+        files, path = {**READ_PKG, "r/sitl/build.sh": "x\n", "r/sim_sitl_test.go": sitl}, "broker/r/sitl/build.sh"
+        self.assertEqual(self.reach(files, path), [])
+        with tempfile.TemporaryDirectory() as d, DataFiles.tree(None, d, files):
+            self.assertEqual(mutgate.data_owner(path), "r")
+            self.assertEqual(mutgate.narrowing("r", path), ("read", {}))
+            runs = []
+
+            def cover(pkg, names, tmp, code=None, watched=(), skip=None):
+                runs.append((names, list(watched), skip))
+                return {}, 1.0, None
+            with mock.patch.object(mutgate, "timed_cover", cover), \
+                    mock.patch.object(mutgate, "merge_base", lambda b, h: "b" * 40), \
+                    mock.patch.object(mutgate, "base_covered", lambda *a: ({}, None)):
+                self.assertIsNone(mutgate.record_for("r", {path: None}, {"r": []}, "", "HEAD~1", d)[2])
+            self.assertEqual(runs, [([], [], None), (None, [], None), (None, [path], [])])
+            # Absent on either side (added or deleted: a listing sees that), a link, or in the package's
+            # own directory or testdata/ (#5779): every test.
+            with mock.patch.object(mutgate, "base_text", lambda mb, p: None):
+                self.assertFalse(mutgate.unnamed("r", path, "b" * 40))
+            with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
+                self.assertTrue(mutgate.unnamed("r", path, "b" * 40))
+            for other in ("broker/r/notes.txt", "broker/r/testdata/x.txt", "broker/r/testdata/sub/y.txt"):
+                with self.subTest(other):
+                    self.assertFalse(mutgate.unnamed("r", other))
+            f = pathlib.Path(d) / path
+            f.unlink()
+            self.assertFalse(mutgate.unnamed("r", path))
+            self.assertIsNone(mutgate.head_tests({path: None}, "r"))
+            f.symlink_to(pathlib.Path(d) / "broker/r/r.go")
+            self.assertFalse(mutgate.unnamed("r", path))
+        # Any literal that may name it keeps every test: a read of another file, a variable, a directory.
+        for name, body, imports in (("another file's read", '_, _ = os.ReadFile("sitl/build.sh.bak")', '"os"'),
+                                    ("a variable", 'p := "sitl/build.sh"\n\t_ = p', '"os"'),
+                                    ("its directory", '_, _ = os.ReadDir("sitl")', '"os"')):
+            with self.subTest(name):
+                self.assertIsNone(self.reach({**files, "r/read_test.go": read_test(body, imports)}, path))
 
     def test_the_other_tests_run_watched(self):
         # REQ: MUT-read-reach
