@@ -327,3 +327,20 @@ func TestSplitReleasesLock(t *testing.T) {
 		t.Fatal("Split held the lock")
 	}
 }
+
+// attention.go:351: a state json.Marshal refuses (a time outside years
+// 0 to 9999, which the head check does not stop) is an error, and the
+// saved state is left as it was, never overwritten with nothing.
+func TestSaveRefusesUnmarshalableState(t *testing.T) {
+	st := &mem{}
+	o := gated(t, st, nil, "mail")
+	before := append([]byte(nil), st.b...)
+	d := send("mail", 0) // a run's first approval saves its time
+	d.At = time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := o.Observe(d); err == nil {
+		t.Fatal("Observe of an unsavable state: no error")
+	}
+	if string(st.b) != string(before) {
+		t.Fatalf("saved state changed:\n%s", st.b)
+	}
+}
