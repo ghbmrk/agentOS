@@ -658,32 +658,36 @@ func TestMeasurePathLimitIsExact(t *testing.T) {
 	}
 }
 
-// chmodAt refuses a link at the name rather than changing its target's mode,
-// so a link a guest left in a layer cannot turn a mode the broker sets onto
-// a host file (REV-CHK-links, #3943).
-func TestChmodRefusesALink(t *testing.T) {
+// made refuses a link, or an entry of another kind or owner, at the name
+// the broker just made, so a mode or owner it then sets through the
+// handle cannot land on a host file or an escapee's (REV-CHK-links,
+// #3943; #6837).
+func TestMadeRefusesALinkOrAnotherEntry(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	must(t, os.WriteFile(target, nil, 0o600))
-	link := filepath.Join(dir, "link")
-	must(t, os.Symlink(target, link))
+	must(t, os.Symlink(target, filepath.Join(dir, "link")))
+	must(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
 	d, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
 	must(t, err)
 	defer syscall.Close(d)
-	if err := chmodAt(d, "link", 0o4777); !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("chmod through a link = %v, want ELOOP", err)
+	if _, err := made(d, "link", syscall.S_IFREG, syscall.O_RDONLY|syscall.O_NOFOLLOW); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("made through a link = %v, want ELOOP", err)
 	}
-	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("target after chmod through a link: %v, %v; want 0600 unchanged", fi.Mode(), err)
+	if _, err := made(d, "target", syscall.S_IFDIR, syscall.O_RDONLY|syscall.O_NOFOLLOW); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("made of a file where a directory was made = %v, want ErrUnsafe", err)
 	}
-	for _, p := range []string{target, dir} {
-		name := "target"
-		if p == dir {
-			name = "."
-		}
-		must(t, chmodAt(d, name, 0o750))
-		if fi, err := os.Lstat(p); err != nil || fi.Mode().Perm() != 0o750 {
-			t.Fatalf("chmod %s: %v, %v; want 0750", p, fi.Mode(), err)
+	fd, err := made(d, "sub", syscall.S_IFDIR, dirFlags)
+	must(t, err)
+	must(t, setMeta(fd, &syscall.Stat_t{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), Mode: 0o750}, "", false))
+	syscall.Close(fd)
+	if fi, err := os.Lstat(filepath.Join(dir, "sub")); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("setMeta: %v, %v; want 0750", fi.Mode(), err)
+	}
+	if os.Geteuid() == 0 {
+		must(t, os.Chown(target, 4321, 4321))
+		if _, err := made(d, "target", syscall.S_IFREG, syscall.O_RDONLY|syscall.O_NOFOLLOW); !errors.Is(err, ErrUnsafe) {
+			t.Fatalf("made of another uid's file = %v, want ErrUnsafe", err)
 		}
 	}
 }

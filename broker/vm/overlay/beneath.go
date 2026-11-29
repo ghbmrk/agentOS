@@ -122,25 +122,58 @@ func fileMode(st *syscall.Stat_t) fs.FileMode {
 	return m
 }
 
-// chmodAt sets the mode of file or directory name in dir through a handle
-// opened without following a link there, so a link is refused (ELOOP)
-// rather than its target's mode changed (REV-CHK-links, #3943).
-func chmodAt(dir int, name string, mode fs.FileMode) error {
-	fd, err := syscall.Openat(dir, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+// atEmptyPath is AT_EMPTY_PATH: an *at call on the handle itself.
+const atEmptyPath = 0x1000
+
+// made opens a handle (with flags) on entry name the broker just made in
+// dir and checks it is still that entry: of kind typ and owned by the
+// broker. An escapee that owns dir may rename its own entry over the
+// name between the create and this open; that one is refused (#6837).
+func made(dir int, name string, typ uint32, flags int) (int, error) {
+	fd, err := syscall.Openat(dir, name, flags, 0)
 	if err != nil {
-		return &os.PathError{Op: "chmod", Path: name, Err: err}
+		return -1, &os.PathError{Op: "openat", Path: name, Err: err}
 	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-	return f.Chmod(mode)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		syscall.Close(fd)
+		return -1, err
+	}
+	if st.Mode&syscall.S_IFMT != typ || int(st.Uid) != os.Geteuid() {
+		syscall.Close(fd)
+		return -1, fmt.Errorf("%w: %s was replaced while it was made", ErrUnsafe, name)
+	}
+	return fd, nil
 }
 
-// lchownAt sets the owner of name in dir itself, never a link's target.
-func lchownAt(dir int, name string, uid, gid uint32) error {
-	if err := syscall.Fchownat(dir, name, int(uid), int(gid), atSymlinkNoFollow); err != nil {
-		return &os.PathError{Op: "lchown", Path: name, Err: err}
+// chownFd sets the owner of the entry behind handle fd itself (an O_PATH
+// handle on a link is the link).
+func chownFd(fd int, uid, gid uint32) error {
+	return syscall.Fchownat(fd, "", int(uid), int(gid), atEmptyPath)
+}
+
+// setMeta gives the entry behind open handle fd owner, then mode (chown
+// clears setuid and setgid), then the xattrs of src (a handle's
+// /proc/self/fd name, "" for none) and times, all through fd, never a
+// name (#6837).
+func setMeta(fd int, st *syscall.Stat_t, src string, times bool) error {
+	if err := chownFd(fd, st.Uid, st.Gid); err != nil {
+		return err
 	}
-	return nil
+	if err := syscall.Fchmod(fd, st.Mode&0o7777); err != nil {
+		return err
+	}
+	if src != "" {
+		if err := copyXattrs(src, fdPath(fd, "")); err != nil {
+			return err
+		}
+	}
+	if !times {
+		return nil
+	}
+	at := syscall.NsecToTimespec(syscall.TimespecToNsec(st.Atim))
+	mt := syscall.NsecToTimespec(syscall.TimespecToNsec(st.Mtim))
+	return syscall.UtimesNano(fdPath(fd, ""), []syscall.Timespec{at, mt})
 }
 
 // readdirnames lists directory handle fd, which it leaves open.
