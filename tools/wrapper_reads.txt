@@ -1,0 +1,55 @@
+[/usr/lib/x86_64-linux-gnu/libcrypto.so.3 sha256=a4e00ad0bb09d820ba5c41672567e965d4ca03153f7842751ef243355a569805]
+call dlfcn_bind_func dlsym
+  reached DSO_METHOD_openssl
+  open dlfcn_bind_func: called through a pointer
+    reached DSO_METHOD_openssl
+call dlfcn_globallookup dlsym
+  reached DSO_METHOD_openssl
+  open dlfcn_globallookup: called through a pointer
+    reached DSO_METHOD_openssl
+
+[/usr/lib/x86_64-linux-gnu/libmount.so.1.* sha256=1654d2cf948e3608cc0d38340807d4ddac1114315a3a77f7b274c4c859cb2181]
+call hook_prepare_source dlsym
+  reached mnt_context_do_mount mnt_context_mount mnt_context_prepare_mount mnt_reset_context
+  name table verity_symbols "crypt_activate_by_signed_key" "crypt_activate_by_volume_key" "crypt_deactivate_by_name" "crypt_free" "crypt_get_verity_info" "crypt_get_volume_key_size" "crypt_init_by_name" "crypt_init_data_device" "crypt_load" "crypt_set_debug_level" "crypt_set_log_callback" "crypt_volume_key_get"
+
+[/usr/lib/x86_64-linux-gnu/libpam.so.0.* sha256=7e61037c89b06382c9d22518174914fef77b9e473962f49ab1c90c55c9b5bca2]
+call _pam_dlsym dlsym
+  reached pam_acct_mgmt pam_authenticate pam_chauthtok pam_close_session pam_open_session pam_setcred pam_start pam_start_confdir
+  name "pam_sm_acct_mgmt"
+  name "pam_sm_authenticate"
+  name "pam_sm_chauthtok"
+  name "pam_sm_close_session"
+  name "pam_sm_open_session"
+  name "pam_sm_setcred"
+
+[/usr/lib/x86_64-linux-gnu/libselinux.so.1 sha256=5cb5293b4e7590463b94f7b23152d54807a6a2ccaf8cac9e343908c6692c086c]
+call selinux_mkload_policy dlsym
+  reached selinux_mkload_policy
+  name "sepol_policy_file_create"
+  name "sepol_policy_file_free"
+  name "sepol_policy_file_set_mem"
+  name "sepol_policy_kern_vers_max"
+  name "sepol_policy_kern_vers_min"
+  name "sepol_policydb_create"
+  name "sepol_policydb_free"
+  name "sepol_policydb_read"
+  name "sepol_policydb_set_vers"
+  name "sepol_policydb_to_image"
+
+[/usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-*.so sha256=9f6f06ff4883d23eee5e628c625878e8bc7f60613e945e04ead7793ae969f37c]
+call dlsym_many_or_warnv dlsym
+  reached dlopen_many_sym_or_warn_sentinel dlsym_many_or_warn_sentinel
+  open dlopen_many_sym_or_warn_sentinel: %rsp at entry
+    reached dlopen_many_sym_or_warn_sentinel
+  open dlsym_many_or_warn_sentinel: %rsp at entry
+    reached dlsym_many_or_warn_sentinel
+  open dlsym_many_or_warnv: %rdx computed by add
+    reached dlopen_many_sym_or_warn_sentinel dlsym_many_or_warn_sentinel
+call tpm2_context_new dlsym
+  reached tpm2_context_new
+  name "Tss2_Tcti_Info"
+call userdb_block_nss_systemd dlsym
+  reached userdb_block_nss_systemd
+  name "_nss_systemd_block"
+
