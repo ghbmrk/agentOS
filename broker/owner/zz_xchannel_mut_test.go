@@ -6,6 +6,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ghbmrk/agentos/broker/modem"
 )
 
 // REQ: CH-2, CH-11, CH-13, CH-18
@@ -192,5 +194,95 @@ func TestMutRunWaitsForItsWork(t *testing.T) {
 			t.Fatalf("Run: %v", err)
 		}
 		_ = r.ch.ApprovalsOpen() // the lock is free again
+	})
+}
+
+// gatedLine is a modem whose inbox the test fills and whose sends wait
+// until gate closes.
+type gatedLine struct {
+	in   chan modem.SMS
+	gate chan struct{}
+}
+
+func (g gatedLine) Number() string             { return boxNum }
+func (g gatedLine) Inbox() <-chan modem.SMS    { return g.in }
+func (g gatedLine) Send(to, text string) error { <-g.gate; return nil }
+
+// gatedRig is a locked rig on a gatedLine with room for n texts.
+func gatedRig(t *testing.T, n int) (*rig, gatedLine) {
+	r := newRig(t, nil)
+	g := gatedLine{in: make(chan modem.SMS, n), gate: make(chan struct{})}
+	r.edit = func(c *Config) { c.Modem = g }
+	r.ch = r.open()
+	return r, g
+}
+
+// runOn starts Run and returns its cancel and result.
+func runOn(r *rig) (context.CancelFunc, chan error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.ch.Run(ctx) }()
+	return cancel, done
+}
+
+// A text under a sender ID is never read, even one naming the owner's
+// number.
+func TestMutRunSkipsSenderIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, g := gatedRig(t, 2)
+		close(g.gate)
+		g.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "STOP", Alphanumeric: true}
+		cancel, done := runOn(r)
+		synctest.Wait()
+		if r.eng.Stopped() {
+			t.Error("a STOP under a sender ID stopped the broker")
+		}
+		cancel()
+		<-done
+	})
+}
+
+// A reply that needs no handler goes out before the next text is read,
+// so texts are answered in the order they came.
+func TestMutRunAnswersInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, g := gatedRig(t, 2)
+		g.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "PAUSE G1"}
+		g.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "book a table"}
+		cancel, done := runOn(r)
+		synctest.Wait()
+		r.ch.mu.Lock()
+		kept := len(r.ch.codes.st.Waiting)
+		r.ch.mu.Unlock()
+		if kept != 0 {
+			t.Errorf("the second text was read while the first reply waited (%d kept)", kept)
+		}
+		close(g.gate)
+		cancel()
+		<-done
+	})
+}
+
+// A full work queue does not keep Run from returning once ctx ends. The
+// worker is held on a send while the queue fills; after the cancel it
+// may leave without draining, which a Run blocked on the queue would
+// never survive, so a few rounds show it.
+func TestMutRunLeavesAFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for round := 0; round < 24; round++ {
+			const n = 258 // one in the worker, 256 queued, one waiting
+			r, g := gatedRig(t, n)
+			for i := 0; i < n; i++ {
+				g.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "PAUSE G1"}
+			}
+			cancel, done := runOn(r)
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			close(g.gate)
+			if err := <-done; err != context.Canceled {
+				t.Fatalf("round %d: Run: %v", round, err)
+			}
+		}
 	})
 }
