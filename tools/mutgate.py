@@ -2748,7 +2748,8 @@ def stdlib_version():
 
 def vendor_version(module):
     """(version, None) of vendored module `module` (a {Path, ...} from `go list`), or (None, why): its block of
-    broker/vendor/modules.txt and a sha256 of its listed packages' files (name, size, bytes), each a regular file."""
+    broker/vendor/modules.txt and a sha256 of its listed packages' files (path, size, bytes), each a regular file,
+    with those of their subdirectories that are no listed package."""
     vendor = BROKER / "vendor"
     if vendor.is_symlink() or (vendor / "modules.txt").is_symlink() or not (vendor / "modules.txt").is_file():
         return None, "broker/vendor/modules.txt is no regular file in a directory, which mutgate reads without links"
@@ -2762,18 +2763,27 @@ def vendor_version(module):
     if not block:
         return None, f"its module {module.get('Path')} has no block in broker/vendor/modules.txt"
     h = hashlib.sha256("\n".join(block).encode())
+    listed = {l for b in blocks.values() for l in b if not l.startswith("#")}
     for pkg in sorted(l for l in block if not l.startswith("#")):
         d = vendor / pkg
         if any(vendor.joinpath(*pathlib.PurePosixPath(pkg).parts[:i + 1]).is_symlink()
                for i in range(len(pathlib.PurePosixPath(pkg).parts))):
             return None, f"broker/vendor/{pkg} is or is under a symbolic link, which mutgate does not follow"
-        for f in sorted(d.iterdir()) if d.is_dir() else ():
-            if f.is_dir() and not f.is_symlink():
-                continue  # a nested package is its own line
-            if f.is_symlink() or not f.is_file():
-                return None, f"broker/vendor/{pkg}/{f.name} is not a regular file"
-            data = f.read_bytes()
-            h.update(f"\0{pkg}/{f.name}\0{len(data)}\0".encode() + data)
+        # Every file below the package's directory, down to (not into) a directory that is a listed package of any
+        # module, whose files are its own line's: a //go:embed directory (x/net/publicsuffix's data/), assembly
+        # include or syso the build reads is in no other package's line (L3 on #6848).
+        todo = [d] if d.is_dir() else []
+        while todo:
+            for f in sorted(todo.pop().iterdir()):
+                rel = f.relative_to(vendor).as_posix()
+                if f.is_dir() and not f.is_symlink():
+                    if rel not in listed:
+                        todo.append(f)
+                    continue
+                if f.is_symlink() or not f.is_file():
+                    return None, f"broker/vendor/{rel} is not a regular file"
+                data = f.read_bytes()
+                h.update(f"\0{rel}\0{len(data)}\0".encode() + data)
     return f"{block[0][2:]} sha256:{h.hexdigest()}", None
 
 

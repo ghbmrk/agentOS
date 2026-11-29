@@ -5808,16 +5808,19 @@ class RecordDepsExternal(unittest.TestCase):
         self.record = self.broker / "netguard" / mutgate.RECORD
         self.vendor("v1.0.0")
 
-    def vendor(self, version, ext=EXT):
-        """broker/go.mod requiring example.invalid/ext at version (and example.invalid/other), vendored."""
+    def vendor(self, version, ext=EXT, table="a\n"):
+        """broker/go.mod requiring example.invalid/ext at version, whose package p embeds data/table.txt, and
+        example.invalid/ext/p/nested, another module whose package sits in p's directory; vendored."""
         (self.broker / "go.mod").write_text(GO_MOD + f"\nrequire (\n\texample.invalid/ext {version}\n"
-                                            "\texample.invalid/other v1.0.0\n)\n")
+                                            "\texample.invalid/ext/p/nested v1.0.0\n)\n")
         v = self.broker / "vendor"
-        for path, text in (("example.invalid/ext/p/p.go", ext), ("example.invalid/other/q/q.go", self.OTHER)):
+        for path, text in (("example.invalid/ext/p/p.go", ext), ("example.invalid/ext/p/data/table.txt", table),
+                           ("example.invalid/ext/p/nested/q/q.go", self.OTHER)):
             (v / path).parent.mkdir(parents=True, exist_ok=True)
             (v / path).write_text(text)
         (v / "modules.txt").write_text(f"# example.invalid/ext {version}\n## explicit\nexample.invalid/ext/p\n"
-                                       "# example.invalid/other v1.0.0\n## explicit\nexample.invalid/other/q\n")
+                                       "# example.invalid/ext/p/nested v1.0.0\n## explicit\n"
+                                       "example.invalid/ext/p/nested/q\n")
 
     def waive(self, *deps, reason="the two branches return the same value, as `url.Parse` refuses x first"):
         (pathlib.Path(self.d) / "w.txt").write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {reason}\n")
@@ -5875,10 +5878,12 @@ class RecordDepsExternal(unittest.TestCase):
         self.assertEqual((dep["pkg"], dep["name"]), ("example.invalid/ext/p", "Hash"))
         self.assertRegex(dep["version"], r"^example\.invalid/ext v1\.0\.0 sha256:[0-9a-f]{64}$")
         self.assertEqual(self.records().returncode, 0)
-        other = self.broker / "vendor" / "example.invalid" / "other" / "q" / "q.go"
+        # Another module's package, though under p's directory, is that module's: an edit there keeps the entry.
+        other = self.broker / "vendor" / "example.invalid" / "ext" / "p" / "nested" / "q" / "q.go"
         other.write_text(self.OTHER.replace("1", "2"))
         self.assertEqual(self.records().returncode, 0, self.records().stderr)
         for change in (lambda: self.vendor("v1.0.0", self.EXT.replace("len(s)", "len(s) + 1")),  # content alone
+                       lambda: self.vendor("v1.0.0", table="b\n"),  # a //go:embed file in a subdirectory (L3 on #6848)
                        lambda: self.vendor("v1.0.0", self.EXT.replace("// Hash is", "// Hash, now, is")),
                        lambda: (self.broker / "vendor" / "example.invalid" / "ext" / "p" / "LICENSE").write_text("x"),
                        lambda: self.vendor("v1.0.1")):  # the version line alone
@@ -5890,9 +5895,9 @@ class RecordDepsExternal(unittest.TestCase):
                 self.stale("Hash in example.invalid/ext/p, which is at example.invalid/ext v1.0")
         # A module gone from vendor/ (and go.mod) no longer resolves: the entry is stale, not passed.
         self.vendor("v1.0.0")
-        (self.broker / "go.mod").write_text(GO_MOD + "\nrequire example.invalid/other v1.0.0\n")
-        (self.broker / "vendor" / "modules.txt").write_text("# example.invalid/other v1.0.0\n## explicit\n"
-                                                            "example.invalid/other/q\n")
+        (self.broker / "go.mod").write_text(GO_MOD + "\nrequire example.invalid/ext/p/nested v1.0.0\n")
+        (self.broker / "vendor" / "modules.txt").write_text("# example.invalid/ext/p/nested v1.0.0\n## explicit\n"
+                                                            "example.invalid/ext/p/nested/q\n")
         self.stale("Hash in example.invalid/ext/p, which is neither the standard library nor a module vendored")
 
     def test_waive_refuses_an_external_name_it_cannot_resolve(self):
@@ -5922,6 +5927,24 @@ class RecordDepsExternal(unittest.TestCase):
         self.vendor("v1.0.1")
         self.stale("Hash in example.invalid/ext/p")
         tool.write_text(mutant)
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_mutant_that_hashes_only_a_package_s_own_directory_misses_its_embedded_files(self):
+        # L3 on #6848: x/net/publicsuffix embeds data/; a hash of p's own files alone passes an edit there.
+        self.assertEqual(self.waive("example.invalid/ext/p:Hash").returncode, 0)
+        tool = pathlib.Path(self.d) / "tools" / "mutgate.py"
+        src = tool.read_text()
+        mutant = src.replace("                    if rel not in listed:\n                        todo.append(f)\n",
+                             "                    pass\n")
+        self.assertNotEqual(mutant, src)
+        self.vendor("v1.0.0", table="b\n")
+        self.stale("Hash in example.invalid/ext/p, which is at example.invalid/ext v1.0.0 sha256:")
+        # The mutant writes the entry and then reads the same edit as no change.
+        tool.write_text(mutant)
+        self.record.unlink()
+        self.vendor("v1.0.0")
+        self.assertEqual(self.waive("example.invalid/ext/p:Hash").returncode, 0)
+        self.vendor("v1.0.0", table="b\n")
         self.assertEqual(self.records().returncode, 0)
 
     def test_a_record_s_external_deps_are_checked_for_shape(self):
