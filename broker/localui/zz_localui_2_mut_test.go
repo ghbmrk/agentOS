@@ -308,7 +308,7 @@ func adoptSIMNamesEachAnswer(t *testing.T) {
 func contactIsAVCardAttachment(t *testing.T) {
 	r := newRecoveryRig(t)
 	w := r.do("GET", "/box.vcf", nil)
-	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/vcard") || !strings.Contains(w.Header().Get("Content-Disposition"), "AgentOS.vcf") {
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/vcard") || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment; filename=") || !strings.HasSuffix(w.Header().Get("Content-Disposition"), `.vcf"`) {
 		t.Fatalf("contact: %d %q %q", w.Code, w.Header().Get("Content-Type"), w.Header().Get("Content-Disposition"))
 	}
 }
