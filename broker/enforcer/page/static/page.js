@@ -65,8 +65,8 @@ function drawQR(svg, q) {
 }
 
 // pending is the join step's tap, sent again once the phone is on the
-// Owner Wi-Fi.
-let pending = null;
+// Owner Wi-Fi; pw is the card's password, for the last-four check.
+let pending = null, pw = "";
 
 // shown shows an enrolment's answer: the recovery code, when the
 // replacement applies, and the Owner network's card. The join step shows
@@ -93,17 +93,17 @@ function shown(r) {
     document.getElementById("password").textContent = n.password;
     if (n.qr) drawQR(document.getElementById("qr"), n.qr);
     else document.getElementById("qr").hidden = true;
-    const pw = n.password.replace(/ /g, "");
-    const last4 = document.getElementById("last4");
-    last4.value = "";
+    pw = n.password.replace(/ /g, "");
+    document.getElementById("last4").value = "";
     document.getElementById("joined").hidden = true;
-    last4.addEventListener("input", e => {
-      document.getElementById("joined").hidden = e.target.value.replace(/ /g, "").toUpperCase() !== pw.slice(-4).toUpperCase();
-    });
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const l4 = document.getElementById("last4");
+  if (l4) l4.addEventListener("input", e => {
+    document.getElementById("joined").hidden = !pw || e.target.value.replace(/ /g, "").toUpperCase() !== pw.slice(-4).toUpperCase();
+  });
   const ef = document.getElementById("enrol");
   if (ef) ef.addEventListener("submit", async e => {
     e.preventDefault();
@@ -116,14 +116,15 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (err) { say("Not enrolled: " + err.message); btn.disabled = false; }
   });
   // The switch drops the setup Wi-Fi, often before its answer reaches the
-  // phone, so only a refusal the enforcer sent stops the next step.
+  // phone, so only a refusal the enforcer sent stops the next step; one
+  // saying a switch is already running does not.
   const hb = document.getElementById("handover");
   if (hb) hb.addEventListener("click", async () => {
     hb.disabled = true;
     say("Switching to your Owner Wi-Fi. This takes up to a minute.");
     try { await post("/enrol/handover", { id: pending.id }); }
     catch (err) {
-      if (err.body) { say("Not switched: " + err.message + ". The setup Wi-Fi is still on; try again in a minute."); hb.disabled = false; return; }
+      if (err.body && !err.body.switching) { say("Not switched: " + err.message + ". The setup Wi-Fi is still on; try again in a minute."); hb.disabled = false; return; }
     }
     document.getElementById("rejoin").hidden = true;
     document.getElementById("finish").hidden = false;
@@ -138,9 +139,15 @@ document.addEventListener("DOMContentLoaded", () => {
         // The switch did not finish and the setup Wi-Fi came back.
         shown(r); hb.disabled = false;
         say("The switch did not finish, so the setup Wi-Fi is still on. Join it again, then type the last four characters and switch.");
+      } else if (r.enrolled) {
+        // The same tap again after an enrolment whose answer was lost.
+        pending = null; document.getElementById("finish").hidden = true;
+        say("Enrolled: your passkey is in force, but its recovery code did not reach this phone. On the Owner Wi-Fi, open the home page, tap Make a new recovery code with your passkey and write the new code down.");
+        return;
       } else { pending = null; shown(r); say(""); }
     } catch (err) {
-      say(err.body ? "Not enrolled: " + err.message + ". On the Owner Wi-Fi, open this page again and enrol with the same code."
+      if (err.body && err.body.switching) say("The switch to your Owner Wi-Fi is still running. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+      else say(err.body ? "Not enrolled: " + err.message + ". On the Owner Wi-Fi, open this page again and enrol with the same code."
         : "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
     }
     fb.disabled = false;

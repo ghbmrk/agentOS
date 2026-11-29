@@ -75,9 +75,10 @@ func TestFirstFinishShowsCardEnrolsNothing(t *testing.T) {
 	if g.b.Phase() != Enrolled || g.b.Owner() != a.Public() || !slices.Equal(g.alerts.raised, []alert.Kind{alert.Enrolment}) {
 		t.Fatalf("not enrolled: phase %s alerts %v", g.b.Phase(), g.alerts.raised)
 	}
-	// The ticket is spent.
-	if _, err := g.b.Finish(id, sig); !errors.Is(err, ErrGone) {
-		t.Errorf("ticket reused: %v", err)
+	// The ticket is spent: the same tap again enrols nothing more and
+	// shows no code (ErrEnrolled, TestRepeatTapAfterEnrolSaysEnrolled).
+	if again, err := g.b.Finish(id, sig); !errors.Is(err, ErrEnrolled) || again.Recovery != "" {
+		t.Errorf("ticket reused: %+v %v", again, err)
 	}
 	if err := g.b.Handover(id); !errors.Is(err, ErrGone) {
 		t.Errorf("hand-over on a spent ticket: %v", err)
@@ -145,5 +146,159 @@ func TestHandoverNeedsProvedTicket(t *testing.T) {
 	// With a passkey in force there is no hand-over.
 	if err := g.b.Handover(id); !errors.Is(err, ErrGone) {
 		t.Errorf("enrolled: %v", err)
+	}
+}
+
+// blockingNet is the rig's access point with a Replace that, while block
+// is set, waits until release closes: a push still running, the setup
+// network still up.
+type blockingNet struct {
+	*accessPoint
+	block   bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (n *blockingNet) Replace() (Card, error) {
+	if n.block {
+		n.block = false
+		close(n.entered)
+		<-n.release
+	}
+	return n.accessPoint.Replace()
+}
+
+// TestFinishDuringHandoverEnrolsNothing (ENF-c-7, NET-4; #6821 L3 point
+// 1): a Finish sent while the hand-over's push still runs, so perhaps
+// over a setup network the push is removing, is answered at once with
+// ErrSwitching: it neither waits for the push nor then enrols and shows
+// the recovery code. The ticket is kept, and the same tap after the push
+// enrols. Catches a hand-over holding the book's lock across the push, so
+// a Finish queued behind it enrols over the dropped setup network.
+func TestFinishDuringHandoverEnrolsNothing(t *testing.T) {
+	g := newRig(t)
+	net := &blockingNet{accessPoint: g.ap, block: true, entered: make(chan struct{}), release: make(chan struct{})}
+	b, err := Open(Config{Name: rp, Store: g.bs, Network: net, Alerts: g.alerts, Now: func() time.Time { return g.now },
+		Log: func(string) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.OpenPolicy(g.es); err != nil {
+		t.Fatal(err)
+	}
+	a := newAuthenticator(t)
+	id, msg, err := b.Begin(caseCode, a.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := a.sign(msg)
+	if _, err := b.Finish(id, sig); !errors.Is(err, ErrJoinOwner) {
+		t.Fatal(err)
+	}
+	handed := make(chan error, 1)
+	go func() { handed <- b.Handover(id) }()
+	<-net.entered
+	type answer struct {
+		res Result
+		err error
+	}
+	fin := make(chan answer, 1)
+	go func() { r, err := b.Finish(id, sig); fin <- answer{r, err} }()
+	var got answer
+	select {
+	case got = <-fin:
+	case <-time.After(5 * time.Second):
+		close(net.release)
+		got = <-fin
+		t.Errorf("Finish waited for the running push")
+	}
+	if !errors.Is(got.err, ErrSwitching) || got.res.Recovery != "" || b.Owner().Valid() {
+		t.Errorf("finish during the push: %+v %v, enrolled %v", got.res, got.err, b.Owner().Valid())
+	}
+	if err := b.Handover(id); !errors.Is(err, ErrSwitching) {
+		t.Errorf("second hand-over during the push: %v", err)
+	}
+	select {
+	case <-net.release:
+	default:
+		close(net.release)
+	}
+	if err := <-handed; err != nil {
+		t.Fatal(err)
+	}
+	if g.ap.opens(g.ap.keys.Setup) || !g.ap.Replaced() {
+		t.Fatal("the hand-over did not replace the setup network")
+	}
+	res, err := b.Finish(id, sig)
+	if err != nil || len(res.Recovery) != CodeLen || b.Owner() != a.Public() {
+		t.Fatalf("finish after the push: %+v %v", res, err)
+	}
+}
+
+// TestRepeatTapAfterEnrolSaysEnrolled (NET-4, HW-10; #6821 L3 point 2):
+// the same tap sent again after the Finish that enrolled, whose answer
+// was lost, hears ErrEnrolled, not ErrGone: the page then says the
+// passkey is in force and points to a new recovery code, instead of "Not
+// enrolled" and a case code that no longer works. Another key's tap over
+// the spent ticket hears ErrProof, and the repeat changes nothing.
+// Catches a page claiming "Not enrolled" while the passkey is in force.
+func TestRepeatTapAfterEnrolSaysEnrolled(t *testing.T) {
+	g := newRig(t)
+	a, x := newAuthenticator(t), newAuthenticator(t)
+	id, msg, err := g.b.Begin(caseCode, a.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := a.sign(msg)
+	if _, err := g.b.Finish(id, sig); !errors.Is(err, ErrJoinOwner) {
+		t.Fatal(err)
+	}
+	if err := g.b.Handover(id); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := g.b.Finish(id, sig); err != nil || len(res.Recovery) != CodeLen {
+		t.Fatalf("enrol: %+v %v", res, err)
+	}
+	saves, raised := g.bs.n, len(g.alerts.raised)
+	for i := 0; i < 2; i++ {
+		if res, err := g.b.Finish(id, sig); !errors.Is(err, ErrEnrolled) || res.Recovery != "" {
+			t.Fatalf("repeat %d: %+v %v", i, res, err)
+		}
+	}
+	if g.bs.n != saves || len(g.alerts.raised) != raised || g.b.Owner() != a.Public() {
+		t.Fatal("the repeated tap changed the book")
+	}
+	if err := g.b.Handover(id); !errors.Is(err, ErrGone) {
+		t.Errorf("hand-over on a spent ticket: %v", err)
+	}
+	if _, err := g.b.Finish(id, x.sign(msg)); !errors.Is(err, ErrProof) {
+		t.Errorf("another key over the spent ticket: %v", err)
+	}
+	if _, err := g.b.Finish(id, sig); !errors.Is(err, ErrGone) {
+		t.Errorf("after a wrong tap the spent ticket is burned: %v", err)
+	}
+}
+
+// TestRecoveryNeedsNoHandover (NET-4; #6821 L3 release note): with a
+// passkey in force, the recovery code's Finish starts the replacement's
+// wait whatever the access point reports, and never answers the join
+// step, which is only for a first enrolment. Pins the Phase guard on the
+// join branch (Enrolled implies Replaced in every state the daemon
+// reaches, so only a fake access point that forgot its hand-over tells
+// the two apart).
+func TestRecoveryNeedsNoHandover(t *testing.T) {
+	g, _, code := enrolled(t)
+	g.ap.replaced = false
+	n := newAuthenticator(t)
+	id, msg, err := g.b.Begin(code, n.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := g.b.Finish(id, n.sign(msg))
+	if err != nil || res.Due.IsZero() || len(res.Recovery) != CodeLen {
+		t.Fatalf("recovery with the access point's hand-over forgotten: %+v %v", res, err)
+	}
+	if _, pending := g.b.Recovery(); !pending {
+		t.Fatal("no replacement waiting")
 	}
 }

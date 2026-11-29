@@ -5,8 +5,11 @@ package page
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ghbmrk/agentos/broker/enforcer/enrol"
 )
 
 // TestEnrolJoinStep (NET-4, HW-10; #6338): a first enrolment's tap is
@@ -41,5 +44,36 @@ func TestEnrolJoinStep(t *testing.T) {
 	}
 	if g.book.Owner() != a.Public() {
 		t.Fatal("not enrolled")
+	}
+	// The same tap again, the answer above lost (#6821 L3 point 2): the
+	// screen hears the passkey is in force, and no code.
+	w = g.do(http.MethodPost, "/enrol/finish", as)
+	var again map[string]any
+	json.Unmarshal(w.Body.Bytes(), &again)
+	if w.Code != http.StatusOK || again["enrolled"] != true || again["recovery"] != nil || again["error"] != nil {
+		t.Fatalf("repeated tap after the enrolment: %d %v", w.Code, again)
+	}
+}
+
+// TestEnrolSwitchingMarked (ENF-c-7; #6821 L3 point 1): a Finish or a
+// hand-over refused because the push still runs is answered 409 and
+// marked switching, which the screen reads to say "join and tap again"
+// rather than "Not enrolled" or "Not switched". Other refusals carry no
+// mark. Catches a screen sending the owner back to the case code while
+// the hand-over completes.
+func TestEnrolSwitchingMarked(t *testing.T) {
+	w := httptest.NewRecorder()
+	failEnrol(w, enrol.ErrSwitching)
+	var out map[string]any
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != http.StatusConflict || out["switching"] != true || out["error"] == "" {
+		t.Errorf("switching: %d %v", w.Code, out)
+	}
+	w = httptest.NewRecorder()
+	failEnrol(w, enrol.ErrGone)
+	out = nil
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != http.StatusGone || out["switching"] != nil {
+		t.Errorf("gone: %d %v", w.Code, out)
 	}
 }

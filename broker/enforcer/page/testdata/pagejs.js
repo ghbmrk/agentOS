@@ -161,6 +161,45 @@ const cases = {
     assert.equal(el.result.textContent, "Not enrolled: Disk full. On the Owner Wi-Fi, open this page again and enrol with the same code.");
     assert.equal(el["recovery-box"].hidden, true);
   },
+  // Finish sent while the switch still pushes (#6821 L3 point 1): the
+  // enforcer refuses it as switching, so the owner joins and taps again;
+  // nothing says "Not enrolled" or "start again". A second switch tap
+  // refused as switching still leads on to Finish.
+  async firstFinishWhileSwitching() {
+    const switching = [409, { error: "The switch to the Owner Wi-Fi is still running; join the Owner Wi-Fi, then finish enrolling", switching: true }];
+    const { el } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [[200, { join: true, id: "t", network: card(true) }], switching, [200, { recovery: "ABCD-EFGH", network: card(true) }]],
+      "/enrol/handover": switching });
+    await submit(el, "enrol");
+    el.last4.listeners.input({ target: { value: "efgh" } });
+    await el.handover.listeners.click();
+    assert.equal(el.result.textContent, "");
+    shownOnly(el, ["net-join", "finish"]);
+    await el["finish-enrol"].listeners.click();
+    assert.equal(el.result.textContent, "The switch to your Owner Wi-Fi is still running. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+    assert.equal(el["recovery-box"].hidden, true);
+    assert.equal(el["finish-enrol"].disabled, false);
+    await el["finish-enrol"].listeners.click();
+    assert.equal(el.recovery.textContent, "ABCD-EFGH");
+    shownOnly(el, ["net-new"]);
+  },
+  // The enrolling answer lost, then the same tap again (#6821 L3 point 2):
+  // the enforcer says the passkey is in force, so the page says enrolled
+  // and points to a new recovery code, never "Not enrolled".
+  async firstEnrolledAnswerLost() {
+    const { el } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [[200, { join: true, id: "t", network: card(true) }], [0, null], [200, { enrolled: true }]],
+      "/enrol/handover": [0, null] });
+    await submit(el, "enrol");
+    await el.handover.listeners.click();
+    await el["finish-enrol"].listeners.click();
+    assert.match(el.result.textContent, /^This page cannot be reached yet/);
+    await el["finish-enrol"].listeners.click();
+    assert.equal(el.result.textContent, "Enrolled: your passkey is in force, but its recovery code did not reach this phone. On the Owner Wi-Fi, open the home page, tap Make a new recovery code with your passkey and write the new code down.");
+    assert.doesNotMatch(el.result.textContent, /Not enrolled/);
+    assert.equal(el["recovery-box"].hidden, true);
+    shownOnly(el, ["net-join"]);
+  },
   // A failure with no card (a retry from the Owner network, #4929 R-UX4):
   // the form stays, ready for another try.
   async failed() {
