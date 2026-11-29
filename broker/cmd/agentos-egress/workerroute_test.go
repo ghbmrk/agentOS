@@ -445,6 +445,9 @@ func TestA14RouteModesIgnoreTheUmask(t *testing.T) {
 	dir := r.open(t, "pw-a")
 	wantACL(t, dir, 0o700, machineuid.Read)
 	wantACL(t, filepath.Join(dir, RouteSocket), 0o600, machineuid.Connect)
+	if os.Geteuid() == 0 { // connecting as another uid needs root
+		onlyTheMachineUIDConnects(t, filepath.Join(dir, RouteSocket))
+	}
 }
 
 // A directory left by a crashed vault process does not stop the worker from

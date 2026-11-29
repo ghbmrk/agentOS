@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -55,19 +54,4 @@ func onlyTheMachineUIDConnects(t *testing.T, sock string) {
 			t.Fatalf("uid %d: %v, want EACCES", uid, err)
 		}
 	}
-}
-
-func needRoot(t *testing.T) {
-	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("connecting as another uid needs root")
-	}
-}
-
-// As root: the machine uid connects to a worker's route; another
-// unprivileged uid does not.
-func TestOnlyTheMachineUIDConnectsToAWorkerRoute(t *testing.T) {
-	needRoot(t)
-	r := newWorkerRig(t)
-	onlyTheMachineUIDConnects(t, filepath.Join(r.open(t, "pw-a"), RouteSocket))
 }

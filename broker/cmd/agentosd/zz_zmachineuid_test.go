@@ -57,43 +57,17 @@ func onlyTheMachineUIDConnects(t *testing.T, sock string) {
 	}
 }
 
-func needRoot(t *testing.T) {
+// machineUIDReachesTheEndpoint fails t unless, through route, the machine
+// uid connects to an endpoint served 0666 as the clerk serves it (its peer
+// check names whom it serves) and no other unprivileged uid reaches it.
+// It needs root.
+func machineUIDReachesTheEndpoint(t *testing.T, route string) {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("connecting as another uid needs root")
-	}
-}
-
-// A sign-in route stays the clerk's 0700 and lets the machine uid, which
-// the sign-in machine's gofer connects as, list it and reach the clerk's
-// endpoint in it, and still passes its check.
-func TestASignInRouteGrantsTheMachineUIDAlone(t *testing.T) {
-	h := newSignInHost(t, newSignInBox(func(string) string { return "" }), nil)
-	route, err := h.Route("g1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantACL(t, route, 0o700, machineuid.Read)
-	if err := checkRoute(route, h.UID); err != nil {
-		t.Fatalf("a granted route fails its check: %v", err)
-	}
-}
-
-// As root: through the route agentosd made, the machine uid connects to
-// an endpoint the clerk serves 0666 (its peer check names whom it serves);
-// another unprivileged uid does not reach it.
-func TestOnlyTheMachineUIDReachesTheSignInEndpoint(t *testing.T) {
-	needRoot(t)
-	h := newSignInHost(t, newSignInBox(func(string) string { return "" }), nil)
 	// t.TempDir's own parent is 0700.
-	if err := os.Chmod(filepath.Dir(filepath.Dir(h.Routes)), 0o711); err != nil {
+	if err := os.Chmod(filepath.Dir(filepath.Dir(filepath.Dir(route))), 0o711); err != nil {
 		t.Fatal(err)
 	}
-	route, err := h.Route("g1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sock := filepath.Join(route, "route.sock")
+	sock := filepath.Join(route, "s") // short: a socket path is at most 107 bytes
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

@@ -221,6 +221,12 @@ func TestSignInWorkerRunsTheCLIOnTheGuestsRoute(t *testing.T) {
 		t.Fatalf("route %q: %v %v", route, fi, err)
 	}
 	wantACL(t, route, 0o700, machineuid.Read)
+	if err := checkRoute(route, h.UID); err != nil {
+		t.Fatalf("a granted route fails its check: %v", err)
+	}
+	if os.Geteuid() == 0 { // connecting as another uid needs root
+		machineUIDReachesTheEndpoint(t, route)
+	}
 	if err := h.Start(context.Background(), "signin-0011223344556677"); err != nil {
 		t.Fatal(err)
 	}
