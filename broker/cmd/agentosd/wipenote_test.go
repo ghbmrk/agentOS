@@ -13,8 +13,9 @@ import (
 	"github.com/ghbmrk/agentos/broker/daemon"
 )
 
-// wipeUnit is the shipped unit whose stop writes wipeFailed.
-const wipeUnit = "../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-keeper-wipe.service"
+// The shipped units are named at each read, as literals, so mutgate can
+// trace which tests read them (read_by): a const holding the path is a read
+// it cannot trace, and a change to a unit would then change every test.
 
 // unitValue is key's one value in the unit's text.
 func unitValue(t *testing.T, text, key string) string {
@@ -35,7 +36,7 @@ func unitValue(t *testing.T, text, key string) string {
 // systemd hands it, drives STATUS. A failed wipe adds the line, and only a
 // later successful one removes it.
 func TestFailedWipeIsToldInStatus(t *testing.T) {
-	b, err := os.ReadFile(wipeUnit)
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-keeper-wipe.service")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,16 +89,13 @@ func TestFailedWipeIsToldInStatus(t *testing.T) {
 	}
 }
 
-// morUnit is the shipped unit whose stop writes wipeFailed[1].
-const morUnit = "../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service"
-
 // MOR-clear-owner (#6111): a refused MOR clear, or one that could not run,
 // is told by the wipe's line, and a later good clear removes it; the wipe's
 // record and the clear's are told alike, and the line stays while either
 // is there. broker/cmd/agentos-mor's TestRefusalIsRecorded drives each
 // refusal through the same step to the record read here.
 func TestRefusedClearIsToldInStatus(t *testing.T) {
-	b, err := os.ReadFile(morUnit)
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +199,7 @@ func TestWipeLineIsOwnerWorded(t *testing.T) {
 // changes the package's run list, which mutgate reads as a change of every
 // test in a package with a parallel test.
 func repeatedClearFailureStopsAskingForRestart(t *testing.T) {
-	b, err := os.ReadFile(morUnit)
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service")
 	if err != nil {
 		t.Fatal(err)
 	}
