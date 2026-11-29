@@ -433,5 +433,18 @@ func TestRebuildReleasesItsHoldAndAFailedOnesAdmission(t *testing.T) {
 		if _, ok := e.adm.Snapshot().Running["a1"]; ok == fail {
 			t.Errorf("failing %v: admitted %v after the rebuild", fail, ok)
 		}
+		if !fail {
+			continue
+		}
+		// The failed start is cleaned up: the machine is Stopped, and so
+		// is its record.
+		if w, _ := e.m.Get("a1"); w.State != Stopped {
+			t.Errorf("after a failed rebuild: %v, want stopped", w.State)
+		}
+		var rec Machine
+		must(t, readJSON(filepath.Join(e.m.machineDir("a1"), "meta.json"), &rec))
+		if rec.State != Stopped {
+			t.Errorf("after a failed rebuild the record reads %v, want stopped", rec.State)
+		}
 	}
 }
