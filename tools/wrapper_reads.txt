@@ -63,7 +63,7 @@ call dlopen_idn dlopen_many_sym_or_warn_sentinel
   reached dlopen_idn
   open dlopen_idn: the names are variadic arguments
 call dlopen_libarchive dlopen_many_sym_or_warn_sentinel
-  reached dlopen_libarchive
+  reached (entry) dlopen_libarchive
   open dlopen_libarchive: the names are variadic arguments
 call dlopen_libfido2 dlopen_many_sym_or_warn_sentinel
   reached dlopen_libfido2
@@ -120,7 +120,7 @@ call tpm2_support_full dlopen_many_sym_or_warn_sentinel
   reached tpm2_support_full
   open tpm2_support_full: the names are variadic arguments
 call userdb_block_nss_systemd dlsym
-  reached userdb_block_nss_systemd
+  reached (entry) userdb_block_nss_systemd
   name "_nss_systemd_block"
 hand dlopen_bpf forwards none (#6877)
 hand dlopen_cryptsetup forwards none (#6877)

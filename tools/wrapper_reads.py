@@ -38,7 +38,10 @@ names and extents from the debug file's symbol table), trusts one shape and noth
      jumps, a transfer into another function's interior counting as a call of it; a function on that walk
      whose address (start or interior) is taken by a lea or a relocation adds "(pointer)", since its
      callers through the pointer are not read, and an export the walk stops at that is entered other than
-     by a call or jmp to its start (a conditional or loop transfer, a jump into its interior) adds "(entry)".
+     by a call or jmp to its start (a conditional or loop transfer, a jump into its interior, another
+     function's extent covering its start, or an instruction before it, padding skipped, that can run on
+     into it) adds "(entry)"; each such way in is a caller edge too. Every rule holds for any bytes, not
+     only a compiler's output.
 
 The listing, one block per pinned file, sorted, with no addresses so that only a change of what the
 library does changes it:
@@ -149,6 +152,11 @@ def parse_insn(addr, text):
     if m:  # objdump spells a direct branch, call, loop or xbegin target as "HEX <label>"
         target, rest = int(m.group(1), 16), ""
     return Insn(addr, mnem, split_ops(rest) if rest else [], ref, target)
+
+
+def padding(i):
+    """Whether I is alignment padding: a nop of any width (outside every function's extent, by the caller)."""
+    return i.mnem in ("nop", "nopw", "nopl", "nopq") or (i.mnem == "xchg" and i.ops == ["%ax", "%ax"])
 
 
 class Library:
@@ -372,7 +380,46 @@ class Reader:
             holder = o[0] if o else "(%s)" % ((L.section_of(off) or ("data",))[0])
             if holder != tgt:
                 self.takers[tgt].add(holder)
+        self._fallen_into()
         self._reached = {}
+
+    def _fallen_into(self):
+        """Ways into a function that are no transfer, read for any bytes, not only a compiler's: the last
+        instruction before its start, padding skipped, can run on into it (it is no ret, jmp, ud2, hlt or int3,
+        nor a call to an import that never returns), or another function's extent covers its start. Each is a
+        caller edge from the code it comes from, and marks the function entered."""
+        L, addrs, open_ = self.lib, [i.addr for i in self.lib.insns], []  # open_: (end, start) of extents begun
+        for s in L.starts:
+            k = L.at.get(s)
+            open_ = [(e, g) for e, g in open_ if e > s]
+            froms = {g for e, g in open_}  # extents covering S
+            open_.append((L.funcs[s][1], s))
+            if k is None:  # the start is inside an instruction the disassembly decoded across it
+                froms.add(self.owner(bisect.bisect_left(addrs, s) - 1))
+            else:
+                k -= 1
+                while k >= 0 and padding(L.insns[k]) and L.func_at(L.insns[k].addr) is None:  # a function's nop runs
+                    k -= 1
+                if k >= 0 and not self.ends(L.insns[k]):
+                    froms.add(self.owner(k))
+            froms.discard(s)
+            if froms:
+                self.entered.add(s)
+                self.callers[s] |= froms
+
+    def owner(self, k):
+        """The function, or the unowned-code owner, holding instruction K."""
+        L = self.lib
+        if k < 0:
+            return UNOWNED % 0
+        return L.func_at(L.insns[k].addr) or L.unowned.get(k) or UNOWNED % L.insns[k].addr
+
+    def ends(self, i):
+        """Whether execution never runs on past instruction I."""
+        if i.mnem.startswith(("ret", "jmp", "iret")) or i.mnem in ("ud0", "ud1", "ud2", "hlt", "int3"):
+            return True
+        c = self.lib.callee(i) if i.mnem.startswith("call") else None
+        return bool(c and c[0] == "import" and c[1] in NORETURN)
 
     def reached(self, start):
         """The first exports met walking back over direct calls and tail jumps from START, plus POINTER_MARK when
@@ -470,6 +517,10 @@ OPEN_NAME = "the name is not a fixed string loaded just before the call"
 OPEN_INDIRECT = "the function holds an indirect jump"
 OPEN_VARIADIC = "the names are variadic arguments"
 OPEN_UNOWNED = "the call is in code under no function symbol"
+NORETURN = {"__stack_chk_fail", "__stack_chk_fail_local", "__fortify_fail", "__chk_fail", "abort", "exit", "_exit",
+            "_Exit", "quick_exit", "__assert_fail", "__assert_perror_fail", "__libc_fatal", "longjmp", "_longjmp",
+            "siglongjmp", "__longjmp_chk", "pthread_exit", "err", "errx", "verr", "verrx", "__cxa_throw",
+            "__cxa_rethrow", "_Unwind_Resume"}  # imports that never return (glibc's and libgcc's noreturn)
 WINDOW = 16  # instructions read back from a call for its name
 
 

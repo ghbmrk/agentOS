@@ -193,6 +193,14 @@ class PointerTest(unittest.TestCase):
                                 "LOOKUP_FUNCS" % PLACE])
 
 
+# fix_lookup (body %s), then DSO_bind_func (body %s), then %s.
+FALL = r"""
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n%s"
+ ".globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_func:\n%s.size DSO_bind_func,.-DSO_bind_func\n%s");
+"""
+BIND = r" sub $8,%rsp\n call dlsym@PLT\n add $8,%rsp\n ret\n"
+
+
 # Every reviewer probe on #6877 (L3, Security, the combined lens): an export outside LOOKUP_FUNCS hands its
 # caller's name to dlsym in a shape the read does not model. Each must fail the check, naming the call.
 FALSE_PASSES = {
@@ -355,6 +363,17 @@ __asm__(".text\n.globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_fu
  ".size DSO_bind_func,.-DSO_bind_func\n"
  ".globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lin\n.size fix_lookup,.-fix_lookup\n");
 """, "reached by (entry) DSO_bind_func"),
+    # L3 and combined on 7038ccc4: ways into an export that are no transfer. The read covers any bytes.
+    "a function with no ret running into a LOOKUP_FUNCS export (L3)": (FALL % (
+        r" nop\n.size fix_lookup,.-fix_lookup\n", r" jmp dlsym@PLT\n", ""), "reached by (entry) DSO_bind_func"),
+    "a fall-through into a LOOKUP_FUNCS export (combined)": (FALL % (
+        r" mov %rdx,%rsi\n.size fix_lookup,.-fix_lookup\n", BIND, ""), "reached by (entry) DSO_bind_func"),
+    "an extent covering a LOOKUP_FUNCS export (combined)": (FALL % (
+        r" ret\n", BIND, r".size fix_lookup,.-fix_lookup\n"), "reached by (entry) DSO_bind_func"),
+    "a returning call, then a fall-through (combined)": (FALL % (
+        r" push %rsi\n call fix_helper\n pop %rsi\n.size fix_lookup,.-fix_lookup\n", BIND,
+        r".type fix_helper,@function\nfix_helper:\n ret\n.size fix_helper,.-fix_helper\n"),
+     "reached by (entry) DSO_bind_func"),
 }
 
 
@@ -384,6 +403,16 @@ __asm__(".text\n.globl fix_open\n.type fix_open,@function\nfix_open:\n  sub $8,%
                                        "  open DSO_bind_func: " + wr.OPEN_NAME, "call fix_open DSO_bind_func",
                                        "  reached fix_open", '  name "fix_init"', ""])
             self.assertEqual(wr.check(a, "\n".join(got) + "\n"), [])
+
+    def test_an_end_before_an_export_is_no_entry(self):
+        # Controls for the fall-through rule: an end that never runs on, padding after it, is a clean start.
+        for end in ("ret", "jmp fix_lookup", "ud2", "hlt", "int3", "call __stack_chk_fail@PLT"):
+            with self.subTest(end=end), tempfile.TemporaryDirectory() as d:
+                src = FALL % (r" %s\n.size fix_lookup,.-fix_lookup\n.p2align 4\n" % end, BIND, "")
+                a = allow(pathlib.Path(d, "a.allow"), build(d, src))
+                got = wr.read(d, a)[0]
+                self.assertIn("  reached DSO_bind_func", got)
+                self.assertEqual(wr.check(a, "\n".join(got) + "\n"), [])
 
     def test_the_fixed_shape_is_strict(self):
         # Mutation controls on the one shape: a fixed name passes, and each break of the shape is open.
