@@ -24,7 +24,7 @@ const (
 	DomainUnenroll = "agentos.key.unenroll.v1\x00"
 	// DomainSubKey endorses the kernel's narrow-only sub-key (KEY-3).
 	DomainSubKey = "agentos.key.subkey.v1\x00"
-	domainID       = "agentos.key.id.v1\x00"
+	domainID     = "agentos.key.id.v1\x00"
 )
 
 // MaxLinks bounds a chain, so verification cost is bounded.
