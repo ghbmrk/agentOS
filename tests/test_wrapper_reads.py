@@ -44,6 +44,23 @@ void *fix_dynamic(void *h) { return dlsym(h, fix_buf); }
 '''
 
 
+# #6877 (L3): a sink reached only through a method table, the shape of libcrypto's dso_meth_dlfcn; at a new
+# pin an export not in LOOKUP_FUNCS forwards its caller's name through the same pointer.
+METHOD = r'''
+#include <dlfcn.h>
+typedef struct { void *(*bind)(void *, const char *); } METH;
+__attribute__((noinline)) static void *dl_bind(void *h, const char *n) { return dlsym(h, n); }
+static const METH meth = { dl_bind };
+const METH *DSO_METHOD_openssl(void) { return &meth; }
+void *DSO_bind_func(const METH *m, void *h, const char *n) { return m->bind(h, n); }
+'''
+METHOD_NEW = METHOD + r'''
+typedef struct { const METH *meth; void *h; } DSO;
+void *DSO_new_forwarder(DSO *d, const char *n) { return d->meth->bind(d->h, n); }
+'''
+HAND = "hand dl_bind forwards DSO_bind_func (#6877)"
+
+
 def build(root, src):
     """ROOT/PLACE built from SRC as Debian ships it: stripped, its symbols in the -dbgsym layout."""
     lib = pathlib.Path(root + PLACE)
@@ -128,6 +145,47 @@ class ReadTest(unittest.TestCase):
             self.assertIn("has no debug file of its build ID", str(e.exception))
 
 
+@NEEDS_TOOLS
+class PointerTest(unittest.TestCase):
+    """#6877: a sink function reached through a pointer fails closed until a hand line names its forwarders,
+    and new bytes drop that line."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = pathlib.Path(cls.tmp.name)
+        cls.old, cls.new = str(t / "old"), str(t / "new")
+        cls.old_sha, cls.new_sha = build(cls.old, METHOD), build(cls.new, METHOD_NEW)
+        cls.allow_old, cls.allow_new = allow(t / "old.allow", cls.old_sha), allow(t / "new.allow", cls.new_sha)
+        cls.read_old = wr.read(cls.old, cls.allow_old)[0]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_a_pointer_reached_sink_fails_closed(self):
+        self.assertIn("  open dl_bind: called through a pointer", self.read_old)
+        errs = wr.check(self.allow_old, "\n".join(self.read_old) + "\n")
+        self.assertEqual(len(errs), 1)
+        self.assertIn("dl_bind is called through a pointer, which the read does not follow", errs[0])
+
+    def test_a_hand_line_of_lookup_exports_holds_and_is_carried_while_the_pin_holds(self):
+        listed = "\n".join(self.read_old + [HAND]) + "\n"
+        self.assertEqual(wr.check(self.allow_old, listed), [])
+        self.assertIn(HAND, wr.read(self.old, self.allow_old, listed)[0])
+
+    def test_the_new_forwarder_fails_at_the_new_pin(self):
+        kept = "\n".join(self.read_old + [HAND]) + "\n"
+        new = wr.read(self.new, self.allow_new, kept)[0]
+        self.assertNotIn(HAND, new)
+        errs = wr.check(self.allow_new, "\n".join(new) + "\n")
+        self.assertTrue(any("dl_bind is called through a pointer" in e for e in errs), errs)
+        # Read by hand again, the new forwarder is named, and it is not in LOOKUP_FUNCS.
+        errs = wr.check(self.allow_new, "\n".join(new + ["hand dl_bind forwards DSO_bind_func DSO_new_forwarder (#6877)"]))
+        self.assertEqual(errs, ["%s: DSO_new_forwarder forwards a caller's name through dl_bind and is not in "
+                                "LOOKUP_FUNCS" % PLACE])
+
+
 class CheckTest(unittest.TestCase):
     """The check over listing text alone, as CI runs it on the committed listing."""
 
@@ -151,6 +209,16 @@ class CheckTest(unittest.TestCase):
     def test_an_open_name_no_export_reaches_fails(self):
         self.assertEqual(wr.check(self.allow, self.head + "call f dlsym\n  reached -\n  open f: why\n    reached -\n"),
                          ["%s: an open name is reached by no export" % PLACE])
+
+    def test_hand_lines_are_held(self):
+        body = "call f dlsym\n  reached f\n  open g: called through a pointer\n    reached DSO_METHOD_openssl\n"
+        self.assertEqual(wr.check(self.allow, self.head + body + "hand g forwards none (#1)\n"), [])
+        self.assertEqual(wr.check(self.allow, self.head + body + "hand g forwards DSO_bind_func\n"),
+                         ["%s: hand g forwards DSO_bind_func is not %s" % (PLACE, wr.HAND_FORMAT),
+                          "%s: g is called through a pointer, which the read does not follow: read the indirect calls "
+                          "that can reach it by hand, then add a line %s" % (PLACE, wr.HAND_FORMAT)])
+        self.assertEqual(wr.check(self.allow, self.head + 'call f dlsym\n  reached f\n  name "x"\nhand g forwards none (#1)\n'),
+                         ["%s: hand g names no function the block lists as called through a pointer: drop it" % PLACE])
 
     def test_a_block_with_no_call_fails(self):
         self.assertEqual(wr.check(self.allow, self.head), ["%s: its block lists no dlsym or dlvsym call" % PLACE])

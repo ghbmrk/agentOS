@@ -41,14 +41,21 @@ library does changes it:
     forward EXPORT arg N        EXPORT's argument N reaches the site as the name
     open FUNCTION: WHY          a name not followed further, then the exports reaching FUNCTION:
       reached EXPORT ...
+  hand FUNCTION forwards EXPORT ... (#ISSUE)   written by a person, never by `read` (below)
 
 `check` (CI, tests/test_wrapper_reads.py) needs no binaries: the listing holds one block per [wrapper]
 pin and no other, and every forwarding export, and every export reaching an open name, is in
 LOOKUP_FUNCS, so no export the sweep does not count passes on a name the read cannot fix. A pin bump
 fails it until the listing is read again at the new bytes, and the diff is the review.
 
-What it does not read: the bodies of indirect calls (a function reached only through a pointer is
-listed, open, with the exports holding the pointer); x86-64 code only. Standard library, readelf and
+Indirect calls are where the read stops (#6877): a function whose name argument reaches a sink and whose
+address is taken can be called through any indirect call, and without knowing where the pointer flows
+every method call that passes a caller's argument is a candidate (1,722 exports of libcrypto 3.5.9 at
+the pointer's slot offsets). So such a function fails the check, closed, until its block holds a hand
+line naming every export that forwards a caller's name through the pointer, each in LOOKUP_FUNCS, and
+the issue of that read. `read` never writes one: it carries a block's hand lines over from the
+committed listing only while the block's pin is unchanged, so new bytes are read by hand again.
+x86-64 code only. Standard library, readelf and
 objdump only. Exit 0 on success, 1 on a failed check, 2 on bad input.
 """
 import argparse
@@ -66,6 +73,7 @@ sys.path.insert(0, str(HERE.parent / "image"))
 import import_sweep as sweep  # noqa: E402
 
 LISTING = HERE / "wrapper_reads.txt"
+HAND_FORMAT = "hand FUNCTION forwards EXPORT ... (#ISSUE), or forwards none"
 SINKS = ("dlsym", "dlvsym")
 NAME_ARG = "rsi"  # the name is the second argument of both sinks
 ARGS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
@@ -612,9 +620,15 @@ def build_id(path):
     return m.group(1) if m else None
 
 
-def read(root, allow):
-    """The listing of every [wrapper] file under ROOT that its pin names."""
+HAND = re.compile(r"^hand (\S+) forwards (none|\S+(?: \S+)*) \(#\d+\)$")
+POINTER = "called through a pointer"
+
+
+def read(root, allow, kept=""):
+    """The listing of every [wrapper] file under ROOT that its pin names. A block's hand lines are carried
+    over from the listing KEPT only while its pin is the same: new bytes are read by hand again."""
     root, out, found = pathlib.Path(root), [], set()
+    hands = {k: [l for l in v if l.startswith("hand ")] for k, v in blocks(kept).items()}
     entries = sweep.read_allow(allow)[3]
     for p in sorted(x for x in root.rglob("*") if x.is_file() and not x.is_symlink()):
         place = "/" + str(p.relative_to(root))
@@ -632,6 +646,7 @@ def read(root, allow):
                 fail("%s has no debug file of its build ID %s under %s" % (place, bid, root))
             out.append("[%s sha256=%s]" % (e.glob, digest))
             out.extend(Reader(Library(p, debug)).listing())
+            out.extend(hands.get((e.glob, digest), []))
             out.append("")
             found.add((e.glob, digest))
     return out, found
@@ -664,13 +679,31 @@ def check(allow, listing_text):
     for (g, h), lines in sorted(got.items()):
         if not any(l.startswith("call ") for l in lines):
             errs.append("%s: its block lists no dlsym or dlvsym call" % g)
+        pointer = {l.split()[1][:-1] for l in lines if l.startswith("  open ") and l.endswith(": " + POINTER)}
+        hand = {}
+        for l in lines:
+            if l.startswith("hand"):
+                m = HAND.match(l)
+                if not m:
+                    errs.append("%s: %s is not %s" % (g, l, HAND_FORMAT))
+                    continue
+                hand[m.group(1)] = m.group(2).split()
+        for f in sorted(pointer - set(hand)):
+            errs.append("%s: %s is %s, which the read does not follow: read the indirect calls that can reach it "
+                        "by hand, then add a line %s" % (g, f, POINTER, HAND_FORMAT))
+        for f in sorted(set(hand) - pointer):
+            errs.append("%s: hand %s names no function the block lists as %s: drop it" % (g, f, POINTER))
+        for f, es in sorted(hand.items()):
+            for e in es:
+                if e != "none" and e not in sweep.LOOKUP_FUNCS:
+                    errs.append("%s: %s forwards a caller's name through %s and is not in LOOKUP_FUNCS" % (g, e, f))
         is_open = False
         for l in lines:
             t = l.split()
             if t[0] == "forward" and t[1] not in sweep.LOOKUP_FUNCS:
                 errs.append("%s: %s forwards a caller's name and is not in LOOKUP_FUNCS" % (g, t[1]))
             if t[0] == "open":
-                is_open = True
+                is_open = not l.endswith(": " + POINTER)  # judged by its hand line instead
             elif t[0] == "reached" and is_open:
                 is_open = False
                 for e in (t[1:] if t[1:] != ["-"] else []):
@@ -693,7 +726,7 @@ def main(argv=None):
     c.add_argument("--listing", default=str(LISTING))
     a = ap.parse_args(argv)
     if a.cmd == "read":
-        lines, _ = read(a.root, a.allow)
+        lines, _ = read(a.root, a.allow, LISTING.read_text() if LISTING.is_file() else "")
         sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
         return 0
     errs = check(a.allow, pathlib.Path(a.listing).read_text())

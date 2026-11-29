@@ -7,6 +7,8 @@ call dlfcn_globallookup dlsym
   reached DSO_METHOD_openssl
   open dlfcn_globallookup: called through a pointer
     reached DSO_METHOD_openssl
+hand dlfcn_bind_func forwards DSO_bind_func (#6832)
+hand dlfcn_globallookup forwards DSO_global_lookup (#6832)
 
 [/usr/lib/x86_64-linux-gnu/libmount.so.1.* sha256=1654d2cf948e3608cc0d38340807d4ddac1114315a3a77f7b274c4c859cb2181]
 call hook_prepare_source dlsym
