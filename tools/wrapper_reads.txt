@@ -1,12 +1,24 @@
 [/usr/lib/x86_64-linux-gnu/libcrypto.so.3 sha256=a4e00ad0bb09d820ba5c41672567e965d4ca03153f7842751ef243355a569805]
+call CONF_modules_load DSO_bind_func
+  reached CONF_modules_load
+  name "OPENSSL_finish"
+  name "OPENSSL_init"
 call dlfcn_bind_func dlsym
   reached (pointer)
   open dlfcn_bind_func: the name is not a fixed string loaded just before the call
 call dlfcn_globallookup dlsym
   reached (pointer)
   open dlfcn_globallookup: the name is not a fixed string loaded just before the call
+call dynamic_ctrl DSO_bind_func
+  reached (pointer)
+  open dynamic_ctrl: the function holds an indirect jump
+call provider_activate DSO_bind_func
+  reached (pointer) EVP_ASYM_CIPHER_do_all_provided EVP_ASYM_CIPHER_fetch EVP_CIPHER_do_all_provided EVP_CIPHER_fetch EVP_DigestSignInit EVP_DigestSignInit_ex EVP_DigestVerifyInit EVP_DigestVerifyInit_ex EVP_KDF_do_all_provided EVP_KDF_fetch EVP_KEM_do_all_provided EVP_KEM_fetch EVP_KEYEXCH_do_all_provided EVP_KEYEXCH_fetch EVP_KEYMGMT_do_all_provided EVP_KEYMGMT_fetch EVP_MAC_do_all_provided EVP_MAC_fetch EVP_MD_do_all_provided EVP_MD_fetch EVP_PKEY_auth_decapsulate_init EVP_PKEY_auth_encapsulate_init EVP_PKEY_decapsulate_init EVP_PKEY_decrypt_init EVP_PKEY_decrypt_init_ex EVP_PKEY_derive_init_ex EVP_PKEY_derive_set_peer_ex EVP_PKEY_encapsulate_init EVP_PKEY_encrypt_init EVP_PKEY_encrypt_init_ex EVP_PKEY_sign_init EVP_PKEY_sign_init_ex EVP_PKEY_sign_init_ex2 EVP_PKEY_sign_message_init EVP_PKEY_verify_init EVP_PKEY_verify_init_ex EVP_PKEY_verify_init_ex2 EVP_PKEY_verify_message_init EVP_PKEY_verify_recover_init EVP_PKEY_verify_recover_init_ex EVP_PKEY_verify_recover_init_ex2 EVP_RAND_do_all_provided EVP_RAND_fetch EVP_SIGNATURE_do_all_provided EVP_SIGNATURE_fetch EVP_SKEYMGMT_do_all_provided EVP_SKEYMGMT_fetch EVP_SKEY_to_provider OSSL_DECODER_do_all_provided OSSL_DECODER_fetch OSSL_ENCODER_do_all_provided OSSL_ENCODER_fetch OSSL_PROVIDER_available OSSL_PROVIDER_do_all OSSL_PROVIDER_try_load_ex OSSL_STORE_LOADER_do_all_provided OSSL_STORE_LOADER_fetch
+  open provider_activate: the function holds an indirect jump
 hand dlfcn_bind_func forwards DSO_bind_func (#6832)
 hand dlfcn_globallookup forwards DSO_global_lookup (#6832)
+hand dynamic_ctrl forwards none (#6877)
+hand provider_activate forwards none (#6877)
 
 [/usr/lib/x86_64-linux-gnu/libmount.so.1.* sha256=1654d2cf948e3608cc0d38340807d4ddac1114315a3a77f7b274c4c859cb2181]
 call hook_prepare_source dlsym
@@ -35,13 +47,100 @@ call selinux_mkload_policy dlsym
   name "sepol_policydb_to_image"
 
 [/usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-*.so sha256=9f6f06ff4883d23eee5e628c625878e8bc7f60613e945e04ead7793ae969f37c]
+call dlopen_bpf dlsym_many_or_warn_sentinel
+  reached dlopen_bpf
+  open dlopen_bpf: the names are variadic arguments
+call dlopen_cryptsetup dlopen_many_sym_or_warn_sentinel
+  reached dlopen_cryptsetup
+  open dlopen_cryptsetup: the names are variadic arguments
+call dlopen_dw dlopen_many_sym_or_warn_sentinel
+  reached dlopen_dw
+  open dlopen_dw: the names are variadic arguments
+call dlopen_elf dlopen_many_sym_or_warn_sentinel
+  reached dlopen_elf
+  open dlopen_elf: the names are variadic arguments
+call dlopen_idn dlopen_many_sym_or_warn_sentinel
+  reached dlopen_idn
+  open dlopen_idn: the names are variadic arguments
+call dlopen_libarchive dlopen_many_sym_or_warn_sentinel
+  reached dlopen_libarchive
+  open dlopen_libarchive: the names are variadic arguments
+call dlopen_libfido2 dlopen_many_sym_or_warn_sentinel
+  reached dlopen_libfido2
+  open dlopen_libfido2: the names are variadic arguments
+call dlopen_libkmod dlopen_many_sym_or_warn_sentinel
+  reached dlopen_libkmod
+  open dlopen_libkmod: the names are variadic arguments
+call dlopen_lz4 dlopen_many_sym_or_warn_sentinel
+  reached dlopen_lz4
+  open dlopen_lz4: the names are variadic arguments
+call dlopen_lzma dlopen_many_sym_or_warn_sentinel
+  reached dlopen_lzma
+  open dlopen_lzma: the names are variadic arguments
+call dlopen_p11kit dlopen_many_sym_or_warn_sentinel
+  reached dlopen_p11kit
+  open dlopen_p11kit: the names are variadic arguments
+call dlopen_pcre2 dlopen_many_sym_or_warn_sentinel
+  reached dlopen_pcre2
+  open dlopen_pcre2: the names are variadic arguments
+call dlopen_pwquality dlopen_many_sym_or_warn_sentinel
+  reached dlopen_pwquality
+  open dlopen_pwquality: the names are variadic arguments
+call dlopen_qrencode dlopen_many_sym_or_warn_sentinel
+  reached dlopen_qrencode
+  open dlopen_qrencode: the names are variadic arguments
+call dlopen_tpm2 dlopen_many_sym_or_warn_sentinel
+  reached dlopen_tpm2
+  open dlopen_tpm2: the names are variadic arguments
+call dlopen_tpm2_esys.lto_priv.0 dlopen_many_sym_or_warn_sentinel
+  reached dlopen_tpm2 tpm2_support_full
+  open dlopen_tpm2_esys.lto_priv.0: the names are variadic arguments
+call dlopen_tpm2_esys.lto_priv.0 dlsym_many_or_warn_sentinel
+  reached dlopen_tpm2 tpm2_support_full
+  open dlopen_tpm2_esys.lto_priv.0: the names are variadic arguments
+call dlopen_tpm2_mu.lto_priv.0 dlopen_many_sym_or_warn_sentinel
+  reached dlopen_tpm2 tpm2_support_full
+  open dlopen_tpm2_mu.lto_priv.0: the names are variadic arguments
+call dlopen_zstd dlopen_many_sym_or_warn_sentinel
+  reached dlopen_zstd
+  open dlopen_zstd: the names are variadic arguments
 call dlsym_many_or_warnv dlsym
   reached dlopen_many_sym_or_warn_sentinel dlsym_many_or_warn_sentinel
   open dlsym_many_or_warnv: the name is not a fixed string loaded just before the call
+call fw_iptables_init_nat dlopen_many_sym_or_warn_sentinel
+  reached fw_iptables_init_nat
+  open fw_iptables_init_nat: the names are variadic arguments
+call initialize_libgcrypt dlopen_many_sym_or_warn_sentinel
+  reached initialize_libgcrypt
+  open initialize_libgcrypt: the names are variadic arguments
 call tpm2_context_new dlsym
   reached tpm2_context_new
   name "Tss2_Tcti_Info"
+call tpm2_support_full dlopen_many_sym_or_warn_sentinel
+  reached tpm2_support_full
+  open tpm2_support_full: the names are variadic arguments
 call userdb_block_nss_systemd dlsym
   reached userdb_block_nss_systemd
   name "_nss_systemd_block"
+hand dlopen_bpf forwards none (#6877)
+hand dlopen_cryptsetup forwards none (#6877)
+hand dlopen_dw forwards none (#6877)
+hand dlopen_elf forwards none (#6877)
+hand dlopen_idn forwards none (#6877)
+hand dlopen_libarchive forwards none (#6877)
+hand dlopen_libfido2 forwards none (#6877)
+hand dlopen_libkmod forwards none (#6877)
+hand dlopen_lz4 forwards none (#6877)
+hand dlopen_lzma forwards none (#6877)
+hand dlopen_p11kit forwards none (#6877)
+hand dlopen_pcre2 forwards none (#6877)
+hand dlopen_pwquality forwards none (#6877)
+hand dlopen_qrencode forwards none (#6877)
+hand dlopen_tpm2 forwards none (#6877)
+hand dlopen_tpm2_esys.lto_priv.0 forwards none (#6877)
+hand dlopen_tpm2_mu.lto_priv.0 forwards none (#6877)
+hand dlopen_zstd forwards none (#6877)
+hand fw_iptables_init_nat forwards none (#6877)
+hand initialize_libgcrypt forwards none (#6877)
+hand tpm2_support_full forwards none (#6877)
 

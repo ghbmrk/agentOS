@@ -21,9 +21,12 @@ names and extents from the debug file's symbol table), trusts one shape and noth
   1. dlsym's and dlvsym's PLT stubs and GOT slots come from the relocations; every call or tail jump to
      one, direct or through the slot, is a call site, in the function holding it. Any other reference
      to a sink (a lea or load of its stub or slot, a data relocation naming it) takes its address: the
-     holder is listed open, reached by "(address)".
+     holder is listed open, reached by "(address)". A call inside the library to one of its own
+     LOOKUP_FUNCS exports (DSO_bind_func, a systemd sentinel) is a call site too, judged on the register
+     that export takes its name in (LOOKUP_ARGS; the variadic sentinels' calls are always open).
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
-     or a mov of a RELRO pointer to one, writes %rsi in the call's basic block, and the instructions
+     or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
+     rebound by the loader to another definition), writes the name register in the call's basic block, and the instructions
      between name no form of %rsi, write it implicitly (string instructions), branch or call, and no
      direct transfer of any kind (jump, call, loop) lands after the load; and the
      function holds no indirect jump (which could land between them). Every other call is open: a
@@ -89,7 +92,12 @@ for _n in range(8, 16):
 
 PREFIXES = {"notrack", "bnd", "lock", "rep", "repz", "repnz", "repe", "repne", "data16", "cs", "ds"}
 # Instructions that write %rsi without naming it: the string instructions.
-IMPLICIT_RSI = re.compile(r"^(movs|lods|cmps|scas|outs)[bwlqd]?$")
+IMPLICIT_ARG = re.compile(r"^(movs|lods|cmps|scas|outs|stos|ins)[bwlqd]?$")
+# The register each LOOKUP_FUNCS export takes its name in (#6877: a call to one inside its own library is a
+# call site too); None for the variadic sentinels, whose names no register holds; "-" for an export that
+# takes no name (DSO_METHOD_openssl returns its table, read as a pointer instead).
+LOOKUP_ARGS = {"dlsym": "rsi", "dlvsym": "rsi", "DSO_bind_func": "rsi", "DSO_global_lookup": "rdi",
+               "dlsym_many_or_warn_sentinel": None, "dlopen_many_sym_or_warn_sentinel": None, "DSO_METHOD_openssl": "-"}
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
 
 
@@ -316,6 +324,9 @@ class Reader:
                     self.sites.append((n, f, c[1]))
                 elif c and c[0] == "func" and c[1] != f:
                     self.callers[c[1]].add(f)
+                    for e in sorted(L.exports.get(c[1], ())):
+                        if LOOKUP_ARGS.get(e, "-") != "-":  # a lookup export called inside its own library
+                            self.sites.append((n, f, e))
                     continue
             if i.target is not None:
                 g = L.func_at(i.target)  # a transfer into another function's interior calls it too
@@ -357,26 +368,28 @@ class Reader:
         self._reached[start] = out
         return out
 
-    def fixed(self, n):
-        """The name the sink call at instruction N is given, when it is in the one shape read as fixed: a
-        rip-relative lea of a read-only string, or a load of a RELRO pointer to one, into %rsi, in the call's
-        basic block, with only instructions between that name no form of %rsi and neither branch nor call nor
-        touch %rsi implicitly; in a function holding no indirect jump. Else None."""
+    def fixed(self, n, reg):
+        """The name the call at instruction N is given in register REG, when it is in the one shape read as
+        fixed: a rip-relative lea of a read-only string, or a load into REG of a RELRO pointer to one that only a
+        RELATIVE relocation (no symbol, so the loader cannot rebind it) fills, in the call's basic block, with only
+        instructions between that name no form of REG and neither branch nor call nor write it implicitly; in a
+        function holding no indirect jump. Else None."""
         L, f = self.lib, self.lib.func_at(self.lib.insns[n].addr)
-        if f in L.indirect:
+        if reg is None or f in L.indirect:
             return None
         for k in range(n - 1, max(n - 1 - WINDOW, -1), -1):
             i, after = L.insns[k], L.insns[k + 1]
             if after.addr in L.jumpers or after.addr in L.funcs or L.func_at(i.addr) != f:
                 return None  # the block starts after i: another path may reach the call
-            if len(i.ops) == 2 and i.ops[1] == "%rsi" and i.ops[0].endswith("(%rip)") and i.ref is not None:
+            if len(i.ops) == 2 and i.ops[1] == "%" + reg and i.ops[0].endswith("(%rip)") and i.ref is not None:
                 if i.mnem == "lea":
                     return L.string(i.ref)
-                if i.mnem in ("mov", "movq") and L.constant(i.ref) and L.relocs.get(i.ref, ("",))[0] == "addr":
+                if i.mnem in ("mov", "movq") and L.constant(i.ref) and L.relocs.get(i.ref, ("",))[0] == "addr" \
+                        and i.ref not in L.kinds:  # a RELATIVE slot: a symbol's GOT or data slot may be rebound
                     return L.string(L.relocs[i.ref][1])
                 return None
-            if i.mnem.startswith(("call", "j", "ret")) or IMPLICIT_RSI.match(i.mnem) \
-                    or any(REG.get(r) == "rsi" for r in re.findall(r"%(\w+)", " ".join(i.ops))):
+            if i.mnem.startswith(("call", "j", "ret", "loop", "xbegin")) or IMPLICIT_ARG.match(i.mnem) \
+                    or any(REG.get(r) == reg for r in re.findall(r"%(\w+)", " ".join(i.ops))):
                 return None
         return None
 
@@ -384,8 +397,8 @@ class Reader:
         """The listing lines of this library (no header)."""
         L, calls = self.lib, collections.defaultdict(set)
         for n, f, sink in self.sites:
-            name = self.fixed(n)
-            why = OPEN_INDIRECT if f in L.indirect else OPEN_NAME
+            name = self.fixed(n, LOOKUP_ARGS[sink])
+            why = OPEN_VARIADIC if LOOKUP_ARGS[sink] is None else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
             calls[(L.name(f), f, sink)].add(("name", name) if name is not None else ("open", why))
         for holder, sink in self.taken:
             calls[(describe(L, holder) if not isinstance(holder, str) else holder, holder, sink)].add(
@@ -422,6 +435,7 @@ TAKEN = "the address of %s is taken"
 POINTER_MARK, TAKEN_MARK = "(pointer)", "(address)"  # in a reached line: callers the read cannot see
 OPEN_NAME = "the name is not a fixed string loaded just before the call"
 OPEN_INDIRECT = "the function holds an indirect jump"
+OPEN_VARIADIC = "the names are variadic arguments"
 WINDOW = 16  # instructions read back from a call for its name
 
 
@@ -443,6 +457,8 @@ def read(root, allow, kept=""):
                 continue
             bid = build_id(p)
             debug = root / "usr/lib/debug/.build-id" / bid[:2] / (bid[2:] + ".debug") if bid else None
+            if not bid:
+                fail("%s has no build ID note, so no debug file can be matched to it" % place)
             if not debug or not debug.is_file() or build_id(debug) != bid:
                 fail("%s has no debug file of its build ID %s under %s" % (place, bid, root))
             out.append("[%s sha256=%s]" % (e.glob, digest))

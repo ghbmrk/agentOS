@@ -241,6 +241,18 @@ __asm__(
 __attribute__((noinline,noipa)) void fix_put(const char **p, const char *n) { *p = n; }
 void *fix_lookup(void *h, const char *n) { const char *s = "fix_one"; fix_put(&s, n); return dlsym(h, s); }
 """, "fix_lookup: "),
+    # L3 on the re-plan: a name the loader can rebind (an exported string read through the GOT), and an export
+    # outside LOOKUP_FUNCS passing its caller's name to a LOOKUP_FUNCS export of the same library.
+    "an interposable name read through the GOT": (r"""
+#include <dlfcn.h>
+const char fix_name[] = "fix_init";
+void *fix_open(void *h) { return dlsym(h, fix_name); }
+""", "fix_open: "),
+    "an export through a LOOKUP_FUNCS export": (r"""
+#include <dlfcn.h>
+__attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
+void *other_export(void *h, const char *n) { return DSO_bind_func(h, n); }
+""", "other_export: "),
     # Security on the re-plan: a call or loop into the fixed block, and a jump into another function's middle.
     "a call into the fixed block": (r"""
 #include <dlfcn.h>
@@ -330,6 +342,14 @@ class FalsePassTest(unittest.TestCase):
             "a jump target between": ("lea .Ls(%rip),%rsi\n.Lin:\n  jmp dlsym@PLT\n  jmp .Lin", False),
             "an indirect jump in the function": ("lea .Lin(%rip),%rax\n  test %edx,%edx\n  jne 1f\n  jmp *%rax\n1:\n"
                                                  "  lea .Ls(%rip),%rsi\n.Lin:\n  jmp dlsym@PLT", False),
+            # The combined lens on the re-plan: every direct transfer starts a block.
+            "a loop lands on the call": ("mov %rsi,%r8\n  mov $1,%ecx\n  jmp 2f\n1:\n  lea .Ls(%rip),%rsi\n3:\n"
+                                          "  jmp dlsym@PLT\n2:\n  mov %r8,%rsi\n  loop 1b\n  jmp 3b", False),
+            "a loop direct to the call": ("mov $2,%ecx\n  jmp 2f\n1:\n  lea .Ls(%rip),%rsi\n3:\n  jmp dlsym@PLT\n2:\n"
+                                           "  loop 3b\n  jmp 1b", False),
+            "an xbegin abort lands on the call": ("xbegin 3f\n  lea .Ls(%rip),%rsi\n3:\n  jmp dlsym@PLT", False),
+            "a call into the block": ("test %edx,%edx\n  jne 4f\n  lea .Ls(%rip),%rsi\n3:\n  jmp dlsym@PLT\n4:\n"
+                                      "  call 3b\n  ret", False),
             "a writable string": ("lea fix_buf(%rip),%rsi\n  jmp dlsym@PLT", False),
         }
         for case, (body, fixed) in shapes.items():
@@ -362,6 +382,12 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(set(got), {(PLACE, sha), ("/usr/lib/x86_64-linux-gnu/libother.so.1", "ef" * 32)})
             self.assertIn(HAND, got[(PLACE, sha)])
             self.assertEqual(wr.check(a, wr.read_listing(listing)), [])
+
+
+class LookupArgsTest(unittest.TestCase):
+    def test_every_lookup_function_has_its_name_register(self):
+        # A new LOOKUP_FUNCS name must say where it takes its name before its calls inside a library are read.
+        self.assertEqual(set(wr.LOOKUP_ARGS), set(sweep.LOOKUP_FUNCS))
 
 
 class CheckTest(unittest.TestCase):
