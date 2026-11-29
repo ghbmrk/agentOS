@@ -12,7 +12,7 @@ const say = t => { document.getElementById("result").textContent = t; };
 // rather than to which code a form asks for (#6821 step back). The server
 // draws the line; the script redraws it only when an answer settles it.
 const ENROLLED = "Status: your passkey is enrolled.", NONE = "Status: no passkey is enrolled.",
-  UNKNOWN = "Status: not known until the enforcer answers.";
+  UNKNOWN = "Status: not known on this page.";
 const state = t => { document.getElementById("state").textContent = t; };
 const REOPEN = "Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and read its Status line. " +
   "If it says your passkey is enrolled, open the home page and tap Make a new recovery code with your passkey. " +
@@ -61,7 +61,11 @@ async function enrol(code, rp) {
   const r = g.response;
   const fin = { id: b.id, authenticator_data: b64u.enc(r.authenticatorData),
     client_data_json: b64u.enc(r.clientDataJSON), signature: b64u.enc(r.signature) };
-  const res = await post("/enrol/finish", fin);
+  // Finish may commit before its answer is lost: mark that loss, which
+  // leaves the enrolment unknown, apart from a refusal or a lost begin.
+  let res;
+  try { res = await post("/enrol/finish", fin); }
+  catch (e) { if (!e.body) e.lost = true; throw e; }
   if (res.join) res.retry = fin;
   return res;
 }
@@ -125,6 +129,9 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("joined").hidden = !pw || e.target.value.replace(/ /g, "").toUpperCase() !== pw.slice(-4).toUpperCase();
   });
   const ef = document.getElementById("enrol");
+  // The enrol form takes the case code on a screen with no passkey in
+  // force, and a recovery code on one with a passkey in force.
+  const recovering = ef && document.getElementById("state").textContent === ENROLLED;
   if (ef) ef.addEventListener("submit", async e => {
     e.preventDefault();
     const btn = ef.querySelector("button");
@@ -133,7 +140,16 @@ document.addEventListener("DOMContentLoaded", () => {
       const r = await enrol(ef.elements.code.value, ef.dataset.rp);
       if (r.join) pending = r.retry;
       shown(r); say("");
-    } catch (err) { say("Not enrolled: " + err.message); btn.disabled = false; }
+    } catch (err) {
+      btn.disabled = false;
+      if (!err.lost) { say("Not enrolled: " + err.message); return; }
+      // A lost Finish answer may follow a commit (#6821 L3/UX at 45d9bbfc).
+      // A recovery leaves the current passkey in force either way, and
+      // only a waiting replacement shows that line on the reopened page.
+      if (recovering) { say("The enforcer's answer did not reach this phone. Open this page again. If it says a new passkey is already waiting, it replaces yours at the time it shows. Otherwise type the recovery code again."); return; }
+      state(UNKNOWN);
+      say("The enforcer's answer did not reach this phone, so this page cannot tell whether it enrolled your passkey. " + REOPEN);
+    }
   });
   // The switch drops the setup Wi-Fi, often before its answer reaches the
   // phone, so only a refusal the enforcer sent stops the next step; one

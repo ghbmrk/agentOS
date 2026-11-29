@@ -113,6 +113,11 @@ func TestEnrolScreenStatesItsStatus(t *testing.T) {
 		if strings.Contains(page, "If it asks for") {
 			t.Errorf("%s screen keys a step to the code a form asks for", name)
 		}
+		// A lost recovery answer keys the step to the waiting line, which
+		// only a screen with a replacement waiting shows.
+		if strings.Contains(page, "A new passkey is already waiting") != (name == "waiting") {
+			t.Errorf("%s screen: waiting line shown %v", name, !(name == "waiting"))
+		}
 	}
 	check("factory", none)
 	code := g.enrol(caseCode)

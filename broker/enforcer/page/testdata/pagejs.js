@@ -104,7 +104,7 @@ const shownOnly = (el, ids) => {
 // The Status line each screen states as the server drew it (#6821 step
 // back); the script must redraw it with these same words.
 const statusOf = html => dom(html).byId.state.textContent;
-const NONE = statusOf(factoryHTML), ENROLLED = statusOf(enrolledHTML), UNKNOWN = "Status: not known until the enforcer answers.";
+const NONE = statusOf(factoryHTML), ENROLLED = statusOf(enrolledHTML), UNKNOWN = "Status: not known on this page.";
 // The screen's own "page closed" fallback, which every refusal repeats.
 const REOPEN = "Open this page again, " + dom(factoryHTML).byId["finish-text"].textContent.split("If this page closed, open it again, ")[1];
 
@@ -315,6 +315,41 @@ const cases = {
     assert.equal(el.enrol.hidden, false);
     assert.equal(el.enrol.button.disabled, false);
     assert.equal(el.network.hidden, true);
+  },
+  // A one-step enrol whose Finish answer is lost (#6821 L3/UX at
+  // 45d9bbfc): after a factory reset, and on the first-boot screen
+  // reopened once the setup Wi-Fi is replaced, Finish commits before it
+  // answers, so the line claims neither and the owner reopens the page.
+  async lostAnswerAfterReset() {
+    const { el } = run(resetHTML, { "/enrol/begin": begin, "/enrol/finish": [0, null] });
+    assert.equal(el.state.textContent, NONE);
+    await submit(el, "enrol");
+    assert.equal(el.state.textContent, UNKNOWN);
+    assert.equal(el.result.textContent, "The enforcer's answer did not reach this phone, so this page cannot tell whether it enrolled your passkey. " + REOPEN);
+    assert.doesNotMatch(el.result.textContent, /Not enrolled/);
+  },
+  async lostAnswerReplacedFactory() {
+    const { el } = run(factoryHTML, { "/enrol/begin": begin, "/enrol/finish": [0, null] });
+    await submit(el, "enrol");
+    assert.equal(el.state.textContent, UNKNOWN);
+    assert.equal(el.result.textContent, "The enforcer's answer did not reach this phone, so this page cannot tell whether it enrolled your passkey. " + REOPEN);
+    assert.equal(el.enrol.button.disabled, false);
+  },
+  // A lost begin commits nothing: still not enrolled.
+  async lostBegin() {
+    const { el, posted } = run(factoryHTML, { "/enrol/begin": [0, null] });
+    await submit(el, "enrol");
+    assert.deepEqual(posted, ["/enrol/begin"]);
+    assert.equal(el.state.textContent, NONE);
+    assert.equal(el.result.textContent, "Not enrolled: Failed to fetch");
+  },
+  // A recovery whose Finish answer is lost: the current passkey stays in
+  // force either way, and the reopened page shows whether one waits.
+  async lostRecoveryAnswer() {
+    const { el } = run(enrolledHTML, { "/enrol/begin": begin, "/enrol/finish": [0, null] });
+    await submit(el, "enrol");
+    assert.equal(el.state.textContent, ENROLLED);
+    assert.equal(el.result.textContent, "The enforcer's answer did not reach this phone. Open this page again. If it says a new passkey is already waiting, it replaces yours at the time it shows. Otherwise type the recovery code again.");
   },
   async resetRefused() {
     const { el, ctx } = run(enrolledHTML, { "/enrol/reset": [403, { error: "wrong code" }] });
