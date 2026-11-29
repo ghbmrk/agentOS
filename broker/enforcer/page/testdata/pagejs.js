@@ -48,7 +48,7 @@ function dom(html) {
 // elements; confirmed is the owner's answer to a confirm().
 function run(html, answers, confirmed = true) {
   const { byId, forms, acts } = dom(html);
-  const posted = [], bodies = [];
+  const posted = [], bodies = [], timers = [];
   let ready = null;
   const cred = { rawId: new ArrayBuffer(1), response: {
     getPublicKeyAlgorithm: () => -7, getPublicKey: () => new ArrayBuffer(1),
@@ -73,15 +73,23 @@ function run(html, answers, confirmed = true) {
       const [status, body] = Array.isArray(a[0]) ? a.shift() : a;
       // Status 0 is an answer lost with the network, as fetch rejects.
       if (status === 0) throw new TypeError("Failed to fetch");
+      // Status -1 never answers (a dead socket) until the page aborts it.
+      if (status === -1) return new Promise((_, reject) => {
+        if (!req.signal) return;
+        req.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
       return { ok: status === 200, status, statusText: "", json: async () => body };
     },
     confirm: () => confirmed,
     location: { reload() { ctx.reloaded = true; }, hash: "" },
-    Uint8Array, ArrayBuffer, Error, String, JSON,
+    Uint8Array, ArrayBuffer, Error, String, JSON, AbortController,
+    // Timers run only when a case fires them (fire), so none waits.
+    setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; }, clearTimeout: () => {},
   };
   vm.runInNewContext(script, ctx);
   ready();
-  return { el: byId, ctx, acts, posted, bodies };
+  const fire = () => { for (const t of timers.splice(0)) t.f(); };
+  return { el: byId, ctx, acts, posted, bodies, timers, fire };
 }
 
 const begin = [200, { id: "t", challenge: "AA", rp_id: "enforcer.home.arpa" }];
@@ -158,7 +166,7 @@ const cases = {
     await submit(el, "enrol");
     await el.handover.listeners.click();
     await el["finish-enrol"].listeners.click();
-    assert.equal(el.result.textContent, "Not enrolled: Disk full. On the Owner Wi-Fi, open this page again and enrol with the same code.");
+    assert.equal(el.result.textContent, "Not enrolled: Disk full. Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and enrol with the same code.");
     assert.equal(el["recovery-box"].hidden, true);
   },
   // Finish sent while the switch still pushes (#6821 L3 point 1): the
@@ -198,7 +206,38 @@ const cases = {
     assert.equal(el.result.textContent, "Enrolled: your passkey is in force, but its recovery code did not reach this phone. On the Owner Wi-Fi, open the home page, tap Make a new recovery code with your passkey and write the new code down.");
     assert.doesNotMatch(el.result.textContent, /Not enrolled/);
     assert.equal(el["recovery-box"].hidden, true);
+    // Nothing on screen still says nothing is enrolled (#6821 UX point 1).
+    shownOnly(el, ["net-new"]);
+  },
+  // The kept tap expired before the switch (#6821 UX point 2): the page
+  // says to start again with the case code and offers no switch that
+  // cannot work.
+  async firstHandoverExpired() {
+    const { el } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [200, { join: true, id: "t", network: card(true) }],
+      "/enrol/handover": [410, { error: "This enrolment expired or was already used; start again" }] });
+    await submit(el, "enrol");
+    el.last4.listeners.input({ target: { value: "efgh" } });
+    await el.handover.listeners.click();
+    assert.equal(el.result.textContent, "Not switched: this enrolment expired. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
+    assert.equal(el.handover.disabled, true);
     shownOnly(el, ["net-join"]);
+  },
+  // A hand-over whose answer never comes (a dead socket, #6821 UX
+  // release note): after its timeout the page moves on to Finish.
+  async firstHandoverHangs() {
+    const { el, timers, fire } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [200, { join: true, id: "t", network: card(true) }],
+      "/enrol/handover": [-1, null] });
+    await submit(el, "enrol");
+    const click = el.handover.listeners.click();
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(timers.map(t => t.ms), [60000]);
+    shownOnly(el, ["net-join", "rejoin"]);
+    fire();
+    await click;
+    assert.equal(el.result.textContent, "");
+    shownOnly(el, ["net-join", "finish"]);
   },
   // A failure with no card (a retry from the Owner network, #4929 R-UX4):
   // the form stays, ready for another try.

@@ -15,14 +15,20 @@ async function tap(challenge, rp) {
     signature: b64u.enc(r.signature) };
 }
 
-async function post(path, body) {
+// post sends body to path on this origin. With ms, an answer not back in
+// time is given up as lost: the request rejects with no body.
+async function post(path, body, ms) {
   // The screen's anti-forgery token, sent with the cookie the screen set.
   const token = document.querySelector('meta[name="enforcer-token"]').content;
-  const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Enforcer-Token": token },
-    body: JSON.stringify(body), credentials: "same-origin" });
-  const j = await res.json();
-  if (!res.ok) { const e = new Error(j.error || res.statusText); e.body = j; throw e; }
-  return j;
+  const ac = ms ? new AbortController() : null;
+  const timer = ac && setTimeout(() => ac.abort(), ms);
+  try {
+    const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Enforcer-Token": token },
+      body: JSON.stringify(body), credentials: "same-origin", signal: ac ? ac.signal : undefined });
+    const j = await res.json();
+    if (!res.ok) { const e = new Error(j.error || res.statusText); e.body = j; e.status = res.status; throw e; }
+    return j;
+  } finally { if (timer) clearTimeout(timer); }
 }
 
 // enrol makes a passkey on this enforcer's name, then has it sign the
@@ -122,8 +128,16 @@ document.addEventListener("DOMContentLoaded", () => {
   if (hb) hb.addEventListener("click", async () => {
     hb.disabled = true;
     say("Switching to your Owner Wi-Fi. This takes up to a minute.");
-    try { await post("/enrol/handover", { id: pending.id }); }
+    // A dead socket must not hold the step: past the push's longest wait,
+    // the answer counts as lost.
+    try { await post("/enrol/handover", { id: pending.id }, 60000); }
     catch (err) {
+      if (err.status === 410) {
+        // The kept tap expired or a restart dropped it: no retry can work.
+        document.getElementById("rejoin").hidden = true;
+        say("Not switched: this enrolment expired. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
+        return;
+      }
       if (err.body && !err.body.switching) { say("Not switched: " + err.message + ". The setup Wi-Fi is still on; try again in a minute."); hb.disabled = false; return; }
     }
     document.getElementById("rejoin").hidden = true;
@@ -142,12 +156,14 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (r.enrolled) {
         // The same tap again after an enrolment whose answer was lost.
         pending = null; document.getElementById("finish").hidden = true;
+        document.getElementById("net-join").hidden = true;
+        document.getElementById("net-new").hidden = false;
         say("Enrolled: your passkey is in force, but its recovery code did not reach this phone. On the Owner Wi-Fi, open the home page, tap Make a new recovery code with your passkey and write the new code down.");
         return;
       } else { pending = null; shown(r); say(""); }
     } catch (err) {
       if (err.body && err.body.switching) say("The switch to your Owner Wi-Fi is still running. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
-      else say(err.body ? "Not enrolled: " + err.message + ". On the Owner Wi-Fi, open this page again and enrol with the same code."
+      else say(err.body ? "Not enrolled: " + err.message + ". Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and enrol with the same code."
         : "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
     }
     fb.disabled = false;

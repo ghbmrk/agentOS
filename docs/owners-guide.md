@@ -58,7 +58,7 @@ When you first set up the enforcer, your phone joins the setup Wi-Fi network pri
 1. After the passkey tap, the page shows your Owner Wi-Fi network and its password. Nothing is enrolled yet. Save the network on your phone, then type the password's last four characters, and tap "Switch to this Wi-Fi". The enforcer switches the setup network off and starts your own networks. Your phone may lose the page for a moment.
 2. Join your Owner Wi-Fi, come back to the page, and tap "Finish enrolling". Your passkey is enrolled now, and the page shows your recovery code once. Write it down.
 
-If the page closed in between, open the enforcer's page again on your Owner Wi-Fi and enrol with the code printed inside the case. If the page says the switch did not finish, the setup Wi-Fi is still on: join it again and switch again.
+If the page closed in between, open the enforcer's page again on your Owner Wi-Fi and enrol with the code printed inside the case. If that code is refused, you are already enrolled: open the home page and tap "Make a new recovery code with your passkey", then write the new code down. If the page says the switch did not finish, the setup Wi-Fi is still on: join it again and switch again.
 
 ## If the enforcer was compromised
 
