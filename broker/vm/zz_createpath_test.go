@@ -381,12 +381,16 @@ func TestPreemptPausesRefusesAndLeaves(t *testing.T) {
 	e.adm.Release("a1")
 
 	e.create("v", admission.Experiment, 500)
+	v := e.m.machines["v"]
 	e.m.afterGet = func(id string) {
 		e.m.afterGet = nil
 		must(t, e.m.Destroy(bg, id))
 	}
 	if err := e.m.Preempt("v"); !errors.Is(err, ErrUnknown) {
 		t.Errorf("preempt of a handle destroyed since its lookup: %v, want ErrUnknown", err)
+	}
+	if v.preempting.Load() {
+		t.Error("a refused preemption left its handle marked preempting")
 	}
 
 	e.create("s", admission.Experiment, 500)
@@ -398,5 +402,36 @@ func TestPreemptPausesRefusesAndLeaves(t *testing.T) {
 	must(t, e.m.preemptLocked(mc, false))
 	if mc.State != Stopped || !mc.revoked {
 		t.Errorf("a stopped machine preempted reads %v, revoked %v; want stopped and revoked", mc.State, mc.revoked)
+	}
+}
+
+// A rebuild returns its seed hold, keeps the admission it started under,
+// and gives back the one a failed start took.
+func TestRebuildReleasesItsHoldAndAFailedOnesAdmission(t *testing.T) {
+	e := newEnv(t, 4096)
+	spec := Spec{Image: "base", Class: admission.Experiment, MemMB: 500, Label: Private}
+	if _, err := e.m.CreateSeeded(bg, "a1", spec, map[string][]byte{"seed": []byte("hello")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []bool{false, true} {
+		must(t, e.m.Preempt("a1"))
+		e.adm.Release("a1")
+		must(t, os.RemoveAll(e.m.launch(e.m.machines["a1"]).Upper))
+		if fail {
+			e.rt.failNext = errors.New("start fails")
+		}
+		err := e.m.Resume(bg, "a1")
+		if (err != nil) != fail {
+			t.Fatalf("rebuild, failing %v: %v", fail, err)
+		}
+		e.m.diskMu.Lock()
+		held := e.m.diskHeld
+		e.m.diskMu.Unlock()
+		if held != 0 {
+			t.Errorf("failing %v: %d bytes held after the rebuild", fail, held)
+		}
+		if _, ok := e.adm.Snapshot().Running["a1"]; ok == fail {
+			t.Errorf("failing %v: admitted %v after the rebuild", fail, ok)
+		}
 	}
 }
