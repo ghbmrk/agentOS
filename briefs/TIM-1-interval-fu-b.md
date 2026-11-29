@@ -15,7 +15,7 @@ Board section: Defects and later findings on surviving packages. Work item #5279
 
 **Scope:** `broker/cmd/agentosd/questions.go`, `questions_test.go`, a new `zz_tim1_interval_line_test.go`, `ASSUMPTIONS.md`, this brief.
 
-**Acceptance tests:** `broker/cmd/agentosd/zz_tim1_interval_line_test.go`: `TestTIM1StatusLineIsTheInterval`, `TestTIM1NoGuardLineNamesNoRestrictedMode`; the updated `TestClockLineOnlyForExceptions`, `TestTheClockGuardOutlivesAQuestionStoreFailure` and `TestQuestionsRunInAgentosd` keep passing.
+**Acceptance tests:** `broker/cmd/agentosd`: `TestClockLineOnlyForExceptions/TIM1StatusLineIsTheInterval` and `TestClockLineOnlyForExceptions/TIM1NoGuardLineNamesNoRestrictedMode` (helpers in `zz_tim1_interval_line_test.go`, run as subtests so the package's run list is unchanged and mutgate's scope stays this diff's); the updated `TestTheClockGuardOutlivesAQuestionStoreFailure` and `TestQuestionsRunInAgentosd` keep passing.
 
 **Tier / gate:** tier A (`broker/cmd/agentosd`): L3 on the strongest model, the tier's lens screen and a separate Security accept.
 
