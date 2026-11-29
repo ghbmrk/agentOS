@@ -11,7 +11,10 @@ ignored file, a user who can sudo, and network to the Debian mirrors (cloud agen
 The stage host need not last: a disposable VM, thrown away once the tar is copied out, is a valid stage host.
 Each half marks its host before it starts (`/var/lib/agentos-stage-host`, `/var/lib/agentos-build-host`) and
 refuses a host holding the other's mark, so one host never plays both; a mark that cannot be read as root
-stops the run. The marks hold an honest operator to the split: root code on a host (`build.sh` on the stage
+stops the run. A refused half has still written its own mark (so two halves started at once both refuse),
+and says so. A half run by mistake on the wrong host ran nothing as root past that refusal, so its mark may
+be removed (`sudo rm /var/lib/agentos-stage-host`, or `-build-host` after a refused build) when no run of
+that half ever passed its checks on that host; any other mark stays. The marks hold an honest operator to the split: root code on a host (`build.sh` on the stage
 host) can delete them.
 
 The SHA-256 the stage prints binds the tar in transit only: it proves the build host got the bytes the stage
@@ -19,8 +22,8 @@ host packed, not that a hostile stage host packed an honest `/usr`.
 
 On the build host, nothing a non-root process can write is read as root: after its checks the build copies
 the commit and the tar into a root-only directory that `mktemp` makes in `/var/lib` (the commit's objects into
-root's own repository there, checked against their ids, then checked out with no config or attributes of the
-caller's, and refused unless the copy is exactly the commit's tree), and runs every later step there as root
+root's own repository there, each id derived from its object's bytes, and the copy checked out from those
+verified objects into an empty directory with no config or attributes of the caller's), and runs every later step there as root
 with root's own `PATH`, so the tar hashed is the tar unpacked and the tree checked is the tree mkosi reads.
 The image then moves to `DIR/out`.
 
