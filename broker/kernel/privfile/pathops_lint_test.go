@@ -3105,7 +3105,7 @@ func (c *unitCheck) unit(name string, paths []string, alone bool, trusted map[st
 		pkgFile = pkgFile || trusted[f]
 		for _, line := range ul {
 			k, v := line.key, line.value
-			if ours == "" && line.section == section && !trusted[f] {
+			if ours == "" && line.section == section && !trusted[f] && !(section == "Service" && denyOnly(k, v)) {
 				ours = rel + ": " + k + "=" + v
 			}
 			if unitOurs == "" && line.section == "Unit" && !trusted[f] && !orderKeys[k] {
@@ -3439,6 +3439,22 @@ var userCapNames = map[string]bool{"CAP_NET_BIND_SERVICE": true, "CAP_NET_RAW": 
 // managerPaths are the [Service] settings naming a file PID 1 itself
 // reads as root, whatever the unit's User= (#4718 item 5).
 var managerPaths = map[string]bool{"PIDFile": true, "USBFunctionDescriptors": true, "USBFunctionStrings": true}
+
+// denyOnlyFilter is a SystemCallFilter= deny list of plain words: systemd
+// 257 (config_parse_syscall_filter) adds each to a deny list, or takes it
+// off an allow list, so the value only narrows what the unit's processes
+// may call, whatever the package's lines (#6836). An empty value resets the
+// filter and a word without "~" widens an allow list; a quote or backslash
+// is read by extract_first_word, not here.
+var denyOnlyFilter = regexp.MustCompile(`^~[A-Za-z0-9_@:-]+([ \t]+[A-Za-z0-9_@:-]+)*$`)
+
+// denyOnly reports whether a [Service] line of ours only narrows a
+// package's service, so it may sit on one a package's socket feeds
+// (IMG-bpf-deny-by-class: the image's service.d drop-in denies every
+// service bpf()).
+func denyOnly(k, v string) bool {
+	return k == "SystemCallFilter" && denyOnlyFilter.MatchString(v)
+}
 
 // rootSetting holds a setting of ours in a unit whose commands may run as
 // root to rootPathSetting, and what an EnvironmentFile= it names holds to
@@ -4495,6 +4511,14 @@ func TestBuiltUnitsPackageSocketsAndFed(t *testing.T) {
 		"fed fragment of ours":  {"f.service", false, false, true, []file{{etc + "f.service", "[Service]\nUser=agentos-x\nExecStart=/usr/lib/agentos/x\n", true}}, `User=agentos-x: a line of ours on a service`},
 		"fed alone":             {"f@.service", true, false, true, []file{{etc + "f@.service.d/z.conf", "[Service]\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
 		"fed unit lines":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Unit]\nAfter=x.service\n", true}}, ""},
+		"fed deny-only filter":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM @mount\n", true}}, ""},
+		"fed alone deny filter": {"f@.service", true, false, true, []file{{lib + "service.d/99-agentos-bpf.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed filter reset":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=\n", true}}, `SystemCallFilter=: a line of ours on a service`},
+		"fed allow filter":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=bpf\n", true}}, `SystemCallFilter=bpf: a line of ours on a service`},
+		"fed escaped filter":    {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~b\\pf\n", true}}, `a line of ours on a service`},
+		"fed filter then more":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
+		"fed errno with filter": {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf\nSystemCallErrorNumber=EPERM\n", true}}, `SystemCallErrorNumber=EPERM: a line of ours on a service`},
+		"socket deny filter":    {"s.socket", false, true, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Socket]\nSystemCallFilter=~bpf\n", true}}, `SystemCallFilter=~bpf: a line of ours on a package's socket`},
 		"not fed, user drop-in": {"f.service", false, false, false, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nUser=agentos-x\n", true}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

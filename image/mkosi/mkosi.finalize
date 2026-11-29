@@ -1510,6 +1510,8 @@ def journal_flush_violations(root):
     if not wanted:
         out.append("%s: not in sysinit.target.wants; %s" % (JOURNAL_FLUSH, why))
     for f in unit_dropins(root, JOURNAL_FLUSH):  # its name's, each "-" prefix's and service.d (Security on #6128)
+        if bpf_only(f):
+            continue  # #6836: bpf() denied, which journalctl --flush never calls; the unit is otherwise unchanged
         out.append("%s: a drop-in for %s; the tree check does not model a change to it (remove it)" % (f.rel, JOURNAL_FLUSH))
     return out + alias_violations(root, dirs, (JOURNAL_FLUSH,))
 
@@ -3233,48 +3235,210 @@ def kexec_sysctl_violations(root):
 # IMG-core-bpf-refuse (#6826): no process loads an eBPF program the image did not mean to. BPF_SYSCTL sets
 # kernel.unprivileged_bpf_disabled=1 at sysinit: Linux 6.12's bpf() (kernel/bpf/syscall.c) then refuses every
 # caller without CAP_BPF or CAP_SYS_ADMIN, and bpf_unpriv_handler takes no other value once it is 1, so root
-# cannot set it back until the next boot. The core keeps CAP_SYS_ADMIN (its machines' overlay mounts and runsc
-# as root need it), so BPF_UNIT's seccomp filter refuses it bpf() itself, and every child it starts inherits
-# the filter. The filter is read as systemd 257's config_parse_syscall_filter builds it across the unit and its
-# drop-ins: an empty assignment resets it, and its first assignment after that sets the mode. The check holds a
-# deny list naming bpf, and refuses any allow-list word after the reset, which could take bpf out of it.
+# cannot set it back until the next boot.
+# IMG-bpf-deny-by-class (#6836): those that keep CAP_SYS_ADMIN or CAP_BPF (the core, journald, logind, udevd,
+# networkd, every root oneshot) are refused bpf() by seccomp, for every service at once: BPF_DROPIN, a
+# type-wide drop-in systemd 257 applies to every service, transient and generated ones included, after the
+# unit's own file. Every service the tree holds (each file, template, alias or drop-in directory name of a
+# unit directory), with every drop-in systemd applies to it, must still deny bpf() as config_parse_syscall_filter
+# and seccomp_parse_syscall_filter build its filter (bpf_filter_why), and may run no command outside it: a "+"
+# command and, with PermissionsStartOnly=, every command but ExecStart= skip the unit's sandbox, seccomp
+# included (exec-invoke.c needs_sandboxing). A socket's commands run in the socket's own context, so a socket
+# with any Exec line must deny bpf() in [Socket] itself. A service or command named in BPF_ALLOWED, with its
+# reason, is not held.
 BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
-BPF_UNIT = "agentosd.service"
+BPF_DROPIN = "usr/lib/systemd/system/service.d/99-agentos-bpf.conf"
+BPF_LINES = (("Service", "SystemCallFilter", "~bpf:EPERM"),)
+# systemd 257.13's syscall groups (src/shared/seccomp-util.c syscall_filter_sets), and the two that hold bpf:
+# @privileged names it, and @known is every syscall the kernel declares.
+SYSCALL_GROUPS = frozenset((
+    "@aio", "@basic-io", "@chown", "@clock", "@cpu-emulation", "@debug", "@default", "@file-system", "@io-event",
+    "@ipc", "@keyring", "@known", "@memlock", "@module", "@mount", "@network-io", "@obsolete", "@pkey",
+    "@privileged", "@process", "@raw-io", "@reboot", "@resources", "@sandbox", "@setuid", "@signal", "@swap",
+    "@sync", "@system-service", "@timer"))
+BPF_NAMES = ("bpf", "@privileged", "@known")
+# The errno or action an inverted bpf word may carry: each one seccomp_parse_errno_or_action takes.
+BPF_ERRNOS = ("EPERM", "EACCES", "ENOSYS", "kill")
+# A SystemCallFilter= value this check reads: systemd splits words at " \t\n\r" with extract_first_word(0),
+# which takes a backslash as an escape, so any other byte is refused.
+BPF_VALUE = re.compile(r"~?[A-Za-z0-9_@:\- \t]*\Z")
+EXEC_PRIVILEGED = re.compile(r"[-@:!|]*\+")
+# "<unit>" (it may call bpf()) or "<unit> <Key>=<value>" (that command runs outside the unit's filter): why.
+BPF_ALLOWED = {
+    "agentos-egress.service ExecStartPre=+/usr/lib/agentos/drive-id check": (
+        "drive-id, a fixed root shell script, reads the disks' partition tables and the boot loader's ESP GUID "
+        "before the vault process starts; none of the programs it runs calls bpf()"),
+    "agentos-egress.service ExecStartPre=+/usr/lib/agentos/egress-setup": (
+        "egress-setup, a fixed root shell script, runs before the vault process starts; the one step that reads "
+        "input (agentos-egress init on the page's claim) runs as agentos-egress with no capabilities, which "
+        "kernel.unprivileged_bpf_disabled=1 refuses bpf()"),
+    "agentos-link.service ExecStartPre=+/usr/sbin/nft 'flush set inet agentos_inbound link; add element inet "
+    "agentos_inbound link { \"agentos-link\" }'": (
+        "nft with this fixed rule, as root before the link process starts (its bound lacks CAP_NET_ADMIN); nft "
+        "never calls bpf()"),
+    "agentos-link.service ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound link": (
+        "nft with this fixed rule, as root after the link process stops; nft never calls bpf()"),
+    "agentos-keeper-link-capture.service ExecStartPre=+/usr/sbin/nft 'flush set inet agentos_inbound link; add "
+    "element inet agentos_inbound link { \"agentos-link\" }'": (
+        "nft with this fixed rule, as root before the capture process starts (its bound lacks CAP_NET_ADMIN); nft "
+        "never calls bpf()"),
+    "agentos-keeper-link-capture.service ExecStopPost=+/usr/bin/sh -c '[ -e /var/lib/agentos-store/store ] || "
+    "exec /usr/sbin/nft flush set inet agentos_inbound link'": (
+        "a fixed root shell line after the capture process stops, which sees the store the unit hides: a file "
+        "test, then nft with a fixed rule; neither calls bpf()"),
+    "agentos-localui.service ExecStartPre=+/usr/lib/agentos/agentos-port1 -port1-file /run/agentos-localui/port1": (
+        "agentos-port1, the page's root step (#5678), picks port 1 from the links and runs nft with fixed rules "
+        "before the page starts; it imports nothing that calls bpf() (broker/netguard/port1 and the standard "
+        "library) and nft never calls it"),
+    "agentos-localui.service ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound page": (
+        "nft with this fixed rule, as root after the page stops; nft never calls bpf()"),
+}
 
 
-def bpf_filter_why(files):
-    """Why FILES' SystemCallFilter= does not deny bpf(), or None (BPF_UNIT's rule above)."""
-    if not files:
-        return "missing"
+def bpf_only(f):
+    """Whether drop-in F holds BPF_LINES and nothing else (#6836): it changes a unit only by denying bpf()."""
     try:
-        values = ini_assignments(files, "Service", "SystemCallFilter")
+        return tuple(config_lines(f.content())) == BPF_LINES
+    except (OSError, Unparsable):
+        return False
+
+
+def bpf_filter_why(files, section="Service"):
+    """Why FILES' SECTION SystemCallFilter= lets bpf() through, or None, as systemd 257.13 builds the filter
+    (config_parse_syscall_filter, seccomp_parse_syscall_filter): an empty value resets it; the first value
+    after that makes it a deny list ("~") or an allow list (with @default, which lacks bpf); then each word
+    naming bpf (BPF_NAMES) is added to the list or, with the other sign, taken off it, but an inverted word
+    with an errno is added to an allow list too, to fail with that errno. A word with an errno and no "~" is
+    skipped. bpf() is denied when a deny list holds it or an allow list lacks it or holds it with an errno."""
+    try:
+        values = ini_assignments(files, section, "SystemCallFilter")
     except ValueError as e:
         return str(e)
-    allow, denied = None, set()
-    for v in (x.strip() for x in values):
+    mode, held, errno_held = None, False, False
+    for raw in values:
+        v = raw.strip()
         if not v:
-            allow, denied = None, set()
-        elif v.startswith("~"):
-            denied |= {w.split(":", 1)[0] for w in v[1:].split()}
-        else:
-            allow = allow or v
-    if allow is not None:
-        return "allow-list SystemCallFilter=%s" % allow
-    return None if "bpf" in denied else "no SystemCallFilter=~... bpf"
+            mode, held, errno_held = None, False, False
+            continue
+        if not BPF_VALUE.match(v):
+            return "SystemCallFilter=%s holds a byte this check does not read" % v
+        invert = v.startswith("~")
+        if mode is None:
+            mode = "deny" if invert else "allow"
+        for w in re.split(r"[ \t]+", v[1:] if invert else v):
+            name, colon, err = w.partition(":")
+            if name.startswith("@") and name not in SYSCALL_GROUPS:
+                return "SystemCallFilter=%s names %s, not one of systemd 257's groups" % (v, name)
+            if name not in BPF_NAMES or (colon and not invert):
+                continue
+            if colon and err not in BPF_ERRNOS:
+                return "SystemCallFilter=%s gives %s an errno this check does not read" % (v, name)
+            if invert == (mode == "deny") or colon:
+                held, errno_held = True, bool(colon)
+            else:
+                held, errno_held = False, False
+    if mode is None:
+        return "no SystemCallFilter="
+    if mode == "deny" and held or mode == "allow" and (not held or errno_held):
+        return None
+    return "SystemCallFilter= lets bpf() through"
+
+
+def bpf_unprivileged_why(files):
+    """The first Exec line of FILES' [Service] that runs outside its filter, as "Key=value" (a "+" command, or
+    any command but ExecStart= under PermissionsStartOnly=), and whether PermissionsStartOnly= is on."""
+    on = False
+    for v in ini_assignments(files, "Service", "PermissionsStartOnly"):
+        on = v.strip().lower() not in FALSE_WORDS
+    out = []
+    for f in files:
+        for s, k, v in config_lines(f.content()):
+            if s != "Service" or not k.startswith("Exec") or k in ("ExecPaths", "ExecSearchPath") or not v:
+                continue
+            words = v.split()
+            starts = [words[0]] + [words[i + 1] for i, w in enumerate(words[:-1]) if w == ";"]
+            if any(EXEC_PRIVILEGED.match(w) for w in starts) or on and k != "ExecStart":
+                out.append("%s=%s" % (k, v))
+    return out, on
+
+
+def bpf_unit_names(root, dirs):
+    """Every service and socket name the unit directories DIRS hold, as a file, link or drop-in directory, but
+    a type-wide or "-" prefix directory (which name no unit)."""
+    names = set()
+    for d in dirs:
+        try:
+            listed = tree_listdir(str(root), d)
+        except OSError:
+            continue
+        for n in listed:
+            n = n[:-2] if n.endswith(".d") else n
+            stem, _, typ = n.rpartition(".")
+            if typ in ("service", "socket") and stem and not stem.split("@", 1)[0].endswith("-"):
+                names.add(n)
+    return sorted(names)
+
+
+def bpf_dropins(root, name):
+    """Every drop-in systemd 257.13 applies to NAME (dropin.c unit_file_find_dirs): NAME's, its template's for
+    an instance, each "-" prefix of the part before "@", and the type-wide one, sorted by file name."""
+    stem, typ = name.rsplit(".", 1)
+    names = [name]
+    if "@" in stem and not stem.endswith("@"):
+        names.append(stem.split("@", 1)[0] + "@." + typ)
+    prefix = stem.split("@", 1)[0]
+    while True:
+        chopped = False
+        while True:
+            dash = prefix.rfind("-")
+            if dash <= 0:
+                return conf_files(root, ["%s/%s.d" % (d, n) for d in UNIT_PATHS for n in names]
+                                  + ["%s/%s.d" % (d, typ) for d in UNIT_PATHS])
+            if dash + 1 < len(prefix) or chopped:
+                prefix = prefix[:dash + 1]
+                break
+            prefix, chopped = prefix[:dash], True
+        names.append(prefix + "." + typ)
 
 
 def bpf_violations(root):
-    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file, and
-    BPF_UNIT, with every drop-in systemd applies to it, denies bpf() (SystemCallFilter=~... bpf)."""
+    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file.
+    IMG-bpf-deny-by-class (#6836): every service the tree holds, with every drop-in systemd applies to it,
+    denies bpf() and runs no command outside its filter, and every socket with a command denies it too, but
+    for what BPF_ALLOWED names."""
     out = []
     v = sysctl(str(root), "kernel.unprivileged_bpf_disabled")
     if v != "1":
         out.append("%s: kernel.unprivileged_bpf_disabled is %s; must be 1, so no unprivileged process loads an "
                    "eBPF program and root cannot allow one again (#6826)" % (BPF_SYSCTL.rsplit("/", 1)[-1], v))
-    why = bpf_filter_why(unit_with_dropins(str(root), unit_dirs(str(root))[0], BPF_UNIT))
-    if why:
-        out.append("%s: %s; the core keeps CAP_SYS_ADMIN, so its filter must deny bpf() to it and every child "
-                   "(#6826)" % (BPF_UNIT, why))
+    dirs = unit_dirs(str(root))[0]
+    for name in bpf_unit_names(root, dirs):
+        stem, typ = name.rsplit(".", 1)
+        own = name if "@" not in stem or stem.endswith("@") else stem.split("@", 1)[0] + "@." + typ
+        unit = next((Conf(str(root), d + "/" + n) for n in (name, own) for d in dirs
+                     if tree_lstat(str(root), d + "/" + n)), None)
+        if unit is not None and unit.is_link() and tree_readlink(str(root), unit.rel) == MASK:
+            continue
+        files = ([] if unit is None else [unit]) + bpf_dropins(root, name)
+        try:
+            if typ == "socket":
+                if not any(k.startswith("Exec") for f in files for s, k, _ in config_lines(f.content())
+                           if s == "Socket"):
+                    continue
+                why = bpf_filter_why(files, "Socket")
+            else:
+                why = bpf_filter_why(files)
+                lines, _ = bpf_unprivileged_why(files)
+                for line in lines:
+                    if "%s %s" % (name, line) not in BPF_ALLOWED:
+                        out.append("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the "
+                                   "\"+\" or PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)"
+                                   % (name, line))
+        except (OSError, Unparsable, ValueError) as e:
+            why = "unreadable (%s)" % (e.strerror if isinstance(e, OSError) else e)
+        if why and name not in BPF_ALLOWED:
+            out.append("%s: %s; every %s denies bpf() (%s ships SystemCallFilter=~bpf:EPERM for every service), "
+                       "or is listed in BPF_ALLOWED with why (#6836)" % (name, why, typ, BPF_DROPIN))
     return out
 
 
