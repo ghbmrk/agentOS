@@ -3230,9 +3230,9 @@ def timed_cover(pkg, names, tmp, broker=None, code=None, watched=(), skip=None):
                             "which only those tests' read calls name: name the file in that test's own os.ReadFile, "
                             "os.Open, filepath.Glob or fs.ReadFile(os.DirFS(...)) call (read_by)")
     if read:
-        return None, None, (f"broker/{pkg}/: a test read {', '.join(read)} at run time, which only its //go:embed "
-                            "var names: name the file with a string literal in that test (every test is then a "
-                            "changed test)")
+        return None, None, (f"broker/{pkg}/: a test read {', '.join(read)} at run time, which only an embedding var "
+                            "names, or nothing does (unnamed): name the file with a string literal in that test "
+                            "(every test is then a changed test)")
     if run.returncode or not profile.exists():
         return None, None, f"broker/{pkg}/'s tests {'(all)' if names is None else names} fail under -coverprofile"
     # `go test`'s own `ok` line times the test binary's run alone, as suite_seconds times it: the wall

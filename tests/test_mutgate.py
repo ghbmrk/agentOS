@@ -4641,7 +4641,8 @@ class ReadReach(unittest.TestCase):
         # changed test, and the whole suite runs with it watched (record_for), so a run-time read fails.
         sitl = ('//go:build sitl\n\n// Built by sitl/build.sh.\npackage r\n\nimport "testing"\n\n'
                 'func TestSim(t *testing.T) { t.Fatal("build SITL with broker/r/sitl/build.sh") }\n')
-        files, path = {**READ_PKG, "r/sitl/build.sh": "x\n", "r/sim_sitl_test.go": sitl}, "broker/r/sitl/build.sh"
+        files, path = {**READ_PKG, "r/sitl/build.sh": "x\n", "r/sim_sitl_test.go": sitl, "r/notes.txt": "x\n",
+                       "r/testdata/x.txt": "x\n", "r/testdata/sub/y.txt": "x\n"}, "broker/r/sitl/build.sh"
         self.assertEqual(self.reach(files, path), [])
         with tempfile.TemporaryDirectory() as d, DataFiles.tree(None, d, files):
             self.assertEqual(mutgate.data_owner(path), "r")
@@ -4662,9 +4663,14 @@ class ReadReach(unittest.TestCase):
                 self.assertFalse(mutgate.unnamed("r", path, "b" * 40))
             with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
                 self.assertTrue(mutgate.unnamed("r", path, "b" * 40))
+            # Each exists at the head and the base and nothing names it, so only its own guard refuses it.
             for other in ("broker/r/notes.txt", "broker/r/testdata/x.txt", "broker/r/testdata/sub/y.txt"):
                 with self.subTest(other):
+                    self.assertTrue((pathlib.Path(d) / other).is_file())
+                    self.assertEqual(mutgate.read_by("r", other), {})
                     self.assertFalse(mutgate.unnamed("r", other))
+                    with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
+                        self.assertFalse(mutgate.unnamed("r", other, "b" * 40))
             f = pathlib.Path(d) / path
             f.unlink()
             self.assertFalse(mutgate.unnamed("r", path))
