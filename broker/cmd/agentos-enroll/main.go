@@ -35,8 +35,8 @@
 // The store is built at a staging path and renamed into place last, so the
 // store at -state exists only once its pins, counter and slots agree. A rerun
 // after a crash finishes a staged store whose pins are locked (only the
-// rename was left), and otherwise frees the staged store's NV indexes and
-// starts again. It never runs over a store, a log, or another store's locked
+// rename was left) when this run's passphrase opens it, and otherwise frees
+// the staged store's NV indexes and starts again with this run's card. It never runs over a store, a log, or another store's locked
 // pins on this TPM: it refuses with fixed words and changes nothing.
 //
 // -codes is setup's approval-code step before the Owner Card, and
@@ -376,9 +376,22 @@ func enroll(c config, t transport.TPM) error {
 		return errOtherPins
 	}
 	if stagedID != nil {
-		// Locked pins are the last TPM step: only the rename was left.
+		// Locked pins are the last TPM step: only the rename was left, if
+		// this run carries the card the staged store was made from. A
+		// staged store of another card (shown before a reboot) was never
+		// published, so it is freed and this run's card enrolled: the
+		// store is always the card the keeper last answered ok for
+		// (REV-LOW-card-b c1).
 		if _, err := tpmseal.ReadPins(t, srk, stagedID); err == nil {
-			return c.commitAndDrop()
+			same, err := c.stagedOpensWithCard()
+			if err != nil {
+				return err
+			}
+			if same {
+				log.Print("agentos-enroll: finishing the staged store of this Owner Card")
+				return c.commitAndDrop()
+			}
+			log.Print("agentos-enroll: the staged store is another Owner Card's; enrolling this card instead")
 		} else if !errors.Is(err, tpmseal.ErrNoPins) {
 			return err
 		}
@@ -729,6 +742,27 @@ func makeAnchor(c config, parent int, name string, ctr proc.Counter, head []byte
 }
 
 // forget frees store id's pins and counter on this TPM.
+// stagedOpensWithCard reports whether this run's passphrase opens the
+// staged store's passphrase slot, that is, whether the staged store was
+// made from the card whose factors this run reads. A store with no such
+// slot, or whose slot the passphrase does not open, is another card's.
+func (c config) stagedOpensWithCard() (bool, error) {
+	pass, rec, err := factors(c)
+	if err != nil {
+		return false, err
+	}
+	defer clear(pass)
+	clear(rec)
+	st, err := seal.Unlock(c.stagedPath(), seal.Passphrase{Phrase: secret.Hide(pass)})
+	if errors.Is(err, seal.ErrWrongFactor) || errors.Is(err, seal.ErrNoSlot) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("%w: %w", errStaged, err)
+	}
+	st.Close()
+	return true, nil
+}
+
 func forget(t transport.TPM, srk, id []byte) error {
 	if err := tpmseal.FreePins(t, srk, id); err != nil {
 		return err

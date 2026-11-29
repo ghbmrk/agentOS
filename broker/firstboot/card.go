@@ -32,16 +32,26 @@ func (l Line) Error() string { return string(l) }
 // ErrKept, wrapped in a Provision error, says the keeper's store was made
 // from an Owner Card the owner confirmed before the box restarted, and this
 // card does not open it (OWN-card-flow decision 8): the step latches as
-// confirmed, and the page shows this line once, so the owner keeps the
-// earlier card.
-var ErrKept = Line("I already hold the keys of the Owner Card you confirmed before I restarted. Keep that card and throw this one away.")
+// confirmed and kept, and the page shows this line once, so the owner keeps
+// the earlier card. The line names no restart: a rerun (Again) reaches it
+// with none (REV-LOW-card-b c4).
+var ErrKept = Line("I already hold the keys of the Owner Card you confirmed earlier. Keep that card and throw this one away.")
+
+// ErrKeptHold is what Again answers on a step latched kept: the keeper's
+// store opens only with the earlier card, which the box no longer has, so
+// no card it draws could replace it and the step shows none and resets
+// nothing (REV-LOW-card-b c4). It is a Line, and the latch keeps it across
+// a restart.
+var ErrKeptHold = Line("I hold the keys of the Owner Card you confirmed earlier, and a new card cannot replace it, so I can't finish setup by myself. Keep that card and tell me in a text.")
 
 // cardState is the card step's latch, the only thing it keeps on disk.
 // Preloaded marks a box that held a claim code (Begin): it survives the
-// confirm, so a box that loses its claim state never looks bare (R4).
+// confirm, so a box that loses its claim state never looks bare (R4). Kept
+// marks a confirm latched on ErrKept (REV-LOW-card-b c4).
 type cardState struct {
 	Confirmed bool `json:"card_confirmed"`
 	Preloaded bool `json:"preloaded,omitempty"`
+	Kept      bool `json:"kept,omitempty"`
 }
 
 // CardStep is the first-boot Owner Card step (HW-1): on each start until
@@ -55,6 +65,9 @@ type CardStep struct {
 	// noAuth: cfg.Authority is missing or not the page's authority
 	// (card.CheckAuthority), so no card is ever drawn (ASSUMPTIONS OWN-card-ca-3).
 	noAuth bool
+	// kept: the latch says a confirm latched on ErrKept; Again answers
+	// ErrKeptHold. Set under provMu and mu.
+	kept bool
 
 	// provMu serializes a confirm (generation check through latch) against
 	// Again's generation move, so a rerun's reset never runs under a
@@ -93,7 +106,7 @@ func NewCardStep(st Store, cfg card.DisplayConfig) (*CardStep, error) {
 		}
 	}
 	s := &CardStep{state: st, cfg: cfg, preloaded: cs.Preloaded, done: cs.Confirmed,
-		noAuth: card.CheckAuthority(cfg.Authority) != nil}
+		kept: cs.Confirmed && cs.Kept, noAuth: card.CheckAuthority(cfg.Authority) != nil}
 	if s.done || s.noAuth {
 		return s, nil
 	}
@@ -120,6 +133,7 @@ func (s *CardStep) display(gen int) (*card.Display, error) {
 		if stale {
 			return errors.New("firstboot: this Owner Card was replaced; use the new one")
 		}
+		kept := false
 		if err := prov(c); err != nil {
 			var l Line
 			if errors.As(err, &l) {
@@ -130,8 +144,9 @@ func (s *CardStep) display(gen int) (*card.Display, error) {
 			if !errors.Is(err, ErrKept) {
 				return err
 			}
+			kept = true
 		}
-		b, err := json.Marshal(cardState{Confirmed: true, Preloaded: s.preloaded})
+		b, err := json.Marshal(cardState{Confirmed: true, Preloaded: s.preloaded, Kept: kept})
 		if err != nil {
 			return err
 		}
@@ -140,6 +155,7 @@ func (s *CardStep) display(gen int) (*card.Display, error) {
 		}
 		s.mu.Lock()
 		s.done = true
+		s.kept = kept
 		s.mu.Unlock()
 		return nil
 	}
@@ -153,7 +169,8 @@ func (s *CardStep) display(gen int) (*card.Display, error) {
 // is kept until that confirm, so it still reads confirmed.
 // A failed reset shows no card and keeps the hold; RetryRerun runs it
 // again (#2362). A confirm whose provision is running finishes first, and
-// its latch is then overridden by this rerun (#2083).
+// its latch is then overridden by this rerun (#2083). A step latched kept
+// answers ErrKeptHold and changes nothing.
 func (s *CardStep) Again(reset func() error) error {
 	if reset == nil {
 		return errors.New("firstboot: incomplete card reset config")
@@ -164,6 +181,14 @@ func (s *CardStep) Again(reset func() error) error {
 	}
 	s.provMu.Lock()
 	s.mu.Lock()
+	if s.kept {
+		// No card this box draws opens the keeper's store, so a new one
+		// would only be refused (kept) and send setup round again; the
+		// step stays latched and the vault as it is (REV-LOW-card-b c4).
+		s.mu.Unlock()
+		s.provMu.Unlock()
+		return ErrKeptHold
+	}
 	s.done = false
 	s.gen++
 	gen := s.gen
