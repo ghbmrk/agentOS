@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -1149,7 +1150,7 @@ func writeSeed(upper string, seed map[string][]byte) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := openSeedFile(dst)
 		if err != nil {
 			return err
 		}
@@ -1162,6 +1163,12 @@ func writeSeed(upper string, seed map[string][]byte) error {
 		}
 	}
 	return nil
+}
+
+// openSeedFile creates one seed file, refusing one already there; a
+// variable so a test can fail a seed's write or close.
+var openSeedFile = func(name string) (io.WriteCloser, error) {
+	return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 }
 
 // stopRuntime kills the machine and waits until its memory is released.

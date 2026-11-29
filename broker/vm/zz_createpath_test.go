@@ -5,6 +5,7 @@ package vm
 import (
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -446,5 +447,87 @@ func TestRebuildReleasesItsHoldAndAFailedOnesAdmission(t *testing.T) {
 		if rec.State != Stopped {
 			t.Errorf("after a failed rebuild the record reads %v, want stopped", rec.State)
 		}
+	}
+}
+
+// failingSeed is a seed file whose Write or Close fails.
+type failingSeed struct {
+	f                  io.WriteCloser
+	writeErr, closeErr error
+}
+
+func (s failingSeed) Write(b []byte) (int, error) {
+	if s.writeErr != nil {
+		return 0, s.writeErr
+	}
+	return s.f.Write(b)
+}
+
+func (s failingSeed) Close() error {
+	if err := s.f.Close(); err != nil {
+		return err
+	}
+	return s.closeErr
+}
+
+// A seed file whose write or close fails fails the create: no worker
+// starts from a truncated seed.
+func TestSeedWriteOrCloseFailureFailsTheCreate(t *testing.T) {
+	was := openSeedFile
+	defer func() { openSeedFile = was }()
+	quota := errors.New("disk quota exceeded")
+	for name, s := range map[string]failingSeed{"write": {writeErr: quota}, "close": {closeErr: quota}} {
+		e := newEnv(t, 4096)
+		openSeedFile = func(p string) (io.WriteCloser, error) {
+			f, err := was(p)
+			if err != nil {
+				return nil, err
+			}
+			s.f = f
+			return s, nil
+		}
+		_, err := e.m.CreateSeeded(bg, "a1", Spec{Image: "base", Class: admission.Experiment, MemMB: 500, Label: Private}, map[string][]byte{"auth.json": []byte("{}")})
+		if !errors.Is(err, quota) {
+			t.Errorf("%s fails: create %v, want its error", name, err)
+		}
+		if _, ok := e.rt.memOf("a1"); ok {
+			t.Errorf("%s fails: the machine runs", name)
+		}
+		if _, err := e.m.Get("a1"); err == nil {
+			t.Errorf("%s fails: the machine is still listed", name)
+		}
+	}
+}
+
+// A deletion whose label is below a worker's is refused before it waits
+// for the worker's lock, also while the worker is still being created, so
+// it can end no command (worker.go's label check; Security on #6609).
+func TestDeleteBelowTheLabelIsRefusedDuringCreate(t *testing.T) {
+	e := newEnv(t, 4096)
+	a1 := e.create("a1", admission.Experiment, 500)
+	const id = WorkerPrefix + "r"
+	refused := make(chan error, 1)
+	e.rt.onStart = func(started string) {
+		if started != id {
+			return
+		}
+		e.rt.onStart = nil
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.m.DeleteFiles(bg, id, Deletion{Paths: []string{"/x"}, As: Public})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			refused <- err
+		case <-time.After(2 * time.Second):
+			refused <- errors.New("the deletion waited for the worker's lock")
+		}
+	}
+	if _, err := e.m.CreateWorker(bg, id, a1.Lineage, workerSpec(Private)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-refused; !errors.Is(err, ErrLabel) {
+		t.Fatalf("a Public deletion during the create: %v, want ErrLabel before the lock", err)
 	}
 }
