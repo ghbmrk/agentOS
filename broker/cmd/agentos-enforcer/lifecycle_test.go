@@ -806,11 +806,19 @@ func (b *browser) json(method, path string, body any, want int) map[string]any {
 	return out
 }
 
-// enrol enrols a with code through the page's two enrolment steps.
+// enrol enrols a with code through the page's enrolment steps: the code,
+// the tap, and for a first enrolment the join step's hand-over and the
+// same tap again from the Owner network (#6338).
 func (b *browser) enrol(a *authenticator, code string) map[string]any {
 	b.x.t.Helper()
 	r := b.json(http.MethodPost, "/enrol/begin", map[string]string{"code": code, "public_key": a.spki()}, http.StatusOK)
-	return b.json(http.MethodPost, "/enrol/finish", a.assertion(r["id"].(string), r["challenge"].(string)), http.StatusOK)
+	as := a.assertion(r["id"].(string), r["challenge"].(string))
+	res := b.json(http.MethodPost, "/enrol/finish", as, http.StatusOK)
+	if res["join"] != true {
+		return res
+	}
+	b.json(http.MethodPost, "/enrol/handover", map[string]any{"id": res["id"]}, http.StatusOK)
+	return b.json(http.MethodPost, "/enrol/finish", as, http.StatusOK)
 }
 
 // link is the proposal link the core would text for next.
@@ -1087,6 +1095,73 @@ func TestLifecycle(t *testing.T) {
 		})
 		if owner != k.Owner {
 			t.Fatal("the Owner network's password changed after enrolment")
+		}
+	})
+
+	// The enrolment answer the hand-over could lose (#6338, #6013 UX 1):
+	// a phone on the setup network hears an answer only if the access
+	// point still broadcasts the setup network once it is written, since
+	// applying the four networks drops its clients. The card comes in the
+	// join step, while the setup network is up; the hand-over's answer is
+	// lost; and the same tap, sent from the Owner network, enrols and shows
+	// the recovery code. Under the one-step enrolment the answer carrying
+	// both was written after the push, so it never arrived.
+	t.Run("enrolment answer lost at hand-over", func(t *testing.T) {
+		x := newBox(t, false)
+		setupUp := func() bool { return strings.Contains(x.ap.wireless(apAddr), setupPW) }
+		waitFor(t, setupUp)
+		onSetup := func(path string, body any) (map[string]any, bool) {
+			t.Helper()
+			if !setupUp() {
+				return nil, false
+			}
+			w := x.b.do(http.MethodPost, path, body)
+			if !setupUp() {
+				return nil, false // the access point dropped the phone first
+			}
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+			}
+			var out map[string]any
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			return out, true
+		}
+		a := newAuthenticator(t)
+		r, ok := onSetup("/enrol/begin", map[string]string{"code": caseCode, "public_key": a.spki()})
+		if !ok {
+			t.Fatal("fixture: the setup network went before enrolment")
+		}
+		as := a.assertion(r["id"].(string), r["challenge"].(string))
+		join, ok := onSetup("/enrol/finish", as)
+		if !ok {
+			t.Fatal("the join step's answer, carrying the Owner card, was lost with the setup network")
+		}
+		owner := x.apKeys().Owner
+		card, _ := join["network"].(map[string]any)
+		if join["join"] != true || join["recovery"] != nil || card["ssid"] != "Home" || card["password"] != grouped4(owner) || card["qr"] == nil {
+			t.Fatalf("join step: %v", join)
+		}
+		if x.d.book.Owner().Valid() || x.d.ap.Replaced() {
+			t.Fatal("the join step enrolled or handed over")
+		}
+		if _, ok := onSetup("/enrol/handover", map[string]any{"id": join["id"]}); ok {
+			t.Fatal("fixture: the hand-over's answer reached a phone the access point dropped")
+		}
+		if w := x.ap.wireless(apAddr); !x.d.ap.Replaced() || setupUp() || !strings.Contains(w, "option key '"+owner+"'") {
+			t.Fatalf("the hand-over did not replace the setup network:\n%s", w)
+		}
+		if x.d.book.Owner().Valid() {
+			t.Fatal("the hand-over enrolled")
+		}
+		// The phone joins the Owner network and taps Finish enrolling.
+		res := x.b.json(http.MethodPost, "/enrol/finish", as, http.StatusOK)
+		rec, _ := res["recovery"].(string)
+		card, _ = res["network"].(map[string]any)
+		if len(strings.ReplaceAll(rec, " ", "")) != enrol.CodeLen || card["password"] != grouped4(owner) {
+			t.Fatalf("enrolment from the Owner network: %v", res)
+		}
+		if x.d.book.Phase() != enrol.Enrolled || x.d.book.Owner() != a.Public() || !x.logged(alert.Enrolment) {
+			t.Fatal("the passkey is not in force")
 		}
 	})
 

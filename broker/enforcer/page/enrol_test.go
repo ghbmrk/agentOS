@@ -21,14 +21,19 @@ import (
 // caseCode is a synthetic canary, never a real code.
 const caseCode = "CANARY-CASE-CODE-AAAA-BBBB"
 
+// fakeNetwork counts the hand-overs (n); Prepare pushes nothing.
 type fakeNetwork struct{ n int }
 
 func (f *fakeNetwork) Replaced() bool { return f.n > 0 }
 
-func (f *fakeNetwork) Replace() (enrol.Card, error) {
-	f.n++
+func (f *fakeNetwork) Prepare() (enrol.Card, error) {
 	// A synthetic canary password, never a real one.
 	return enrol.Card{SSID: "Home", Shown: "CANA RYOW NER0", QR: "WIFI:T:WPA;S:Home;P:CANARYOWNER0;;"}, nil
+}
+
+func (f *fakeNetwork) Replace() (enrol.Card, error) {
+	f.n++
+	return f.Prepare()
 }
 
 type nopAlerts struct{}
@@ -95,8 +100,26 @@ func (g *enrolRig) build() {
 	g.s = s
 }
 
-// enrolAs is the enrolment screen's script for passkey a with code.
+// enrolAs is the enrolment screen's script for passkey a with code: when
+// the answer is the join step, the hand-over, then the same tap again.
 func (g *enrolRig) enrolAs(a *authenticator, code string) (int, map[string]any) {
+	g.t.Helper()
+	code0, out, as := g.finishAs(a, code)
+	if out["join"] != true {
+		return code0, out
+	}
+	if w := g.do(http.MethodPost, "/enrol/handover", map[string]any{"id": out["id"]}); w.Code != http.StatusOK {
+		g.t.Fatalf("hand-over: %d %s", w.Code, w.Body)
+	}
+	w := g.do(http.MethodPost, "/enrol/finish", as)
+	out = map[string]any{}
+	json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+// finishAs is the screen's first two posts for passkey a with code, and
+// the tap it sent.
+func (g *enrolRig) finishAs(a *authenticator, code string) (int, map[string]any, assertion) {
 	g.t.Helper()
 	der, err := x509.MarshalPKIXPublicKey(&a.priv.PublicKey)
 	if err != nil {
@@ -106,14 +129,14 @@ func (g *enrolRig) enrolAs(a *authenticator, code string) (int, map[string]any) 
 	var b map[string]string
 	json.Unmarshal(w.Body.Bytes(), &b)
 	if w.Code != http.StatusOK {
-		return w.Code, map[string]any{"error": b["error"]}
+		return w.Code, map[string]any{"error": b["error"]}, assertion{}
 	}
 	as := a.get(b["challenge"])
 	as.ID = b["id"]
 	w = g.do(http.MethodPost, "/enrol/finish", as)
 	var out map[string]any
 	json.Unmarshal(w.Body.Bytes(), &out)
-	return w.Code, out
+	return w.Code, out, as
 }
 
 // tapAct is the home page's act button for action, tapped by a.
@@ -174,7 +197,7 @@ func TestEnrolmentScreens(t *testing.T) {
 	// a browser that sends no Sec-Fetch-Site: the enrolment routes check
 	// the Origin themselves (CH-9).
 	der, _ := x509.MarshalPKIXPublicKey(&a.priv.PublicKey)
-	for _, path := range []string{"/enrol/begin", "/enrol/finish", "/enrol/reset"} {
+	for _, path := range []string{"/enrol/begin", "/enrol/finish", "/enrol/handover", "/enrol/reset"} {
 		if w := g.do(http.MethodPost, path, map[string]string{"code": caseCode, "public_key": base64.RawURLEncoding.EncodeToString(der)},
 			"Origin", "https://evil.example", "Sec-Fetch-Site", ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "cross-origin") {
 			t.Errorf("cross-origin %s: %d %s", path, w.Code, w.Body)
@@ -278,27 +301,23 @@ func TestEnrolmentScreens(t *testing.T) {
 	}
 }
 
-// TestEnrolAnswerFollowsState (HW-10, NET-4; #4388 items 2 and 3): a
-// first enrolment whose save fails still answers with the Owner network's
-// card, so the owner, cut off from the setup network, can join it and
-// enrol again; the answer says whether this enrolment replaced the setup
-// network, so the screen does not tell an owner enrolling after a factory
-// reset that a setup network just went away.
+// TestEnrolAnswerFollowsState (HW-10, NET-4; #4388 items 2 and 3,
+// #6338): a first enrolment whose save fails comes after the hand-over, on
+// the Owner network, so its answer carries no card and no word to join
+// one; the answer says whether this enrolment replaced the setup network,
+// so the screen does not tell an owner enrolling after a factory reset
+// that a setup network just went away.
 func TestEnrolAnswerFollowsState(t *testing.T) {
 	g := newEnrolRig(t)
 	a := newAuthenticator(t)
 	g.bs.fail = true
 	code, out := g.enrolAs(a, caseCode)
-	net, _ := out["network"].(map[string]any)
-	if code == http.StatusOK || out["error"] == "" || out["recovery"] != nil || net == nil || net["ssid"] != "Home" || net["qr"] == nil {
+	if code == http.StatusOK || out["error"] == "" || out["recovery"] != nil || out["network"] != nil {
 		t.Fatalf("failed save: %d %v", code, out)
-	}
-	if net["setup_replaced"] != true {
-		t.Errorf("failed first enrolment: %v", net)
 	}
 	g.bs.fail = false
 	code, out = g.enrolAs(a, caseCode)
-	net, _ = out["network"].(map[string]any)
+	net, _ := out["network"].(map[string]any)
 	if code != http.StatusOK || out["recovery"] == nil || net == nil || net["setup_replaced"] != true {
 		t.Fatalf("first enrolment: %d %v", code, out)
 	}

@@ -48,7 +48,7 @@ function dom(html) {
 // elements; confirmed is the owner's answer to a confirm().
 function run(html, answers, confirmed = true) {
   const { byId, forms, acts } = dom(html);
-  const posted = [];
+  const posted = [], bodies = [];
   let ready = null;
   const cred = { rawId: new ArrayBuffer(1), response: {
     getPublicKeyAlgorithm: () => -7, getPublicKey: () => new ArrayBuffer(1),
@@ -66,10 +66,13 @@ function run(html, answers, confirmed = true) {
     crypto: { getRandomValues: a => a },
     atob: s => Buffer.from(s, "base64").toString("binary"),
     btoa: s => Buffer.from(s, "binary").toString("base64"),
-    fetch: async path => {
+    fetch: async (path, req) => {
       posted.push(path);
+      bodies.push(JSON.parse(req.body));
       const a = answers[path];
       const [status, body] = Array.isArray(a[0]) ? a.shift() : a;
+      // Status 0 is an answer lost with the network, as fetch rejects.
+      if (status === 0) throw new TypeError("Failed to fetch");
       return { ok: status === 200, status, statusText: "", json: async () => body };
     },
     confirm: () => confirmed,
@@ -78,28 +81,32 @@ function run(html, answers, confirmed = true) {
   };
   vm.runInNewContext(script, ctx);
   ready();
-  return { el: byId, ctx, acts, posted };
+  return { el: byId, ctx, acts, posted, bodies };
 }
 
 const begin = [200, { id: "t", challenge: "AA", rp_id: "enforcer.home.arpa" }];
 const card = replaced => ({ ssid: "Home", password: "ABCD EFGH", setup_replaced: replaced, qr: { size: 1, modules: "1" } });
 const submit = (el, id) => el[id].listeners.submit({ preventDefault() {} });
 const shownOnly = (el, ids) => {
-  for (const id of ["net-new", "net-kept", "net-once", "rejoin"]) assert.equal(el[id].hidden, !ids.includes(id), id);
+  for (const id of ["net-join", "net-new", "net-kept", "rejoin", "finish"]) assert.equal(el[id].hidden, !ids.includes(id), id);
 };
 
 const cases = {
-  // The first enrolment: the code, and the Owner network shown once.
+  // The first enrolment (#6338): the join step shows the card while the
+  // setup Wi-Fi is up, the last four unlock the switch, whose answer is
+  // lost with the setup Wi-Fi, and the same tap sent from the Owner Wi-Fi
+  // enrols and shows the recovery code.
   async first() {
-    const { el } = run(factoryHTML, { "/enrol/begin": begin, "/enrol/finish": [200, { recovery: "ABCD-EFGH", network: card(true) }] });
+    const { el, posted, bodies } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [[200, { join: true, id: "t", network: card(true) }], [200, { recovery: "ABCD-EFGH", network: card(true) }]],
+      "/enrol/handover": [0, null] });
     await submit(el, "enrol");
     assert.equal(el.result.textContent, "");
     assert.equal(el.enrol.hidden, true);
     assert.equal(el.shown.hidden, false);
-    assert.equal(el["recovery-box"].hidden, false);
-    assert.equal(el.recovery.textContent, "ABCD-EFGH");
+    assert.equal(el["recovery-box"].hidden, true);
     assert.equal(el.network.hidden, false);
-    shownOnly(el, ["net-new", "net-once", "rejoin"]);
+    shownOnly(el, ["net-join", "rejoin"]);
     assert.equal(el.ssid.textContent, "Home");
     assert.equal(el.password.textContent, "ABCD EFGH");
     assert.equal(el.qr.children.length, 1);
@@ -107,17 +114,52 @@ const cases = {
     assert.equal(el.joined.hidden, true);
     el.last4.listeners.input({ target: { value: "e fgh" } });
     assert.equal(el.joined.hidden, false);
+    await el.handover.listeners.click();
+    assert.deepEqual(bodies[2], { id: "t" });
+    assert.equal(el.result.textContent, "");
+    shownOnly(el, ["net-join", "finish"]);
+    await el["finish-enrol"].listeners.click();
+    assert.deepEqual(posted, ["/enrol/begin", "/enrol/finish", "/enrol/handover", "/enrol/finish"]);
+    assert.deepEqual(bodies[3], bodies[1]);
+    assert.equal(el.result.textContent, "");
+    assert.equal(el["recovery-box"].hidden, false);
+    assert.equal(el.recovery.textContent, "ABCD-EFGH");
+    shownOnly(el, ["net-new"]);
+    assert.equal(el.qr.children.length, 1);
   },
-  // A first enrolment whose save failed after the setup network went:
-  // the card alone, not "shown only now", and how to enrol again.
-  async firstFailed() {
-    const { el } = run(factoryHTML, { "/enrol/begin": begin, "/enrol/finish": [500, { error: "Disk full", network: card(true) }] });
+  // The switch refused (the push failed and was undone): it is offered
+  // again. Finish before the phone is on the Owner Wi-Fi: try again. A
+  // switch whose answer was lost but undone: the join step again.
+  async firstSwitchFailed() {
+    const { el } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [[200, { join: true, id: "t", network: card(true) }], [0, null], [200, { join: true, id: "t", network: card(true) }]],
+      "/enrol/handover": [[500, { error: "Access point unreachable" }], [0, null]] });
     await submit(el, "enrol");
-    assert.equal(el.result.textContent, "Not enrolled: Disk full. Save the network below, join it, open this page again and enrol with the same code.");
-    assert.equal(el.enrol.hidden, true);
+    await el.handover.listeners.click();
+    assert.equal(el.result.textContent, "Not switched: Access point unreachable. The setup Wi-Fi is still on; try again in a minute.");
+    assert.equal(el.handover.disabled, false);
+    shownOnly(el, ["net-join", "rejoin"]);
+    await el.handover.listeners.click();
+    shownOnly(el, ["net-join", "finish"]);
+    await el["finish-enrol"].listeners.click();
+    assert.equal(el.result.textContent, "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+    assert.equal(el["finish-enrol"].disabled, false);
+    await el["finish-enrol"].listeners.click();
+    assert.match(el.result.textContent, /^The switch did not finish/);
+    shownOnly(el, ["net-join", "rejoin"]);
+    assert.equal(el.joined.hidden, true);
+    assert.equal(el.handover.disabled, false);
+  },
+  // The enrolment refused after the switch: open the page again.
+  async firstRefusedAfterSwitch() {
+    const { el } = run(factoryHTML, { "/enrol/begin": begin,
+      "/enrol/finish": [[200, { join: true, id: "t", network: card(true) }], [500, { error: "Disk full" }]],
+      "/enrol/handover": [200, { done: true }] });
+    await submit(el, "enrol");
+    await el.handover.listeners.click();
+    await el["finish-enrol"].listeners.click();
+    assert.equal(el.result.textContent, "Not enrolled: Disk full. On the Owner Wi-Fi, open this page again and enrol with the same code.");
     assert.equal(el["recovery-box"].hidden, true);
-    assert.equal(el.network.hidden, false);
-    shownOnly(el, ["net-new", "rejoin"]);
   },
   // A failure with no card (a retry from the Owner network, #4929 R-UX4):
   // the form stays, ready for another try.
@@ -153,10 +195,10 @@ const cases = {
     await submit(el, "enrol");
     assert.equal(el.result.textContent, "");
     assert.equal(el.enrol.hidden, true);
-    shownOnly(el, ["net-kept", "net-once"]);
+    shownOnly(el, ["net-kept"]);
   },
   async afterResetFailed() {
-    const { el } = run(resetHTML, { "/enrol/begin": begin, "/enrol/finish": [500, { error: "Disk full", network: card(false) }] });
+    const { el } = run(resetHTML, { "/enrol/begin": begin, "/enrol/finish": [500, { error: "Disk full" }] });
     await submit(el, "enrol");
     assert.equal(el.result.textContent, "Not enrolled: Disk full");
     assert.equal(el.enrol.hidden, false);

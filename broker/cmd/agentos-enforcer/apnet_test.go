@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -107,8 +108,7 @@ func TestEnrolmentWaitsForEveryAccessPoint(t *testing.T) {
 	x.ap.failing = errors.New("push: dial: connection refused")
 	x.ap.mu.Unlock()
 	a := newAuthenticator(t)
-	r := x.b.json(http.MethodPost, "/enrol/begin", map[string]string{"code": caseCode, "public_key": a.spki()}, http.StatusOK)
-	w := x.b.do(http.MethodPost, "/enrol/finish", a.assertion(r["id"].(string), r["challenge"].(string)))
+	w := finishEnrol(x, a, 5*time.Second)
 	if w.Code == http.StatusOK || x.d.book.Owner() == a.Public() || x.d.ap.Replaced() {
 		t.Fatalf("enrolled with no access point holding the Owner network: %d %s", w.Code, w.Body)
 	}
@@ -148,15 +148,21 @@ func TestEnrolmentWaitsForEveryAccessPoint(t *testing.T) {
 	}
 }
 
-// finishEnrol runs the page's two enrolment steps for a with the case
-// code and returns the finish's answer, failing the test if it takes more
-// than bound.
+// finishEnrol runs the page's enrolment steps for a with the case code up
+// to the hand-over (#6338) and returns its answer, or the finish's if that
+// was not the join step, failing the test if it takes more than bound.
 func finishEnrol(x *box, a *authenticator, bound time.Duration) *httptest.ResponseRecorder {
 	x.t.Helper()
 	r := x.b.json(http.MethodPost, "/enrol/begin", map[string]string{"code": caseCode, "public_key": a.spki()}, http.StatusOK)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- x.b.do(http.MethodPost, "/enrol/finish", a.assertion(r["id"].(string), r["challenge"].(string)))
+		w := x.b.do(http.MethodPost, "/enrol/finish", a.assertion(r["id"].(string), r["challenge"].(string)))
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if w.Code == http.StatusOK && out["join"] == true {
+			w = x.b.do(http.MethodPost, "/enrol/handover", map[string]any{"id": out["id"]})
+		}
+		done <- w
 	}()
 	select {
 	case w := <-done:

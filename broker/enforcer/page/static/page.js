@@ -26,7 +26,9 @@ async function post(path, body) {
 }
 
 // enrol makes a passkey on this enforcer's name, then has it sign the
-// enforcer's challenge, which shows the enforcer it holds the key.
+// enforcer's challenge, which shows the enforcer it holds the key. A first
+// enrolment's answer is the join step: the Owner Wi-Fi's card, with the
+// tap kept (retry) to send again from that network after the switch.
 async function enrol(code, rp) {
   const user = crypto.getRandomValues(new Uint8Array(16));
   const c = await navigator.credentials.create({ publicKey: {
@@ -40,8 +42,11 @@ async function enrol(code, rp) {
     challenge: b64u.dec(b.challenge), rpId: b.rp_id, userVerification: "required", timeout: 120000,
     allowCredentials: [{ type: "public-key", id: c.rawId }] } });
   const r = g.response;
-  return post("/enrol/finish", { id: b.id, authenticator_data: b64u.enc(r.authenticatorData),
-    client_data_json: b64u.enc(r.clientDataJSON), signature: b64u.enc(r.signature) });
+  const fin = { id: b.id, authenticator_data: b64u.enc(r.authenticatorData),
+    client_data_json: b64u.enc(r.clientDataJSON), signature: b64u.enc(r.signature) };
+  const res = await post("/enrol/finish", fin);
+  if (res.join) res.retry = fin;
+  return res;
 }
 
 // drawQR draws a QR code's modules into an SVG element, with the standard
@@ -50,6 +55,7 @@ function drawQR(svg, q) {
   const n = q.size + 8, ns = svg.namespaceURI; // the SVG namespace, from the element itself
   svg.setAttribute("viewBox", "0 0 " + n + " " + n);
   svg.setAttribute("shape-rendering", "crispEdges");
+  svg.replaceChildren(); // the card may be drawn twice: at the join step and at the end
   for (let y = 0; y < q.size; y++) for (let x = 0; x < q.size; x++) {
     if (q.modules[y * q.size + x] !== "1") continue;
     const r = document.createElementNS(ns, "rect");
@@ -58,9 +64,14 @@ function drawQR(svg, q) {
   }
 }
 
+// pending is the join step's tap, sent again once the phone is on the
+// Owner Wi-Fi.
+let pending = null;
+
 // shown shows an enrolment's answer: the recovery code, when the
-// replacement applies, and the Owner network's card. A failed enrolment
-// that already replaced the setup network answers with the card alone.
+// replacement applies, and the Owner network's card. The join step shows
+// the card alone, then asks for its last four characters before it offers
+// the switch.
 function shown(r) {
   for (const f of document.querySelectorAll("form")) f.hidden = true;
   document.getElementById("shown").hidden = false;
@@ -71,19 +82,22 @@ function shown(r) {
   const n = r.network;
   if (n) {
     document.getElementById("network").hidden = false;
-    // Only the first enrolment replaced the setup network; after a
-    // factory reset the owner is already on this one.
-    document.getElementById("net-new").hidden = !n.setup_replaced;
-    document.getElementById("net-kept").hidden = !!n.setup_replaced;
-    // A failed enrolment's card comes back on the retry, so it is not "shown only now".
-    document.getElementById("net-once").hidden = !r.recovery;
-    document.getElementById("rejoin").hidden = !n.setup_replaced;
+    // The join step comes before the setup Wi-Fi goes; after a factory
+    // reset the owner is already on the Owner Wi-Fi.
+    document.getElementById("net-join").hidden = !r.join;
+    document.getElementById("net-new").hidden = !!r.join || !n.setup_replaced;
+    document.getElementById("net-kept").hidden = !!r.join || !!n.setup_replaced;
+    document.getElementById("rejoin").hidden = !r.join;
+    document.getElementById("finish").hidden = true;
     document.getElementById("ssid").textContent = n.ssid;
     document.getElementById("password").textContent = n.password;
     if (n.qr) drawQR(document.getElementById("qr"), n.qr);
     else document.getElementById("qr").hidden = true;
     const pw = n.password.replace(/ /g, "");
-    document.getElementById("last4").addEventListener("input", e => {
+    const last4 = document.getElementById("last4");
+    last4.value = "";
+    document.getElementById("joined").hidden = true;
+    last4.addEventListener("input", e => {
       document.getElementById("joined").hidden = e.target.value.replace(/ /g, "").toUpperCase() !== pw.slice(-4).toUpperCase();
     });
   }
@@ -95,18 +109,41 @@ document.addEventListener("DOMContentLoaded", () => {
     e.preventDefault();
     const btn = ef.querySelector("button");
     btn.disabled = true;
-    try { shown(await enrol(ef.elements.code.value, ef.dataset.rp)); say(""); }
+    try {
+      const r = await enrol(ef.elements.code.value, ef.dataset.rp);
+      if (r.join) pending = r.retry;
+      shown(r); say("");
+    } catch (err) { say("Not enrolled: " + err.message); btn.disabled = false; }
+  });
+  // The switch drops the setup Wi-Fi, often before its answer reaches the
+  // phone, so only a refusal the enforcer sent stops the next step.
+  const hb = document.getElementById("handover");
+  if (hb) hb.addEventListener("click", async () => {
+    hb.disabled = true;
+    say("Switching to your Owner Wi-Fi. This takes up to a minute.");
+    try { await post("/enrol/handover", { id: pending.id }); }
     catch (err) {
-      if (err.body && err.body.network && err.body.network.setup_replaced) {
-        // Nothing enrolled, but the setup Wi-Fi is already gone: show the
-        // Owner network's card so the owner can join it and enrol there.
-        // After a reset the owner is already on it, so the form stays.
-        shown({ network: err.body.network });
-        say("Not enrolled: " + err.message + ". Save the network below, join it, open this page again and enrol with the same code.");
-        return;
-      }
-      say("Not enrolled: " + err.message); btn.disabled = false;
+      if (err.body) { say("Not switched: " + err.message + ". The setup Wi-Fi is still on; try again in a minute."); hb.disabled = false; return; }
     }
+    document.getElementById("rejoin").hidden = true;
+    document.getElementById("finish").hidden = false;
+    say("");
+  });
+  const fb = document.getElementById("finish-enrol");
+  if (fb) fb.addEventListener("click", async () => {
+    fb.disabled = true;
+    try {
+      const r = await post("/enrol/finish", pending);
+      if (r.join) {
+        // The switch did not finish and the setup Wi-Fi came back.
+        shown(r); hb.disabled = false;
+        say("The switch did not finish, so the setup Wi-Fi is still on. Join it again, then type the last four characters and switch.");
+      } else { pending = null; shown(r); say(""); }
+    } catch (err) {
+      say(err.body ? "Not enrolled: " + err.message + ". On the Owner Wi-Fi, open this page again and enrol with the same code."
+        : "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+    }
+    fb.disabled = false;
   });
   const rf = document.getElementById("reset");
   if (rf) rf.addEventListener("submit", async e => {

@@ -47,13 +47,18 @@
 </div>
 <div id="network" hidden>
 <h2>Your Owner Wi-Fi</h2>
-<p id="net-new" hidden>The setup Wi-Fi is gone. Save this network now: it is the only one that reaches this page and agentOS's.<span id="net-once"> It is shown only now.</span></p>
+<p id="net-join" hidden>Nothing is enrolled yet. Save this network now: the setup Wi-Fi goes away next, and this becomes the only network that reaches this page and agentOS's.</p>
+<p id="net-new" hidden>The setup Wi-Fi is gone. This is the only network that reaches this page and agentOS's. Keep it saved.</p>
 <p id="net-kept" hidden>The factory reset left your Owner Wi-Fi as it was: this is still the only network that reaches this page and agentOS's. Keep it saved.</p>
 <p>Network: <span id="ssid"></span><br>Password: <span class="code" id="password"></span></p>
 <svg id="qr" class="qr" role="img" aria-label="Wi-Fi QR code"></svg>
 <div id="rejoin" hidden>
 <label>To confirm you saved it, type the password's last four characters<br><input id="last4" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
-<p id="joined" hidden>Now join that network, then open this page again.</p>
+<p id="joined" hidden><button type="button" id="handover">Switch to this Wi-Fi</button></p>
+</div>
+<div id="finish" hidden>
+<p>The setup Wi-Fi is going away. Join the Owner Wi-Fi above, come back to this page, and tap Finish enrolling. If this page closed, open it again on the Owner Wi-Fi and enrol with the same code.</p>
+<p><button type="button" id="finish-enrol">Finish enrolling</button></p>
 </div>
 </div>
 </div>

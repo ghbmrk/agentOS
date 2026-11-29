@@ -362,37 +362,57 @@ func (n *apNet) Replaced() bool {
 	return n.st.Replaced
 }
 
-// Replace makes the four networks' passwords, saved before any is pushed,
-// has every access point pushed them at once, and waits until each has
-// reported holding them. Only then is the hand-over saved and the Owner
-// network's card returned. A push that fails or does not finish in time
-// undoes it: the access points are pushed the setup network again, the
-// passwords are kept for the next try, and enrolment enrols nothing.
+// Prepare makes the four networks' passwords and saves them, pushing
+// nothing, and returns the Owner network's card: enrolment's join step,
+// answered while the phone is still on the setup network (enrol
+// ENF-c-7). Called again, it returns the same card.
+func (n *apNet) Prepare() (enrol.Card, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err := n.prepare(); err != nil {
+		return enrol.Card{}, err
+	}
+	return n.ownerCard(), nil
+}
+
+// prepare is Prepare with n.mu held.
+func (n *apNet) prepare() error {
+	if len(n.points) == 0 {
+		return errors.New("no access point configured")
+	}
+	if n.st.Keys.Enrolled() {
+		return nil
+	}
+	next := apState{Keys: cloneKeys(n.st.Keys), Replaced: n.st.Replaced}
+	if err := n.enrol(&next.Keys); err != nil {
+		return err
+	}
+	if err := n.save(next); err != nil {
+		return fmt.Errorf("Wi-Fi passwords not saved: %w", err)
+	}
+	n.st = next
+	return nil
+}
+
+// Replace makes the four networks' passwords, saved before any is pushed
+// (Prepare), has every access point pushed them at once, and waits until
+// each has reported holding them. Only then is the hand-over saved and the
+// Owner network's card returned. A push that fails or does not finish in
+// time undoes it: the access points are pushed the setup network again,
+// the passwords are kept for the next try, and enrolment enrols nothing.
 func (n *apNet) Replace() (enrol.Card, error) {
 	n.mu.Lock()
 	if n.st.Replaced {
 		defer n.mu.Unlock()
 		return n.ownerCard(), nil
 	}
-	if len(n.points) == 0 {
-		n.mu.Unlock()
-		return enrol.Card{}, errors.New("no access point configured")
-	}
 	if n.replacing {
 		n.mu.Unlock()
 		return enrol.Card{}, errors.New("a hand-over to the Owner network is already running")
 	}
-	if !n.st.Keys.Enrolled() {
-		next := apState{Keys: cloneKeys(n.st.Keys)}
-		if err := n.enrol(&next.Keys); err != nil {
-			n.mu.Unlock()
-			return enrol.Card{}, err
-		}
-		if err := n.save(next); err != nil {
-			n.mu.Unlock()
-			return enrol.Card{}, fmt.Errorf("Wi-Fi passwords not saved: %w", err)
-		}
-		n.st = next
+	if err := n.prepare(); err != nil {
+		n.mu.Unlock()
+		return enrol.Card{}, err
 	}
 	n.replacing = true
 	n.gen++

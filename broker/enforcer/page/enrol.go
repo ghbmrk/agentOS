@@ -138,7 +138,9 @@ func qrOf(text string) (qrCode, error) {
 
 // enrolFinish takes the new passkey's tap and shows, once, the recovery
 // code and either the Owner network to join (a passkey now in force) or
-// when the replacement applies (a recovery).
+// when the replacement applies (a recovery). A first enrolment answers
+// first with the join step: the Owner network's card alone, sent while the
+// phone is still on the setup network, and the ticket to hand over with.
 func (s *Server) enrolFinish(w http.ResponseWriter, r *http.Request) {
 	var a assertion
 	if err := readJSON(r, &a); err != nil {
@@ -151,15 +153,12 @@ func (s *Server) enrolFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.cfg.Enrol.Finish(a.ID, sig)
+	if errors.Is(err, enrol.ErrJoinOwner) {
+		writeJSON(w, http.StatusOK, map[string]any{"join": true, "id": a.ID, "network": s.network(res)})
+		return
+	}
 	if err != nil {
-		out := map[string]any{"error": plainErr(err).Error()}
-		if res.Card.SSID != "" {
-			// Nothing enrolled, but the setup network is gone: the card
-			// goes back with the error, so the owner can join the Owner
-			// network and enrol again there.
-			out["network"] = s.network(res)
-		}
-		writeJSON(w, status(err), out)
+		fail(w, status(err), plainErr(err))
 		return
 	}
 	out := map[string]any{"recovery": grouped(res.Recovery)}
@@ -171,6 +170,25 @@ func (s *Server) enrolFinish(w http.ResponseWriter, r *http.Request) {
 		out["network"] = s.network(res)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// enrolHandover replaces the setup network for a ticket the join step
+// proved (enrol.Book.Handover). The push may take the phone off the setup
+// network before this answer reaches it, so the screen does not wait on
+// it: it tells the owner to switch and finish either way.
+func (s *Server) enrolHandover(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.cfg.Enrol.Handover(req.ID); err != nil {
+		fail(w, status(err), plainErr(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"done": true})
 }
 
 // network is the Owner network's card as the enrolment answer carries it,
