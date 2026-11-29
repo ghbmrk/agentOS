@@ -23,7 +23,9 @@ names and extents from the debug file's symbol table), trusts one shape and noth
      to a sink (a lea or load of its stub or slot, a data relocation naming it) takes its address: the
      holder is listed open, reached by "(address)". A call inside the library to one of its own
      LOOKUP_FUNCS exports (DSO_bind_func, a systemd sentinel) is a call site too, judged on the register
-     that export takes its name in (LOOKUP_ARGS; the variadic sentinels' calls are always open).
+     that export takes its name in (LOOKUP_ARGS; the variadic sentinels' calls are always open). Code
+     outside the PLT under no function symbol owns its sites as "(code@ADDR)", always open, reached by
+     "(unowned)", and a call or jump from it into a function adds "(unowned)" to that function's walk.
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
      or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
      rebound by the loader to another definition), writes the name register in the call's basic block, and the instructions
@@ -33,14 +35,17 @@ names and extents from the debug file's symbol table), trusts one shape and noth
      caller's argument, a table, a stack slot, a loop, a switch. The read models no stack, memory or
      control flow beyond that, so nothing it models can be wrong in a way that passes.
   3. The exports reaching a function are the first exports met walking back over direct calls and tail
-     jumps, a transfer into another function's interior counting as a call of it; a function on that walk whose address is taken (lea, or a relocation in a table) adds
-     "(pointer)", since its callers through the pointer are not read.
+     jumps, a transfer into another function's interior counting as a call of it; a function on that walk
+     whose address (start or interior) is taken by a lea or a relocation adds "(pointer)", since its
+     callers through the pointer are not read, and an export the walk stops at that is entered other than
+     by a call or jmp to its start (a conditional or loop transfer, a jump into its interior) adds "(entry)".
 
 The listing, one block per pinned file, sorted, with no addresses so that only a change of what the
 library does changes it:
   [GLOB sha256=HEX]
   call FUNCTION SINK            a function calling dlsym or dlvsym (SINK), or taking its address
-    reached EXPORT ...          the exports reaching it, "(pointer)", "(address)", or "-" for none
+    reached EXPORT ...          the exports reaching it, "(pointer)", "(address)", "(entry)", "(unowned)",
+                                or "-" for none
     name "NAME"                 a call whose name is fixed
     open FUNCTION: WHY          a call whose name is not
   hand FUNCTION forwards EXPORT ... (#ISSUE)   written by a person, never by `read` (below)
@@ -199,7 +204,7 @@ class Library:
         self._disassemble()
 
     def _disassemble(self):
-        self.insns, self.plt = [], {}  # [Insn] in address order; stub address -> imported name
+        self.insns, self.plt, stub = [], {}, []  # [Insn] in address order; stub address -> imported name
         section = label = None
         for l in tool("objdump", "-d", "-w", "--no-show-raw-insn", str(self.path)).splitlines():
             if l.startswith("Disassembly of section "):
@@ -214,7 +219,15 @@ class Library:
             m = LINE.match(l)
             if m:
                 self.insns.append(parse_insn(int(m.group(1), 16), m.group(2)))
+                stub.append(section.startswith(".plt"))
         self.at = {i.addr: n for n, i in enumerate(self.insns)}
+        self.unowned, run = {}, None  # insn index -> UNOWNED owner of code outside PLT under no function symbol
+        for n, i in enumerate(self.insns):
+            if stub[n] or self.func_at(i.addr) is not None:
+                run = None
+                continue
+            run = run or UNOWNED % i.addr
+            self.unowned[n] = run
         self.jumpers = collections.defaultdict(list)  # address -> indexes of jumps to it
         self.indirect = set()  # starts of functions holding an indirect jump (not a tail call through a GOT slot)
         for n, i in enumerate(self.insns):
@@ -235,6 +248,15 @@ class Library:
 
     def name(self, start):
         return self.funcs[start][0] if start in self.funcs else "0x%x" % start
+
+    def slot_func(self, off):
+        """The function whose address the .got slot at OFF holds, or None. Code reads the GOT rip-relative, so the
+        code loading the slot, not the slot, takes the address; a call or jmp through it is a call."""
+        if off not in self.relocs or (self.section_of(off) or ("",))[0] != ".got":
+            return None
+        kind, v = self.relocs[off]
+        c = self.by_name(v) if kind == "sym" else ("func", self.func_at(v))
+        return c[1] if c[0] == "func" else None
 
     def section_of(self, addr):
         for s in self.sections:
@@ -302,6 +324,7 @@ class Reader:
         self.takers = collections.defaultdict(set)  # function or object start -> {holder: start or "(section)"}
         self.sites = []  # (insn index, function start, sink)
         self.taken = set()  # (holder: function or object start, or "(section)"; sink): a sink's address taken
+        self.entered = set()  # function starts entered other than by a call or jmp to the start (jcc, loop, interior)
         slots = {off: v[1] for off, v in L.relocs.items() if v[0] == "sym" and v[1] in SINKS}
         stubs = {a: n for a, n in L.plt.items() if n in SINKS}
         for off, sink in slots.items():
@@ -311,7 +334,9 @@ class Reader:
         for n, i in enumerate(L.insns):
             f = L.func_at(i.addr)
             if f is None:
-                continue
+                f = L.unowned.get(n)  # code no symbol covers is a caller of its own, always read as open
+                if f is None:
+                    continue  # a PLT stub
             branch = i.mnem.startswith(("call", "jmp"))
             through = branch and i.ops and i.ops[0].startswith("*")
             if (i.ref in slots or i.ref in stubs) and not through:
@@ -332,14 +357,15 @@ class Reader:
                 g = L.func_at(i.target)  # a transfer into another function's interior calls it too
                 if g is not None and g != f:
                     self.callers[g].add(f)
+                    self.entered.add(g)
             if i.ref is not None and not through:
-                tgt = i.ref if i.ref in L.funcs else (L.object_of(i.ref) or (None,))[0]
+                tgt = L.slot_func(i.ref) or L.func_at(i.ref) or (L.object_of(i.ref) or (None,))[0]  # a GOT load takes it
                 if tgt is not None and tgt != f:
                     self.takers[tgt].add(f)
         for off, (kind, v) in L.relocs.items():
-            if kind != "addr":
+            if kind != "addr" or L.slot_func(off):  # a GOT slot holds its address only for the code loading it
                 continue
-            tgt = v if v in L.funcs else (L.object_of(v) or (None,))[0]
+            tgt = L.func_at(v) or (L.object_of(v) or (None,))[0]
             if tgt is None:
                 continue
             o = L.object_of(off)
@@ -356,11 +382,16 @@ class Reader:
         seen, todo, out = {start}, [start], set()
         while todo:
             s = todo.pop()
-            if s in self.lib.exports:
-                out |= self.lib.exports[s]
+            if isinstance(s, str):  # code under no function symbol: its callers are not read
+                out.add(UNOWNED_MARK)
                 continue
             if self.takers.get(s):
                 out.add(POINTER_MARK)
+            if s in self.lib.exports:  # the walk stops here only if every way in is a call or jmp to the start
+                out |= self.lib.exports[s]
+                if s in self.entered:
+                    out.add(ENTRY_MARK)
+                continue
             for nxt in self.callers.get(s, ()):
                 if nxt not in seen:
                     seen.add(nxt)
@@ -375,7 +406,7 @@ class Reader:
         instructions between that name no form of REG and neither branch nor call nor write it implicitly; in a
         function holding no indirect jump. Else None."""
         L, f = self.lib, self.lib.func_at(self.lib.insns[n].addr)
-        if reg is None or f in L.indirect:
+        if reg is None or f is None or f in L.indirect:
             return None
         for k in range(n - 1, max(n - 1 - WINDOW, -1), -1):
             i, after = L.insns[k], L.insns[k + 1]
@@ -398,14 +429,15 @@ class Reader:
         L, calls = self.lib, collections.defaultdict(set)
         for n, f, sink in self.sites:
             name = self.fixed(n, LOOKUP_ARGS[sink])
-            why = OPEN_VARIADIC if LOOKUP_ARGS[sink] is None else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
-            calls[(L.name(f), f, sink)].add(("name", name) if name is not None else ("open", why))
+            why = OPEN_UNOWNED if isinstance(f, str) else OPEN_VARIADIC if LOOKUP_ARGS[sink] is None \
+                else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
+            calls[(f if isinstance(f, str) else L.name(f), f, sink)].add(("name", name) if name is not None else ("open", why))
         for holder, sink in self.taken:
             calls[(describe(L, holder) if not isinstance(holder, str) else holder, holder, sink)].add(
                 ("open", TAKEN % sink))
         lines = []
         for (fname, f, sink), leaves in sorted(calls.items(), key=lambda kv: (kv[0][0], kv[0][2])):
-            reach = set() if isinstance(f, str) else self.reached(f)
+            reach = {UNOWNED_MARK} if f in L.unowned.values() else set() if isinstance(f, str) else self.reached(f)
             if any(o == ("open", TAKEN % sink) for o in leaves):
                 reach = reach | {TAKEN_MARK}
             lines += ["call %s %s" % (fname, sink), "  reached " + (" ".join(sorted(reach)) or "-")]
@@ -432,10 +464,12 @@ def build_id(path):
 
 HAND = re.compile(r"^hand (\S+) forwards (none|\S+(?: \S+)*) \(#\d+\)$")
 TAKEN = "the address of %s is taken"
-POINTER_MARK, TAKEN_MARK = "(pointer)", "(address)"  # in a reached line: callers the read cannot see
+POINTER_MARK, TAKEN_MARK, UNOWNED_MARK, ENTRY_MARK = "(pointer)", "(address)", "(unowned)", "(entry)"  # in a reached line: callers the read cannot see
+UNOWNED = "(code@%x)"  # the owner of a run of code under no function symbol (hand assembly without .type/.size)
 OPEN_NAME = "the name is not a fixed string loaded just before the call"
 OPEN_INDIRECT = "the function holds an indirect jump"
 OPEN_VARIADIC = "the names are variadic arguments"
+OPEN_UNOWNED = "the call is in code under no function symbol"
 WINDOW = 16  # instructions read back from a call for its name
 
 

@@ -321,6 +321,40 @@ __asm__(".text\n.globl fix_obj\n.type fix_obj,@function\nfix_obj:\n"
  " mov 8(%rbp),%rsi\n call dlsym@PLT\n add $8,%rsp\n pop %rbx\n pop %rbp\n ret\n.size fix_obj,.-fix_obj\n");
 void *keep(void){ return (void*)fixed; }
 """, "fix_obj: "),
+    # Security delta 3: a tail jump to dlsym in code under no function symbol.
+    "a dlsym call under no function symbol (Security)": (r"""
+#include <dlfcn.h>
+void *fix_open(void *h) { return dlsym(h, "fix_init"); }
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lorphan\n"
+ ".size fix_lookup,.-fix_lookup\n.Lorphan:\n  jmp dlsym@PLT\n");
+""", "the call is in code under no function symbol, reached by (unowned)"),
+    # L3 and combined on a42e655a: a LOOKUP_FUNCS export entered other than by a call or jmp to its start.
+    "a LOOKUP_FUNCS export's address in a table (L3)": (r"""
+#include <dlfcn.h>
+__attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
+typedef struct { void *(*bind)(void *, const char *); } OPS;
+const OPS fix_ops = { DSO_bind_func };
+void *fix_lookup(const OPS *o, void *h, const char *n) { return o->bind(h, n); }
+""", "reached by (pointer) DSO_bind_func"),
+    "a LOOKUP_FUNCS export's address loaded from the GOT": (r"""
+#include <dlfcn.h>
+__attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
+void *(*volatile keep)(void *, const char *);
+void fix_set(void) { keep = DSO_bind_func; }
+void *fix_lookup(void *h, const char *n) { return keep(h, n); }
+""", "reached by (pointer) DSO_bind_func"),
+    "a conditional tail call to a LOOKUP_FUNCS export (combined)": (r"""
+#include <dlfcn.h>
+__attribute__((noinline)) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
+ "  test %edx,%edx\n  jne DSO_bind_func\n  xor %eax,%eax\n  ret\n.size fix_lookup,.-fix_lookup\n");
+""", "reached by (entry) DSO_bind_func"),
+    "a jump into a LOOKUP_FUNCS export's interior (combined)": (r"""
+#include <dlfcn.h>
+__asm__(".text\n.globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_func:\n  nop\n.Lin:\n  jmp dlsym@PLT\n"
+ ".size DSO_bind_func,.-DSO_bind_func\n"
+ ".globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lin\n.size fix_lookup,.-fix_lookup\n");
+""", "reached by (entry) DSO_bind_func"),
 }
 
 
@@ -332,6 +366,24 @@ class FalsePassTest(unittest.TestCase):
                 a = allow(pathlib.Path(d, "a.allow"), build(d, src))
                 errs = wr.check(a, "\n".join(wr.read(d, a)[0]) + "\n")
                 self.assertTrue(any(err in e for e in errs), errs)
+
+    def test_a_call_through_a_got_slot_takes_no_address(self):
+        # Control for the GOT-load case: systemd's and libcrypto's exports call each other through RELATIVE .got
+        # slots; a slot only called through is a call, so the export's walk stops without "(pointer)".
+        src = r"""
+#include <dlfcn.h>
+__attribute__((noinline, visibility("protected"))) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
+__asm__(".text\n.globl fix_open\n.type fix_open,@function\nfix_open:\n  sub $8,%rsp\n  lea .Ls(%rip),%rsi\n"
+ "  .byte 0xff,0x15\n  .reloc ., R_X86_64_GOTPCREL, DSO_bind_func-4\n  .long 0\n  add $8,%rsp\n  ret\n"
+ ".size fix_open,.-fix_open\n.section .rodata\n.Ls: .string \"fix_init\"\n.text\n");
+"""
+        with tempfile.TemporaryDirectory() as d:
+            a = allow(pathlib.Path(d, "a.allow"), build(d, src))
+            got = wr.read(d, a)[0]
+            self.assertEqual(got[1:], ["call DSO_bind_func dlsym", "  reached DSO_bind_func",
+                                       "  open DSO_bind_func: " + wr.OPEN_NAME, "call fix_open DSO_bind_func",
+                                       "  reached fix_open", '  name "fix_init"', ""])
+            self.assertEqual(wr.check(a, "\n".join(got) + "\n"), [])
 
     def test_the_fixed_shape_is_strict(self):
         # Mutation controls on the one shape: a fixed name passes, and each break of the shape is open.
