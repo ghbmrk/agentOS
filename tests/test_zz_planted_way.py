@@ -98,8 +98,23 @@ class PlantedWayTest(unittest.TestCase):
                                    (["[Socket]\nListenStream=/srv/r%i/run/lock/x/s\n"], "/srv/r", "/run/lock")):
             with self.subTest(texts=texts):
                 with self.assertRaisesRegex(SystemExit, re.escape("names %s, which steps below %s," % (made, under))):
-                    # two links to / would name each directory without end, but for the longest made path
                     run(texts, files={"/srv/root": "-> /", "/srv/rot": "-> /", "/srv/war": "-> /var"})
+
+    def test_a_short_link_through_a_long_one(self):
+        # #6822 delta L3 1: /b/v/lock is /run/lock only by way of a link longer than the made path
+        # (Security 7252737927 1: the same through /q/l, /tmp by a long link)
+        files = {"/x/y/z/q1/q2/q3/q4/q5/v": "-> /run", "/b": "-> /x/y/z/q1/q2/q3/q4/q5",
+                 "/a/b/c/d/e/l": "-> /tmp", "/q": "-> /a/b/c/d/e"}
+        for line, made, under in (("/b/v/lock/x/s", "/b/v/lock/x/s", "/run/lock"), ("/b%i/v/lock/x/s", "/b", "/run/lock"),
+                                  ("/q/l/x/s", "/q/l/x/s", "/tmp"), ("/q%i/l/x/s", "/q", "/tmp")):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(SystemExit, re.escape("names %s, which steps below %s," % (made, under))):
+                    run(["[Socket]\nListenStream=%s\n" % line], files=files)
+
+    def test_a_specifier_step_that_may_name_a_link_may_name_a_plain_entry_too(self):
+        # /t%i may be the link /tx (to /etc) or /tmp
+        with self.assertRaisesRegex(SystemExit, re.escape("names /t, which steps below /tmp,")):
+            run(["[Socket]\nListenStream=/t%i/x/s\n"], files={"/tx": "-> /etc"})
 
     def test_a_link_landing_inside_one_counts_as_inside(self):
         # a tree link whose end is below a unit-made directory: a step past it is a step below that directory

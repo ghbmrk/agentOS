@@ -1424,15 +1424,12 @@ def canonical(p, finals):
     return p
 
 
-def way_steps(m, finals):
-    """Made path M (pid1_made) as its steps after /, each (text, open): canonical (canonical) up to its first
-    specifier; a step holding one is open, any name its fixed text begins (a name specifier holds no '/')."""
+def way_steps(m):
+    """Made path M (pid1_made) as its steps after /, each (text, open): a step holding a specifier is open, any
+    name its fixed text begins (a name specifier holds no '/')."""
     whole = getattr(m, "whole", None)
-    steps = ([(c.split("%")[0].replace("\0", "%"), "%" in c) for c in whole.split("/")[1:]] if whole is not None
-             else [(c, False) for c in m.split("/")[1:]])
-    n = next((i for i, (_, o) in enumerate(steps) if o), len(steps))
-    head = canonical("/" + "/".join(c for c, _ in steps[:n]), finals)
-    return [(c, False) for c in head.split("/")[1:] if c] + steps[n:]
+    return ([(c.split("%")[0].replace("\0", "%"), "%" in c) for c in whole.split("/")[1:]] if whole is not None
+            else [(c, False) for c in m.split("/")[1:] if c])
 
 
 def step_meets(a, b):
@@ -1442,52 +1439,58 @@ def step_meets(a, b):
         y.startswith(x) if xo else x.startswith(y)
 
 
-def link_names(ds, finals, most):
-    """Writable directory DS (way_steps) and every name a link in FINALS (boot_links with every) gives it, each
-    (steps, inside): a link whose end may be DS or above it names DS under its own path, and one whose end may
-    lie below DS is itself inside DS (INSIDE). An open step (a specifier) may name a link, so a made path's
-    steps after one are compared with each such name (#6822 L3 1). Links of links up to 41 deep; a name of more
-    than MOST steps (the longest made path's) meets no made path, so it is not followed."""
-    links = [([(c, False) for c in k.split("/") if c], [(c, False) for c in e.split("/") if c])
-             for k, e in ((k, finals[k].rstrip("/")) for k in finals) if e != k]
-    seen, todo = {(tuple(ds), False): None}, [(list(ds), False)]
-    for _ in range(41):
-        new = []
-        for s, inside in todo:
-            for ks, es in links:
-                n = min(len(es), len(s))
-                if not all(map(step_meets, es[:n], s[:n])):
-                    continue
-                got = (ks + s[n:], inside) if len(es) <= len(s) else (ks, True)
-                if len(got[0]) <= most and (tuple(got[0]), got[1]) not in seen:
-                    seen[tuple(got[0]), got[1]] = None
-                    new.append(got)
-        todo = new
-    return [(list(s), inside) for s, inside in seen]
+def way_entries(steps, n, links):
+    """The entries PID 1 may step on walking the first N of STEPS (way_steps), and every way those N may
+    resolve: at each step, the entry it names (an open one may name any entry its text begins) and, for each
+    link at that entry's path (LINKS, by depth: (its steps, its end's)), the link's end, which the walk then
+    goes on from (#6822 L3 1 and delta 1: a specifier step may name a link). A link's end is resolved, so
+    each step of the walk consumes one of STEPS, and it ends within N."""
+    seen, ways = set(), {()}
+    for t in steps[:n]:
+        nxt = set()
+        for r in ways:
+            raw = r + (t,)
+            seen.add(raw)
+            ends = [es for ks, es in links.get(len(raw), ()) if all(map(step_meets, ks, raw))]
+            if not ends or any(o for _, o in raw):
+                nxt.add(raw)  # an entry no link is at, or an open one that may name another (a closed one meets
+                # a link only by its path)
+            seen.update(ends)
+            nxt.update(ends)
+        ways = nxt
+    return seen, ways
 
 
 def planted_ways(made, finals):
     """MADE (pid1_made) with each path whose way steps below a directory a non-root user writes at run time
-    as a PlantedWay: a step PID 1 makes or walks (the directories above it, and a WAY_LEAF_KEYS path itself)
-    that may lie below one, a step holding a specifier counting as any name its fixed text begins."""
-    dirs = [("/" + d, [(c, False) for c in canonical("/" + d, finals).split("/")[1:]], None)
-            for d in FINALIZE.WORLD_WRITABLE + FINALIZE.SERVICE_DIRS]
-    dirs += [(m, way_steps(m, finals), i) for i, (m, why) in enumerate(made)
-             if m is not PID1_UNREAD and why.split("=", 1)[0] in FINALIZE.UNIT_MADE_DIRS]
-    most = max((len(way_steps(m, finals)) for m, _ in made if m is not PID1_UNREAD), default=0)
-    dirs = [(d, ds, j, inside) for d, ds, j in dirs for ds, inside in link_names(ds, finals, most)]
+    as a PlantedWay: an entry PID 1 makes or walks (the directories above it, and a WAY_LEAF_KEYS path itself),
+    through every link FINALS (boot_links with every) holds, that may lie below one, a step holding a specifier
+    counting as any name its fixed text begins and any link at it (way_entries)."""
+    links = {}
+    for k, e in finals.items():
+        e = canonical(e.rstrip("/") or "/", finals)
+        if e != k:
+            ks = tuple((c, False) for c in k.split("/") if c)
+            links.setdefault(len(ks), []).append((ks, tuple((c, False) for c in e.split("/") if c)))
+    dirs = [("/" + d, steps, None) for d in FINALIZE.WORLD_WRITABLE + FINALIZE.SERVICE_DIRS
+            for steps in way_entries(way_steps("/" + d), 99, links)[1]]
+    dirs += [(m, steps, i) for i, (m, why) in enumerate(made)
+             if m is not PID1_UNREAD and why.split("=", 1)[0] in FINALIZE.UNIT_MADE_DIRS
+             for steps in way_entries(way_steps(m), 99, links)[1]]
     out = []
     for i, (m, why) in enumerate(made):
         if m is PID1_UNREAD:
             out.append((m, why))
             continue
-        steps = way_steps(m, finals)
+        steps = way_steps(m)
         walked = len(steps) - (why.split("=", 1)[0] not in WAY_LEAF_KEYS)
-        hit = next((d for d, ds, j, inside in dirs
+        entries = sorted(way_entries(steps, walked, links)[0])
+        hit = next((d for d, ds, j in dirs for x in entries
                     if j != i  # a *Directory= is not below itself
-                    and walked + inside > len(ds) and all(map(step_meets, steps, ds))
-                    # root's user manager's runtime directory is root's (by a link landing inside it, unread)
-                    and not (d == "/run/user" and not inside and steps[len(ds)] == ("0", False))), None)
+                    and len(x) > len(ds) and all(map(step_meets, x, ds))
+                    # root's user manager's runtime directory is root's
+                    and not (d == os.path.dirname(ROOT_RUNTIME)
+                             and x[len(ds)] == (os.path.basename(ROOT_RUNTIME), False))), None)
         out.append((PlantedWay(m, hit), why) if hit else (m, why))
     return out
 
