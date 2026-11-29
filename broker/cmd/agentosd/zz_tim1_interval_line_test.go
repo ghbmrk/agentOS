@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,22 @@ func guardChecks(t *testing.T, g *clock.Guard) {
 	for end := time.Now().Add(10 * time.Second); g.Status().At.IsZero(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("the guard's loop ran no check")
+		}
+	}
+}
+
+// bookLoopRuns: open starts the question book's loop, the only caller of
+// Book.Tick here, which lapses questions to their defaults and texts held
+// ones (#6754 Security 1). It shows in the goroutine stacks within 5 s.
+func bookLoopRuns(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if strings.Contains(string(buf[:runtime.Stack(buf, true)]), "question.(*Book).Run(") {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("the question book's loop is not running")
 		}
 	}
 }

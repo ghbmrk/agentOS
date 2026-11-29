@@ -54,6 +54,7 @@ func TestQuestionsRunInAgentosd(t *testing.T) {
 	if err := qs.open(ctx, d, &preempter{}, defaultQuestionConfig(dir)); err != nil {
 		t.Fatal(err)
 	}
+	bookLoopRuns(t)
 	// STATUS carries the guard's time check (W9a, UX R3 on #95).
 	if l := qs.Clock(); !strings.HasPrefix(l, "Time check: ") {
 		t.Fatalf("STATUS clock line: %q", l)
