@@ -84,12 +84,15 @@ NODUMP_SRC = {"usr/lib/systemd/system/agentos-localui.service":
 # The image's kexec sysctl (#6345), which the tree check refuses a tree without: copied into every tree
 # nodump() makes.
 KEXEC_SYSCTL = "usr/lib/sysctl.d/99-agentos-kexec.conf"
+# The image's bpf sysctl (#6826), which the tree check also refuses a tree without.
+BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
 
 
 def nodump(root):
     for rel in NODUMP:
         write(root, rel, NODUMP_SRC.get(rel, MK / "mkosi.extra" / rel).read_text())
-    write(root, KEXEC_SYSCTL, (MK / "mkosi.extra" / KEXEC_SYSCTL).read_text())
+    for rel in (KEXEC_SYSCTL, BPF_SYSCTL):
+        write(root, rel, (MK / "mkosi.extra" / rel).read_text())
     noexec(root)
 
 
@@ -6024,7 +6027,8 @@ class ExecAllowTest(unittest.TestCase):
         self.assertEqual(allowed, {("etc/udev/rules.d/99-x.rules", self.entry(self.HARM)),
                                    ("usr/lib/systemd/system-generators/y", "mask")} | {
                                    (rel, self.entry((MK / "mkosi.extra" / rel).read_text()))
-                                   for rel in (self.TPM, BT_BLOCK, "usr/lib/sysctl.d/99-agentos-nodump.conf", KEXEC_SYSCTL)})
+                                   for rel in (self.TPM, BT_BLOCK, "usr/lib/sysctl.d/99-agentos-nodump.conf", KEXEC_SYSCTL,
+                                               BPF_SYSCTL)})
         self.assertEqual(self.v(allowed), [])
         self.assertNotEqual(self.v(allowed - {("usr/lib/systemd/system-generators/y", "mask")}), [])
 
@@ -9139,7 +9143,7 @@ class EveryCheckCalledTest(unittest.TestCase):
               "credstore_violations", "stray_violations", "manager_environment_violations", "unit_made_dirs",
               "unit_made_paths", "unit_made_refusals", "user_unit_made_dir_violations", "inside_refusals", "gpt_auto_violations", "noexec_violations",
               "keeper_violations", "isolate_violations", "ram_kept_violations", "kexec_loader_violations",
-              "kexec_sysctl_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
+              "kexec_sysctl_violations", "bpf_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
               "e2e_violations", "package_file_violations")
 
     def checks(self):
