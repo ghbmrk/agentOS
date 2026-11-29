@@ -87,6 +87,33 @@ class PlantedWayTest(unittest.TestCase):
         self.refused(["[Socket]\nListenStream=/run/user/u%i/x/s\n"], "/run/user/u", "/run/user")
         self.refused(["[Socket]\nListenStream=/var/lib/a%i/x/s\n"], "/var/lib/a", "/var/lib/agentos-mail")
 
+    def test_a_specifier_step_may_name_a_link_to_one(self):
+        # #6822 L3 1: an open step is compared with every link name leading to a writable directory
+        for texts, made, under in ((["[Socket]\nListenStream=/var/l%i/x/s\n"], "/var/l", "/run/lock"),
+                                   (["[Socket]\nListenStream=/run/s%i/x/s\n"], "/run/s", "/dev/shm"),
+                                   (["[Socket]\nListenStream=/v%i/lock/x/s\n"], "/v", "/run/lock"),
+                                   (["[Service]\nRuntimeDirectory=s%i/x\n"], "/run/s", "/dev/shm"),
+                                   # a link to a link, and a link to /
+                                   (["[Socket]\nListenStream=/srv/w%i/lock/x/s\n"], "/srv/w", "/run/lock"),
+                                   (["[Socket]\nListenStream=/srv/r%i/run/lock/x/s\n"], "/srv/r", "/run/lock")):
+            with self.subTest(texts=texts):
+                with self.assertRaisesRegex(SystemExit, re.escape("names %s, which steps below %s," % (made, under))):
+                    # two links to / would name each directory without end, but for the longest made path
+                    run(texts, files={"/srv/root": "-> /", "/srv/rot": "-> /", "/srv/war": "-> /var"})
+
+    def test_a_link_landing_inside_one_counts_as_inside(self):
+        # a tree link whose end is below a unit-made directory: a step past it is a step below that directory
+        files = {"/var/lib/egress-data": "-> /var/lib/agentos-egress/d", "/var/lib/agentos-egress/d/.keep": ""}
+        made = "[Service]\nUser=nobody\nStateDirectory=agentos-egress\n"
+        for texts, path in (([made, "[Socket]\nListenStream=/var/lib/egress-d%i/s\n"], "/var/lib/egress-d"),
+                            ([made, "[Service]\nStateDirectory=egress-data\n"], "/var/lib/egress-data")):
+            with self.subTest(texts=texts):
+                with self.assertRaisesRegex(SystemExit, re.escape("names %s, which steps below "
+                                                                  "/var/lib/agentos-egress," % path)):
+                    run(texts, files=files)
+        # a socket bound at the link itself only walks the directory above it
+        self.assertEqual(run([made, "[Socket]\nListenStream=/var/lib/egress-data\n"], files=files), ({}, {}))
+
     def test_a_path_that_makes_nothing_inside_one_passes(self):
         for texts in (["[Socket]\nListenStream=/run/lock/s\n"], ["[Socket]\nListenStream=/tmp/s\n"],
                       ["[Service]\nRuntimeDirectory=agentos-x\n", "[Socket]\nListenStream=/run/agentos-x/s\n"],
