@@ -37,12 +37,45 @@ diag() {
 	journalctl -q -b -1 -o short-monotonic -t hostcheck-responder -t agentos-mor 2>&1 | tail -n 4 |
 		sed "s/^/HOSTCHECK-DIAG $1 order: /"
 }
+# IMG-seccomp-at-boot (#6881): every process of agentosd.service, and of each running service whose loaded
+# SystemCallFilter= is set, runs under a seccomp filter (Seccomp: 2), so a unit whose filter silently failed
+# to load, or that a drop-in took away, fails the phase. Read once startup has finished, so every unit the
+# boot starts has started; a boot already stopping says so and checks nothing. agentosd.service is checked
+# whatever its loaded filter says, and with no process it fails. A process gone between its cgroup's list and
+# its status is skipped. /run/hostcheck-seccomp.done marks the end, for a probe that would stop units (the
+# image test's isolate). HOSTCHECK_SECCOMP_ROOT is for tests/test_hostcheck.py.
+seccomp() {
+	r=${HOSTCHECK_SECCOMP_ROOT:-}
+	state=$(systemctl is-system-running --wait 2>/dev/null)
+	case $state in
+	running | degraded) ;;
+	*) echo "HOSTCHECK-SECCOMP skipped: system ${state:-unknown}"; true 2>/dev/null >"$r/run/hostcheck-seccomp.done"; return ;;
+	esac
+	checked=
+	for u in agentosd.service $(systemctl list-units --type=service --state=running --plain --no-legend | cut -d' ' -f1); do
+		case "$checked " in *" $u:"*) continue ;; esac
+		[ "$u" = agentosd.service ] || [ -n "$(systemctl show -p SystemCallFilter --value "$u")" ] || continue
+		cg=$(systemctl show -p ControlGroup --value "$u")
+		n=0
+		for pid in $([ -n "$cg" ] && find "$r/sys/fs/cgroup$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
+			s=$(sed -n 's/^Seccomp:[[:space:]]*//p' "$r/proc/$pid/status" 2>/dev/null)
+			[ -n "$s" ] || [ -e "$r/proc/$pid" ] || continue
+			n=$((n + 1))
+			[ "$s" = 2 ] || echo "HOSTCHECK-SECCOMP-FAILED $u pid $pid Seccomp ${s:-unread}"
+		done
+		[ "$n" -gt 0 ] || echo "HOSTCHECK-SECCOMP-FAILED $u has no process"
+		checked="$checked $u:$n"
+	done
+	echo "HOSTCHECK-SECCOMP checked$checked"
+	true 2>/dev/null >"$r/run/hostcheck-seccomp.done"
+}
 # A trapped SIGTERM ends a pending read, so the loop below resumes reading after one; only end of
 # input with no SIGTERM since ends it.
 stopping=
 trap 'stopping=1; diag stop' TERM
 stty -echo 2>/dev/null
 diag start
+seccomp
 echo HOSTCHECK-READY
 while :; do
 	while read -r cmd arg; do
