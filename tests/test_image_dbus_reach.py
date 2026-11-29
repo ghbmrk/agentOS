@@ -411,8 +411,11 @@ class BusDaemonTest(unittest.TestCase):
         allowed = {r for r, _ in check.exec_allowed()}
         for n in check.BUS_DAEMON_UNITS:
             self.assertIn(SYSTEM + n, allowed)
-        self.assertFalse([r for r in allowed if re.match(r"(etc|usr/local/lib|usr/lib)/systemd/system/"
-                                                         r"(dbus\.(service|socket)|service|socket)\.d/", r)])
+        # The one drop-in: every service's bpf() denial (#6836), which only narrows dbus-daemon's calls.
+        self.assertEqual([r for r in allowed if re.match(r"(etc|usr/local/lib|usr/lib)/systemd/system/"
+                                                         r"(dbus\.(service|socket)|service|socket)\.d/", r)],
+                         [check.BPF_DROPIN])
+        self.assertTrue(check.bpf_only(check.Conf(str(MK / "mkosi.extra"), check.BPF_DROPIN)))
 
 
 if __name__ == "__main__":
