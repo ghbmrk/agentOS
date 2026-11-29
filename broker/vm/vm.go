@@ -1105,6 +1105,8 @@ func (m *Manager) roomLocked() (int64, error) {
 // writeLayer replaces mc's layer with snapshot s's file system, or with a
 // fresh one holding mc's seed when s is nil. The work directory goes too.
 func (m *Manager) writeLayer(l Launch, mc *machine, s *Snapshot) error {
+	// os.RemoveAll removes by unlinkat beneath O_NOFOLLOW directory
+	// handles, so a symlink in the layer is removed, never followed.
 	for _, p := range []string{l.Upper, l.Work} {
 		if err := os.RemoveAll(p); err != nil {
 			return err
@@ -1133,24 +1135,11 @@ func (m *Manager) reserveSeed(mc *machine) (*diskHold, error) {
 	return h, nil
 }
 
-// writeSeed writes seed files into a fresh, broker-only layer. Nothing else
-// has written to upper yet, so no path in it can be a symlink; O_EXCL
-// refuses one at the final component anyway.
+// writeSeed writes seed files into a fresh layer, beneath it: no
+// symlink in it is followed and no file replaced (#6834).
 func writeSeed(upper string, seed map[string][]byte) error {
 	for p, b := range seed {
-		dst := filepath.Join(upper, p)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
-		}
-		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			return err
-		}
-		_, err = f.Write(b)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
+		if err := overlay.WriteNew(upper, p, b); err != nil {
 			return err
 		}
 	}
