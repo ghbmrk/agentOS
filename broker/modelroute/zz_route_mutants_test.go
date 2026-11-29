@@ -2,6 +2,7 @@ package modelroute
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -462,5 +463,33 @@ func TestCRED5SignInStoredErrors(t *testing.T) {
 	c.c.Transport = &replySpy{status: 200, body: "not json"}
 	if stored, err := c.SignInStored("pw-a"); err == nil || stored {
 		t.Fatalf("unreadable reply: %v, %v", stored, err)
+	}
+}
+
+// A rule of exactly MaxRule bytes is forwarded whole; one byte more gets
+// 503 and nothing is forwarded (LOOP-5).
+func TestLOOP5RuleBoundIsInclusive(t *testing.T) {
+	fe := &fakeEgress{h: func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"ok":true}`) }}
+	ev := Evaluation(Config{Socket: serveUnix(t, fe), Label: func(string) string { return "private" }, Denied: (&denials{}).add, OverCeiling: func(string) {}})
+	rule := []byte(strings.Repeat("r", MaxRule))
+	w := httptest.NewRecorder()
+	ev("eval-0a1b", rule).ServeHTTP(w, httptest.NewRequest("POST", "/openai/v1/chat/completions", strings.NewReader(`{}`)))
+	fe.mu.Lock()
+	n := len(fe.seen)
+	var got string
+	if n > 0 {
+		got = fe.seen[n-1].Header.Get(HeaderRule)
+	}
+	fe.mu.Unlock()
+	if w.Code != 200 || n != 1 || got != base64.StdEncoding.EncodeToString(rule) {
+		t.Fatalf("rule of MaxRule bytes: status %d, forwarded %d, rule header %d bytes", w.Code, n, len(got))
+	}
+	w = httptest.NewRecorder()
+	ev("eval-0a1b", append(rule, 'r')).ServeHTTP(w, httptest.NewRequest("POST", "/openai/v1/chat/completions", strings.NewReader(`{}`)))
+	fe.mu.Lock()
+	n = len(fe.seen)
+	fe.mu.Unlock()
+	if w.Code != http.StatusServiceUnavailable || n != 1 {
+		t.Fatalf("rule over MaxRule: status %d, forwarded %d", w.Code, n-1)
 	}
 }
