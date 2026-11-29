@@ -17,14 +17,21 @@ func TestAFutureLocalStartCountsAsElapsed(t *testing.T) {
 			r := newRig(t, nil)
 			enterChallenge(t, r)
 			now := r.clock()
+			r.ch.mu.Lock()
 			r.ch.codes.commit(func(s *State) { s.LocalStart, s.LocalUsed = now.Add(skew), LocalBound })
+			r.ch.mu.Unlock()
 			if st := r.ch.LocalStatus(); st.LocalLeft != LocalBound || st.LocalReset != "" {
 				t.Fatalf("future start %v ahead: %+v, want the whole bound and no reset", skew, st)
 			}
 			for i := 0; i < LocalBound; i++ {
 				r.ch.LocalSignIn(wrongCode(i))
 				if i == 0 {
-					if got := r.ch.codes.st.LocalStart; !got.Equal(now) {
+					// Read under the channel lock: the wrong-code alert's
+					// send saves state on its own goroutine (saveLocked).
+					r.ch.mu.Lock()
+					got := r.ch.codes.st.LocalStart
+					r.ch.mu.Unlock()
+					if !got.Equal(now) {
 						t.Fatalf("window starts %v, want now %v", got, now)
 					}
 				}
