@@ -21,6 +21,12 @@ import (
 // project of its pool and reads use and limits through statfs, and keeps a
 // machine off when its project's limit is not its pool's budget.
 
+// The pools' bases, one below each pool's first project.
+const (
+	projectBase = quota.MachinePool - 1
+	workerPool  = quota.WorkerPool - 1
+)
+
 func TestQuotaPoolsAreTheMachinesBudgets(t *testing.T) {
 	got := QuotaPools(Config{MachineDiskBytes: 64 << 20, WorkerLayerBytes: 16 << 20})
 	want := []quota.Pool{

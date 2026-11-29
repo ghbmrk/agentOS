@@ -48,6 +48,44 @@ type Pool struct {
 	Bytes, Inodes int64
 }
 
+// The two pools of projects machines are given, clear of small IDs an
+// administrator may use: one for machines, one for workers, whose budget
+// is smaller. Their limits are set by the step before the broker
+// (agentos-quota-pool) and read back by the broker (vm), from the same
+// budgets: the broker's flag defaults are these.
+const (
+	MachinePool = 0x41470001
+	WorkerPool  = 0x41480001
+	PoolSize    = 1024
+
+	DefaultMachineDiskMB = 8192    // agentosd -machine-disk-mb
+	DefaultWorkerLayerMB = 4096    // agentosd -worker-layer-mb
+	DefaultLayerInodes   = 200_000 // vm MaxLayerInodes
+)
+
+// Pools is the machines' pool and the workers' pool for a machine budget of
+// machineBytes, a worker layer cap of workerBytes (0: none, so the machine
+// budget) and inodes per machine.
+func Pools(machineBytes, workerBytes, inodes int64) []Pool {
+	worker := machineBytes
+	if workerBytes > 0 {
+		worker = min(machineBytes, workerBytes)
+	}
+	return []Pool{
+		{First: MachinePool, Size: PoolSize, Bytes: machineBytes, Inodes: inodes},
+		{First: WorkerPool, Size: PoolSize, Bytes: worker, Inodes: inodes},
+	}
+}
+
+// WorkerLayerBytes is -worker-layer-mb in bytes: 0 or less is no cap, and
+// a value past 1 PiB is clamped there rather than overflow.
+func WorkerLayerBytes(mb int64) int64 {
+	if mb <= 0 {
+		return 0
+	}
+	return min(mb, 1<<30) << 20
+}
+
 // LimitBytes is the byte limit SetPool sets for a budget of b, as Usage
 // reads it back: b rounded up to a whole MiB, which every block size ext4
 // and XFS use divides, so neither rounds it again.
@@ -93,7 +131,7 @@ func (q *FS) TagDir(dir string, id uint32) error {
 
 // SetPool sets the hard limits of every project in p, skipping those that
 // already have them. It needs CAP_SYS_ADMIN: only the step run before the
-// broker calls it (agentosd -quota-pool).
+// broker calls it (agentos-quota-pool).
 func (q *FS) SetPool(p Pool) error {
 	if p.First == 0 || p.Size == 0 || p.First+p.Size < p.First || p.Bytes <= 0 || p.Inodes <= 0 {
 		return fmt.Errorf("quota: pool %+v: want IDs above 0 and both limits set", p)

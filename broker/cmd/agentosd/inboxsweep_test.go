@@ -63,10 +63,7 @@ func TestInboxSweepRunsBeforeAnyWrite(t *testing.T) {
 	if parse < 0 || sweep < 0 {
 		t.Fatalf("flag.Parse at %d, sweepInboxTemps at %d", parse, sweep)
 	}
-	// The one exception is -quota-pool's step, which writes only quota
-	// limits and exits before the broker runs (#6829).
-	between := strings.Replace(s[parse+len("\tflag.Parse()\n"):sweep], quotaPoolExit, "", 1)
-	for _, line := range strings.Split(strings.TrimSpace(between), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(s[parse+len("\tflag.Parse()\n"):sweep]), "\n") {
 		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "//") {
 			t.Fatalf("%q runs between flag.Parse() and the sweep", line)
 		}
@@ -106,12 +103,3 @@ func TestInboxSweepSkipsWithoutInbox(t *testing.T) {
 		t.Fatalf("sweep with no inbox removed a temp in the working directory: %v", err)
 	}
 }
-
-// quotaPoolExit is main's -quota-pool step, verbatim.
-const quotaPoolExit = `	if quotaPool {
-		if err := runQuotaPool(diskQuota, stateDir, machineDiskMB, workerLayerMB); err != nil {
-			log.Fatalf("-quota-pool: %v", err)
-		}
-		return
-	}
-`

@@ -29,7 +29,7 @@ CANON = ("/usr/lib/agentos/with-uids /usr/lib/agentos/agentosd -owner ${AGENTOS_
          "-runsc /usr/lib/agentos/runsc -image openclaw=/usr/lib/agentos/images/openclaw "
          "-image codex=/usr/lib/agentos/images/codex -worker-image openclaw -disk-quota on")
 # The step before the broker that sets the disk quota pools' limits (#6829).
-QUOTA_POOL = "+-/usr/lib/agentos/agentosd -quota-pool -disk-quota on"
+QUOTA_POOL = "+-/usr/lib/agentos/agentos-quota-pool"
 EXEC = ("{ path=/usr/lib/agentos/with-uids ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; "
         "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
 
@@ -101,10 +101,10 @@ class NoQuotaOffTest(unittest.TestCase):
         self.assertEqual(" ".join(starts[0].split()), CANON)
 
     def test_the_quota_pools_are_set_first_for_the_brokers_budgets(self):
-        # #6829: after the drive check and before the broker, agentosd -quota-pool sets the pools' limits
+        # #6829: after the drive check and before the broker, agentos-quota-pool sets the pools' limits
         # with full privileges ("+"), its failure not stopping the broker ("-"), which then keeps machines
-        # off. It reads the pools' sizes from the same flags as the broker: CANON passes none of them, so
-        # both read the defaults; a CANON that sets one must pass it here too.
+        # off. Its defaults are the broker's (quota.Default*): CANON passes none of the sizing flags, so
+        # both read them; a CANON that sets one must pass it to the step too.
         pre = [v for sec, k, v in finalize.config_lines(UNIT.read_bytes())
                if sec == "Service" and k == "ExecStartPre"]
         self.assertEqual([" ".join(v.split()) for v in pre], ["/usr/lib/agentos/drive-id check", QUOTA_POOL])

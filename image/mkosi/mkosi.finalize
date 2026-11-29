@@ -1994,9 +1994,9 @@ FULL_PRIVILEGE_COMMANDS = (
     ("agentos-keeper-link-capture.service", "ExecStopPost", "+/usr/bin/sh -c '[ -e /var/lib/agentos-store/store ] || "
      "exec /usr/sbin/nft flush set inet agentos_inbound link'"),
     # The broker's disk quota pools (#6829): setting a quota limit needs CAP_SYS_ADMIN, which the broker
-    # is to lose; this step sets them before the broker runs and exits, reading only its flags and the
-    # state file system.
-    ("agentosd.service", "ExecStartPre", "+-/usr/lib/agentos/agentosd -quota-pool -disk-quota on"),
+    # is to lose; this step (a trusted-core root, broker/quota only) sets them before the broker runs
+    # and exits, reading only its defaults and the state file system.
+    ("agentosd.service", "ExecStartPre", "+-/usr/lib/agentos/agentos-quota-pool"),
 )
 # KEYS-route-by-cgroup (#4210): the kernel's command line, exactly as its unit ships it. The kernel
 # itself hands each -clerk-key entry's key only to that entry's own keeper unit (clerkCgroup in

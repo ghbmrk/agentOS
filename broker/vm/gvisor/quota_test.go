@@ -82,7 +82,7 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 	}
 }
 
-// setPools is the pre-step agentosd -quota-pool runs before the broker:
+// setPools is the pre-step agentos-quota-pool runs before the broker:
 // the limits of every project machines under c are given.
 func setPools(t *testing.T, q *quota.FS, c vm.Config) {
 	t.Helper()

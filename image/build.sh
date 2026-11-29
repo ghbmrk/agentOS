@@ -59,7 +59,8 @@ STAGE=$OUT/stage; rm -rf "$STAGE"; mkdir -p "$STAGE/usr/lib/agentos/images"
 # core's end of the edge link (EDGE-link-core c2c). The camera clerk (CAM-clerk-image) and its decoder
 # sessions' process (CAM-decoder-uid). The HomeKit clerk (DEV-homekit-b2c). The shutdown step that
 # clears the memory-overwrite request (HW-8, #4794). The owner page's root step (agentos-port1, #5678).
-for cmd in agentosd agentos-egress agentos-localui agentos-port1 agentos-modem \
+# The broker's disk quota step (agentos-quota-pool, #6829).
+for cmd in agentosd agentos-egress agentos-localui agentos-port1 agentos-quota-pool agentos-modem \
 	agentos-enroll agentos-unlock agentos-kernel agentos-clerk-mail agentos-hostdisk agentos-devices agentos-link \
 	agentos-camera agentos-camdecode-host agentos-homekit agentos-mor; do
 	(cd "$REPO/broker" && CGO_ENABLED=0 go build -trimpath -ldflags=-buildid= \

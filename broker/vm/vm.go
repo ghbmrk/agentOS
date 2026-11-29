@@ -666,25 +666,21 @@ func (m *Manager) diskDir(id string) string { return filepath.Join(m.machineDir(
 // QuotaPools alike.
 func (c *Config) diskDefaults() {
 	if c.MachineDiskBytes == 0 {
-		c.MachineDiskBytes = 8 << 30
+		c.MachineDiskBytes = quota.DefaultMachineDiskMB << 20
 	}
 	if c.MaxLayerBytes == 0 {
 		c.MaxLayerBytes = c.MachineDiskBytes
 	}
 	if c.MaxLayerInodes == 0 {
-		c.MaxLayerInodes = 200_000
+		c.MaxLayerInodes = quota.DefaultLayerInodes
 	}
 }
 
-// The quota projects machines are given: two fixed pools, clear of small
-// IDs an administrator may use, whose limits a step run before the broker
-// sets (QuotaPools; agentosd -quota-pool), so the broker itself never sets
-// one (RES-4). Workers have a pool of their own, with their smaller budget.
-const (
-	projectBase = 0x41470000
-	workerPool  = projectBase + 0x10000
-	PoolSize    = 1024
-)
+// PoolSize is how many machines of each kind (machines, workers) may be
+// kept at once: one quota project each, from fixed pools whose limits a
+// step run before the broker sets (QuotaPools; agentos-quota-pool), so the
+// broker itself never sets one (RES-4).
+const PoolSize = quota.PoolSize
 
 // ErrNoProject: every quota project of a machine's pool is held by a
 // machine kept on the box.
@@ -693,23 +689,22 @@ var ErrNoProject = errors.New("vm: every disk quota of this kind of machine is i
 // ErrQuotaLimit: statfs on a machine's quota directory shows a limit other
 // than its pool's budget, so the step that sets the pools did not run, or
 // ran with other flags, or the budget is not below the file system's size.
-var ErrQuotaLimit = errors.New("vm: a machine's disk quota is not its budget: agentosd -quota-pool did not set it before the broker started (RES-4)")
+var ErrQuotaLimit = errors.New("vm: a machine's disk quota is not its budget: agentos-quota-pool did not set it before the broker started (RES-4)")
 
 // QuotaPools is the project pools, with their limits, that machines under
 // cfg are given: what the step run before the broker sets.
 func QuotaPools(cfg Config) []quota.Pool {
 	cfg.diskDefaults()
-	m := &Manager{cfg: cfg}
-	return []quota.Pool{m.pool(""), m.pool(WorkerPrefix)}
+	return quota.Pools(cfg.MachineDiskBytes, cfg.WorkerLayerBytes, cfg.MaxLayerInodes)
 }
 
 // pool is the project pool, and its budget, of machine id.
 func (m *Manager) pool(id string) quota.Pool {
-	first := uint32(projectBase + 1)
+	p := QuotaPools(m.cfg)
 	if strings.HasPrefix(id, WorkerPrefix) {
-		first = workerPool + 1
+		return p[1]
 	}
-	return quota.Pool{First: first, Size: PoolSize, Bytes: m.diskBudget(id), Inodes: m.cfg.MaxLayerInodes}
+	return p[0]
 }
 
 // inPool reports whether project p is of machine id's pool.

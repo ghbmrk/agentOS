@@ -42,42 +42,6 @@ func machineQuota(mode, stateDir string) (q vm.Quota, off bool, err error) {
 	return fs, false, nil
 }
 
-// runQuotaPool is agentosd -quota-pool: the step the unit runs before the
-// broker, with the broker's own flags and full privileges (ExecStartPre=+,
-// RES-4). With -disk-quota on it sets, on stateDir's file system, the
-// limits of every quota project the broker's machines may be given
-// (quotaPools), and nothing else. The broker never sets a limit: it
-// refuses to start a machine whose project's limit is not its pool's
-// budget.
-func runQuotaPool(mode, stateDir string, machineDiskMB, workerLayerMB int64) error {
-	if err := checkDiskQuotaFlag(mode); err != nil || mode == "off" {
-		return err
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return err
-	}
-	fs, err := openPools(stateDir)
-	if err != nil {
-		return err
-	}
-	for _, p := range quotaPools(machineDiskMB, workerLayerMB) {
-		if err := fs.SetPool(p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// quotaPools is the pools machines get under -machine-disk-mb and
-// -worker-layer-mb, as the broker's vm.Config has them.
-func quotaPools(machineDiskMB, workerLayerMB int64) []quota.Pool {
-	return vm.QuotaPools(vm.Config{MachineDiskBytes: machineDiskMB << 20, WorkerLayerBytes: workerLayerBytes(workerLayerMB)})
-}
-
-// openPools is quota.Open; a variable so a test without project quotas
-// reads what the pre-step sets.
-var openPools = func(dir string) (interface{ SetPool(quota.Pool) error }, error) { return quota.Open(dir) }
-
 // machineDisk is how agent machines get their disk quotas: q and off go
 // to vm.Config, and err, when set, keeps every machine off.
 type machineDisk struct {
