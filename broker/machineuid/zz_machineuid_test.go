@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/ghbmrk/agentos/broker/machineuid"
@@ -155,5 +158,48 @@ func TestOnlyTheMachineUIDConnects(t *testing.T) {
 	}
 	if err := connectAs(sock, 0); err != nil {
 		t.Fatalf("root: %v", err)
+	}
+}
+
+// unmappedChild names the directory the namespaced child grants.
+const unmappedChild = "MACHINEUID_TEST_UNMAPPED_DIR"
+
+// In a user namespace that maps only this process's own uid, the machine
+// uid has no id there: Chmod sets the mode alone, adds no ACL, and does not
+// fail. The canary harness runs the broker's tests in such a namespace.
+func TestChmodWhereTheMachineUIDIsUnmappedSetsTheModeAlone(t *testing.T) {
+	if dir := os.Getenv(unmappedChild); dir != "" {
+		if err := machineuid.Chmod(dir, 0o710, machineuid.Read); err != nil {
+			fmt.Println("chmod:", err)
+		}
+		return
+	}
+	dir := filepath.Join(t.TempDir(), "d")
+	if err := os.Mkdir(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestChmodWhereTheMachineUIDIsUnmappedSetsTheModeAlone$")
+	cmd.Env = append(os.Environ(), unmappedChild+"="+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("no user namespace here: %v %s", err, out)
+	}
+	if strings.Contains(string(out), "chmod:") {
+		t.Fatalf("Chmod in the namespace: %s", out)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o710 {
+		t.Fatalf("mode %#o, want 0710", fi.Mode().Perm())
+	}
+	if _, _, err := granted(dir); err == nil {
+		t.Fatal("an ACL was set for an unmapped uid")
 	}
 }
