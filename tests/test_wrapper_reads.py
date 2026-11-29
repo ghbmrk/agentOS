@@ -241,6 +241,30 @@ __asm__(
 __attribute__((noinline,noipa)) void fix_put(const char **p, const char *n) { *p = n; }
 void *fix_lookup(void *h, const char *n) { const char *s = "fix_one"; fix_put(&s, n); return dlsym(h, s); }
 """, "fix_lookup: "),
+    # Security on the re-plan: a call or loop into the fixed block, and a jump into another function's middle.
+    "a call into the fixed block": (r"""
+#include <dlfcn.h>
+__asm__(
+".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
+"  sub $8,%rsp\n  call .Lmid\n  add $8,%rsp\n  ret\n"
+"  lea .Ls1(%rip),%rsi\n.Lmid:\n  jmp dlsym@PLT\n.size fix_lookup,.-fix_lookup\n"
+".section .rodata\n.Ls1: .string \"fix_one\"\n.text\n");
+""", "fix_lookup: "),
+    "a jump into another function's middle": (r"""
+#include <dlfcn.h>
+__asm__(
+".text\n.type helper,@function\nhelper:\n  nop\n.Lin:\n  jmp dlsym@PLT\n.size helper,.-helper\n"
+".globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_func:\n  jmp helper\n.size DSO_bind_func,.-DSO_bind_func\n"
+".globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jmp .Lin\n.size fix_lookup,.-fix_lookup\n");
+""", "helper: "),
+    "a loop into the fixed block": (r"""
+#include <dlfcn.h>
+__asm__(
+".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
+"  mov $1,%ecx\n  loop .Lskip\n  lea .Ls1(%rip),%rsi\n.Lmid:\n  jmp dlsym@PLT\n.Lskip:\n  mov $1,%ecx\n  loop .Lmid\n  ret\n"
+".size fix_lookup,.-fix_lookup\n"
+".section .rodata\n.Ls1: .string \"fix_one\"\n.text\n");
+""", "fix_lookup: "),
     # Security delta 1: a jump-table entry outside the function, and a slot aliased across %rsp and %rbp.
     "a jump-table entry outside the function": (r"""
 #include <dlfcn.h>

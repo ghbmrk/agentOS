@@ -24,12 +24,13 @@ names and extents from the debug file's symbol table), trusts one shape and noth
      holder is listed open, reached by "(address)".
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
      or a mov of a RELRO pointer to one, writes %rsi in the call's basic block, and the instructions
-     between name no form of %rsi, write it implicitly (string instructions), branch or call; and the
+     between name no form of %rsi, write it implicitly (string instructions), branch or call, and no
+     direct transfer of any kind (jump, call, loop) lands after the load; and the
      function holds no indirect jump (which could land between them). Every other call is open: a
      caller's argument, a table, a stack slot, a loop, a switch. The read models no stack, memory or
      control flow beyond that, so nothing it models can be wrong in a way that passes.
   3. The exports reaching a function are the first exports met walking back over direct calls and tail
-     jumps; a function on that walk whose address is taken (lea, or a relocation in a table) adds
+     jumps, a transfer into another function's interior counting as a call of it; a function on that walk whose address is taken (lea, or a relocation in a table) adds
      "(pointer)", since its callers through the pointer are not read.
 
 The listing, one block per pinned file, sorted, with no addresses so that only a change of what the
@@ -132,7 +133,7 @@ def parse_insn(addr, text):
     ref = int(comment.split()[0], 16) if comment.strip() and re.match(r"^[0-9a-f]+$", comment.split()[0]) else None
     target = None
     m = re.match(r"^([0-9a-f]+) <", rest)
-    if m and (mnem.startswith("j") or mnem.startswith("call")):
+    if m:  # objdump spells a direct branch, call, loop or xbegin target as "HEX <label>"
         target, rest = int(m.group(1), 16), ""
     return Insn(addr, mnem, split_ops(rest) if rest else [], ref, target)
 
@@ -209,7 +210,7 @@ class Library:
         self.jumpers = collections.defaultdict(list)  # address -> indexes of jumps to it
         self.indirect = set()  # starts of functions holding an indirect jump (not a tail call through a GOT slot)
         for n, i in enumerate(self.insns):
-            if i.target is not None and i.mnem.startswith("j"):
+            if i.target is not None:  # any direct transfer: jcc, jmp, call, loop, jrcxz, xbegin
                 self.jumpers[i.target].append(n)
             if i.mnem.startswith("jmp") and i.ops and i.ops[0].startswith("*") and i.target is None \
                     and not (i.ref is not None and i.ref in self.relocs):
@@ -316,6 +317,10 @@ class Reader:
                 elif c and c[0] == "func" and c[1] != f:
                     self.callers[c[1]].add(f)
                     continue
+            if i.target is not None:
+                g = L.func_at(i.target)  # a transfer into another function's interior calls it too
+                if g is not None and g != f:
+                    self.callers[g].add(f)
             if i.ref is not None and not through:
                 tgt = i.ref if i.ref in L.funcs else (L.object_of(i.ref) or (None,))[0]
                 if tgt is not None and tgt != f:
