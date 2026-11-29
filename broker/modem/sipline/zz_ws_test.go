@@ -1,6 +1,6 @@
 package sipline_test
 
-// REQ: ADP-12
+// REQ: CLK-8
 // Row: VULN-gobwas-ws-r2 (#6650).
 
 import (
