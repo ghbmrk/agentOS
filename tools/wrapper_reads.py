@@ -17,8 +17,7 @@ library's bytes and its debug symbols, so a new pin's reading is a diff of tools
   missing, or holds another build ID, is an error.
 
 The read, per library (objdump and readelf from binutils; all addresses from the library itself, function
-names and extents from the debug file's symbol table), trusts one shape and nothing else (#6877), for any
-bytes a changed upstream binary may hold, not only a compiler's output:
+names and extents from the debug file's symbol table), trusts one shape and nothing else (#6877):
   1. Every call site is listed, in the function holding it, or as "(code@ADDR)" for code outside the PLT
      under no function symbol (always open). A call site is a call or jmp to dlsym's or dlvsym's PLT stub,
      or through its GOT slot. Any other reference to a sink's stub or slot (a lea or load in code, a data
@@ -30,9 +29,14 @@ bytes a changed upstream binary may hold, not only a compiler's output:
      or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
      rebound by the loader to another definition), writes %rsi in the call's basic block; the
      instructions between name no form of %rsi, write it implicitly (string instructions), branch,
-     call or fail to decode ("(bad)"); no direct transfer of any kind lands after the load; and the function holds no indirect jump.
+     call, name a direct target, or are other than one plain mnemonic the parser knows ("(bad)", a REX or
+     other prefix word on its own line); no direct transfer of any kind lands after the load; and the function holds no indirect jump.
   3. Every other call is open, and passes only with a hand line tied to its pin. The read walks no
      callers and trusts no export: who enters a function, and how, is the hand read's to answer.
+Scope (#6872, step back 7260481457): the read is sound for the toolchain's output of the pinned,
+digest-checked build. Bytes built by hand or hostile are out of scope, since a hostile pinned library
+already runs its own code in the process. Any shape the read does not recognise fails closed: it opens a
+call or fails the read, so out-of-scope bytes can cause only a false red.
 
 The listing, one block per pinned file, sorted, with no addresses (but "(code@ADDR)") so that only a
 change of what the library does changes it:
@@ -90,6 +94,11 @@ for _n in range(8, 16):
 
 PREFIXES = {"notrack", "bnd", "lock", "rep", "repz", "repnz", "repe", "repne", "data16", "addr32", "cs", "ds", "es", "fs",
             "gs", "ss", "xacquire", "xrelease"}  # addr32: ld relaxes a call through a GOTPCRELX slot to "addr32 call"
+# A REX byte the instruction does not use, which objdump prints as a word of its own ("rex.W call ...").
+REX = re.compile(r"^rex(\.[WRXB]+)?$")
+# The one form of mnemonic the fixed shape walks past: anything else ("(bad)", a lone prefix or REX word,
+# "{rex2 ...}") ends it.
+PLAIN = re.compile(r"^[a-z][a-z0-9]*$")
 # Instructions that write %rsi without naming it: the string instructions.
 IMPLICIT_ARG = re.compile(r"^(movs|lods|cmps|scas|outs|stos|ins)[bwlqd]?$")
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(.*)$")
@@ -127,7 +136,7 @@ def parse_insn(addr, text):
     TARGET the address a direct call or jump goes to."""
     text, _, comment = text.partition("#")
     words = text.split(None, 1)
-    while words and words[0] in PREFIXES and len(words) > 1:
+    while words and (words[0] in PREFIXES or REX.match(words[0])) and len(words) > 1:
         words = words[1].split(None, 1)
     if not words:
         return Insn(addr, "", [], None, None)
@@ -350,7 +359,8 @@ class Reader:
         """The name the call at instruction N is given in %rsi, when it is in the one shape read as fixed: a
         rip-relative lea of a read-only string, or a load into %rsi of a RELRO pointer to one that only a
         RELATIVE relocation (no symbol, so the loader cannot rebind it) fills, in the call's basic block, with only
-        instructions between that name no form of %rsi and neither branch nor call nor write it implicitly; in a
+        instructions between that name no form of %rsi, neither branch nor call nor write it implicitly, name no direct
+        target, and are each one plain mnemonic the parser knows (PLAIN, no prefix or REX word left); in a
         function holding no indirect jump. Else None."""
         L, f, reg = self.lib, self.lib.func_at(self.lib.insns[n].addr), "rsi"
         if f is None or f in L.indirect:
@@ -366,7 +376,8 @@ class Reader:
                         and i.ref not in L.kinds:  # a RELATIVE slot: a symbol's GOT or data slot may be rebound
                     return L.string(L.relocs[i.ref][1])
                 return None
-            if i.mnem.startswith(("call", "j", "ret", "loop", "xbegin", "(bad)")) or IMPLICIT_ARG.match(i.mnem) \
+            if i.target is not None or not PLAIN.match(i.mnem) or i.mnem in PREFIXES or REX.match(i.mnem) \
+                    or i.mnem.startswith(("call", "j", "ret", "loop", "xbegin")) or IMPLICIT_ARG.match(i.mnem) \
                     or any(REG.get(r) == reg for r in re.findall(r"%(\w+)", " ".join(i.ops))):
                 return None
         return None

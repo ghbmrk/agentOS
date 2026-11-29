@@ -447,6 +447,11 @@ __asm__(".text\n.byte 0x48,0xb8\n.type fix_open,@function\nfix_open:\n  lea .Ls(
             "a writable string": ("lea fix_buf(%rip),%rsi\n  jmp dlsym@PLT", False),
             "fixed, through the GOT slot": ("lea .Ls(%rip),%rsi\n  jmp *dlsym@GOTPCREL(%rip)", True),
             "an undecodable byte between": ("lea .Ls(%rip),%rsi\n  .byte 0x06\n  jmp dlsym@PLT", False),
+            # Security 7260653225 and L3 7260660355 on c0d0dade: a call behind a REX byte objdump prints as a word.
+            "a rex call between": ("lea .Ls(%rip),%rsi\n  .byte 0x48\n  call fix_put\n  jmp dlsym@PLT", False),
+            "a TLS-GD-style call between": ("lea .Ls(%rip),%rsi\n  .byte 0x66,0x66,0x48\n  call fix_put\n  jmp dlsym@PLT",
+                                            False),
+            "a lone REX word between": ("lea .Ls(%rip),%rsi\n  .byte 0x48,0x66\n  mov %edx,%eax\n  jmp dlsym@PLT", False),
         }
         for case, (body, fixed) in shapes.items():
             src = ("#include <dlfcn.h>\n__attribute__((used)) static char fix_buf[8] = \"fix_rw\";\nvoid fix_put(void) {}\n__asm__(\".text\\n.globl fix_lookup\\n"
@@ -487,6 +492,9 @@ class ParseTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(wr.parse_insn(0x10, text).target, 0x1130)
         self.assertEqual(wr.parse_insn(0x10, "addr32 call 1130 <dlsym@plt>").mnem, "call")
+        for text in ("rex.W call *%rax", "data16 data16 rex.W call 1130 <x>", "rex call 1130 <x>"):
+            with self.subTest(text=text):
+                self.assertEqual(wr.parse_insn(0x10, text).mnem, "call")
 
 
 class CheckTest(unittest.TestCase):
