@@ -374,6 +374,23 @@ __asm__(".text\n.globl DSO_bind_func\n.type DSO_bind_func,@function\nDSO_bind_fu
         r" push %rsi\n call fix_helper\n pop %rsi\n.size fix_lookup,.-fix_lookup\n", BIND,
         r".type fix_helper,@function\nfix_helper:\n ret\n.size fix_helper,.-fix_helper\n"),
      "reached by (entry) DSO_bind_func"),
+    # #6872 scope (compiler output of the pinned build; anything else fails closed): each exemption holds only in
+    # its own shape. The linker relaxes a call through a GOTPCRELX slot to "addr32 call", which is a call.
+    "a relaxed addr32 call to a LOOKUP_FUNCS export": (r"""
+#include <dlfcn.h>
+__attribute__((noinline, visibility("protected"))) void *DSO_bind_func(void *h, const char *n) { void *p = dlsym(h, n); __asm__("":::"memory"); return p; }
+__asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n sub $8,%rsp\n"
+ " call *DSO_bind_func@GOTPCREL(%rip)\n add $8,%rsp\n ret\n.size fix_lookup,.-fix_lookup\n");
+""", "fix_lookup: " + NOT_FIXED),
+    # The combined lens on f9540729: padding a transfer reaches is code, and a noreturn name the library defines
+    # itself may return.
+    "a jmp into padding before an export (combined)": (FALL % (
+        r" mov %rdx,%rsi\n jmp .Lpad\n.size fix_lookup,.-fix_lookup\n.Lpad:\n nop\n", BIND, ""), "reached by (entry) DSO_bind_func"),
+    "a jcc into padding before an export (combined)": (FALL % (
+        r" mov %rdx,%rsi\n jne .Lpad\n ret\n.size fix_lookup,.-fix_lookup\n.Lpad:\n nop\n", BIND, ""), "reached by (entry) DSO_bind_func"),
+    "a call to the library's own untyped abort (combined)": (FALL % (
+        r" mov %rdx,%rsi\n call abort@PLT\n.size fix_lookup,.-fix_lookup\n", BIND, r".globl abort\nabort:\n ret\n"),
+     "reached by (entry) DSO_bind_func"),
 }
 
 
@@ -413,6 +430,15 @@ __asm__(".text\n.globl fix_open\n.type fix_open,@function\nfix_open:\n  sub $8,%
                 got = wr.read(d, a)[0]
                 self.assertIn("  reached DSO_bind_func", got)
                 self.assertEqual(wr.check(a, "\n".join(got) + "\n"), [])
+
+    def test_a_form_the_read_does_not_know_fails(self):
+        # Default deny: a direct target behind a prefix the parser does not know fails the read, and an
+        # instruction objdump could not decode breaks the fixed shape.
+        with self.assertRaises(SystemExit):
+            wr.parse_insn(0x10, "rex.W call 1130 <DSO_bind_func>")
+        self.assertEqual(wr.parse_insn(0x10, "addr32 call 1130 <DSO_bind_func>")[1:], ("call", [], None, 0x1130))
+        self.assertTrue(wr.undecoded(wr.parse_insn(0x10, "(bad)")))
+        self.assertFalse(wr.undecoded(wr.parse_insn(0x10, "cs nopw 0x0(%rax,%rax,1)")))
 
     def test_the_fixed_shape_is_strict(self):
         # Mutation controls on the one shape: a fixed name passes, and each break of the shape is open.
