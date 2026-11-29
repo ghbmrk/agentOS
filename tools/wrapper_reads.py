@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The dlsym reads of image/import_sweep.allow's [wrapper] libraries, as a listing a pin bump diffs (#6872).
 
-    tools/wrapper_reads.py read ROOT [--allow FILE]   print the listing of the [wrapper] files under ROOT
+    tools/wrapper_reads.py read ROOT [--allow FILE] [--listing FILE]   read the [wrapper] files under ROOT into the
+                                                    listing in place (other pins' blocks kept)
     tools/wrapper_reads.py check [--allow FILE] [--listing FILE]   hold the committed listing to the pins
 
 A [wrapper] entry exempts a library that imports dlsym or dlvsym from counting as a lookup, because its
@@ -18,12 +19,19 @@ library's bytes and its debug symbols, so a new pin's reading is a diff of tools
 The read, per library (objdump and readelf from binutils; all addresses from the library itself, function
 names and extents from the debug file's symbol table):
   1. dlsym's and dlvsym's PLT stubs and GOT slots, from the relocations; every call or tail jump to one,
-     direct or through the slot, is a call site, in the function holding it.
+     direct or through the slot, is a call site, in the function holding it. Any other reference to a
+     sink (a lea or load of its stub or slot, a data relocation naming it) takes its address, and the
+     holder is listed as such: the read does not follow where that address goes.
   2. Each site's name argument (%rsi) is traced back over the control flow graph: through register
      moves, stack slots, loads and lea. It ends at a string in read-only data (a fixed name), a table in
      read-only or RELRO data (the strings its relocations point to), an argument of the function at its
-     entry, or a value it cannot follow (a call's result, a writable object, an indirect jump's target),
-     which is listed with why.
+     entry, or a value it cannot follow (a call's result, a writable object), which is listed with why.
+     Every rule is a fixed shape, and anything outside one ends open: a jump through gcc's PIC jump
+     table adds each table entry landing in the function as a predecessor (more entries only add
+     paths), and a function holding any other indirect jump is open throughout, as every instruction in
+     it may be a target. A stack slot is written by a store spelled as it or overlapping its 8 bytes,
+     and in a function that puts a frame address in a register (lea off %rsp or %rbp, or a copy of
+     either; a callee or a store may then write any slot) every slot is open.
   3. An argument is followed to each direct caller of its function, and an exported function's argument
      is a name the export forwards. A function whose address is taken (lea, or a relocation in a table)
      is also called through a pointer, which is not followed: that is listed.
@@ -53,8 +61,10 @@ address is taken can be called through any indirect call, and without knowing wh
 every method call that passes a caller's argument is a candidate (1,722 exports of libcrypto 3.5.9 at
 the pointer's slot offsets). So such a function fails the check, closed, until its block holds a hand
 line naming every export that forwards a caller's name through the pointer, each in LOOKUP_FUNCS, and
-the issue of that read. `read` never writes one: it carries a block's hand lines over from the
-committed listing only while the block's pin is unchanged, so new bytes are read by hand again.
+the issue of that read. A sink whose address is taken fails the same way. `read` never writes a hand
+line: it updates the listing in place, replacing the block of each pin it read, keeping the blocks of
+pins not under ROOT and the hand lines of a block whose pin is unchanged, so new bytes are read by hand
+again.
 x86-64 code only. Standard library, readelf and
 objdump only. Exit 0 on success, 1 on a failed check, 2 on bad input.
 """
@@ -180,7 +190,7 @@ class Library:
             if len(t) >= 8 and t[0].endswith(":") and t[3] in ("FUNC", "IFUNC") and t[6] != "UND" \
                     and t[4] in ("GLOBAL", "WEAK") and t[5] in ("DEFAULT", "PROTECTED"):
                 self.exports[int(t[1], 16)].add(t[7].split("@")[0])
-        self.relocs = {}  # slot address -> ("addr", target) | ("sym", name)
+        self.relocs, self.kinds = {}, {}  # slot address -> ("addr", target) | ("sym", name); -> relocation type
         for l in tool("readelf", "-W", "-r", str(path)).splitlines():
             t = l.split()
             if len(t) < 3 or not t[2].startswith("R_X86_64_") or not re.match(r"^[0-9a-f]+$", t[0]):
@@ -192,6 +202,7 @@ class Library:
                 value, name = int(t[3], 16), t[4].split("@")[0]
                 add = int(t[6], 16) if len(t) >= 7 and t[5] == "+" else 0
                 self.relocs[off] = ("addr", value + add) if value else ("sym", name)
+                self.kinds[off] = kind
         self.funcs, self.objects = {}, []  # start -> (name, end); [(start, end, name)]
         names = collections.defaultdict(set)
         for l in tool("readelf", "-W", "-s", str(debug)).splitlines():
@@ -227,9 +238,52 @@ class Library:
                 self.insns.append(parse_insn(int(m.group(1), 16), m.group(2)))
         self.at = {i.addr: n for n, i in enumerate(self.insns)}
         self.jumpers = collections.defaultdict(list)  # address -> indexes of jumps to it
+        self.blind = set()  # starts of functions holding an indirect jump whose targets are not read
         for n, i in enumerate(self.insns):
             if i.target is not None and i.mnem.startswith("j"):
                 self.jumpers[i.target].append(n)
+        for n, i in enumerate(self.insns):
+            if i.mnem.startswith("jmp") and i.ops and i.ops[0].startswith("*") and i.target is None:
+                if i.ref is not None and i.ref in self.relocs:
+                    continue  # a tail call through a GOT slot: it leaves the function
+                f = self.func_at(i.addr)
+                targets = self.jump_table(n, f)
+                if targets is None:
+                    if f is not None:
+                        self.blind.add(f)
+                    continue
+                for t in targets:
+                    self.jumpers[t].append(n)
+
+    def jump_table(self, n, f):
+        """The targets of the indirect jump at index N in function F when it is gcc's PIC jump table (lea TABLE;
+        movslq (TABLE,IDX,4); add TABLE; jmp), read entry by entry while each lands in F; else None. Reading too
+        many entries only adds predecessors, so the read stays a superset of the switch's cases."""
+        if f is None or n < 3:
+            return None
+        jmp, add, load, lea = self.insns[n], self.insns[n - 1], self.insns[n - 2], self.insns[n - 3]
+        r = reg_of(jmp.ops[0][1:])
+        if not (add.mnem.startswith("add") and len(add.ops) == 2 and reg_of(add.ops[1]) == r
+                and load.mnem == "movslq" and len(load.ops) == 2 and reg_of(load.ops[1]) == r
+                and lea.mnem.startswith("lea") and lea.ref is not None and len(lea.ops) == 2):
+            return None
+        tbl = reg_of(lea.ops[1])
+        m = MEM.match(load.ops[0])
+        if not m or m.group(1) or reg_of(m.group(2) or "") != tbl or m.group(4) != "4" or reg_of(add.ops[0]) != tbl:
+            return None
+        s = self.section_of(lea.ref)
+        if not s or s[5] or "W" in s[4]:
+            return None
+        out, end = [], self.funcs[f][1]
+        for k in range(4096):
+            off = s[3] + lea.ref - s[1] + 4 * k
+            if off + 4 > s[3] + s[2]:
+                break
+            t = lea.ref + int.from_bytes(self.data[off:off + 4], "little", signed=True)
+            if not f <= t < end or t not in self.at:
+                break
+            out.append(t)
+        return out or None
 
     def func_at(self, addr):
         """The start of the function holding ADDR, or None."""
@@ -306,9 +360,25 @@ class Reader:
         self.callers = collections.defaultdict(set)  # function start -> {(insn index, caller start)}
         self.takers = collections.defaultdict(set)  # function or object start -> {holder: start or "(section)"}
         self.sites = []  # (insn index, function start, sink)
+        self.taken = set()  # (holder: function or object start, or "(section)"; sink): dlsym's address taken
+        self.frame_taken = set()  # starts of functions passing a frame address on
         L = lib
+        slots = {off: v[1] for off, v in L.relocs.items() if v[0] == "sym" and v[1] in SINKS}
+        stubs = {a: n for a, n in L.plt.items() if n in SINKS}
+        for off, sink in slots.items():
+            if L.kinds.get(off) not in ("JUMP_SLOT", "GLOB_DAT"):  # a data relocation naming it: stored
+                o = L.object_of(off)
+                self.taken.add((o[0] if o else "(%s)" % (L.section_of(off) or ("data",))[0], sink))
         for n, i in enumerate(L.insns):
             f = L.func_at(i.addr)
+            if f is not None:
+                through = i.mnem.startswith(("call", "jmp")) and i.ops and i.ops[0].startswith("*")
+                if (i.ref in slots and not through) or (i.ref in stubs and not through):
+                    self.taken.add((f, slots.get(i.ref) or stubs[i.ref]))
+                if i.target in stubs and not i.mnem.startswith(("call", "jmp")):
+                    self.taken.add((f, stubs[i.target]))
+                if frame_address(i):
+                    self.frame_taken.add(f)
             if i.mnem.startswith(("call", "jmp")):
                 c = L.callee(i)
                 if c and c[0] == "sink" and f is not None:
@@ -383,6 +453,9 @@ class Reader:
                 continue
             seen.add((m, loc))
             f = self.lib.func_at(self.lib.insns[m].addr)
+            if f in self.lib.blind:
+                out.add(("open", f, "an indirect jump whose targets the read cannot place"))
+                continue
             if self.is_entry(m):
                 if loc in ARGS:
                     out.add(("param", f, ARGS.index(loc) + 1))
@@ -410,6 +483,8 @@ class Reader:
         m = i.mnem
         if isinstance(loc, tuple):  # a stack slot: written by a store to its text, lost if its base moves
             _, base, text = loc
+            if i.ops and i.ops[-1] != text and overlaps(i.ops[-1], base, text) and not NO_WRITE.match(m):
+                return lambda guard: {("open", f, "%s %s over %s" % (m, i.ops[-1], text))}
             if i.ops and i.ops[-1] == text and not NO_WRITE.match(m):
                 if m.startswith("mov") and reg_of(i.ops[0]):
                     r = reg_of(i.ops[0])
@@ -465,6 +540,8 @@ class Reader:
         if base == "rip":
             return self.load(f, i.ref, exact=True)
         if base in ("rsp", "rbp") and not idx:
+            if f in self.frame_taken:
+                return {("open", f, "a stack slot of a function that passes a frame address on")}
             return self.before(p, ("slot", base, op), guard)
         if base is None:
             return {("open", f, "operand %s" % op)}
@@ -560,10 +637,13 @@ class Reader:
         L, calls = self.lib, collections.defaultdict(set)
         for n, f, sink in self.sites:
             calls[(L.name(f) if f is not None else "?", f, sink)] |= self.origins(n, NAME_ARG)
+        for holder, sink in self.taken:
+            calls[(describe(L, holder) if not isinstance(holder, str) else holder, holder, sink)].add(
+                ("open", holder, TAKEN % sink))
         lines = []
         for (fname, f, sink), leaves in sorted(calls.items(), key=lambda kv: (kv[0][0], kv[0][2])):
             lines.append("call %s %s" % (fname, sink))
-            lines.append("  reached " + (" ".join(sorted(self.reached(f))) if f is not None else "?"))
+            lines.append("  reached " + (" ".join(sorted(self.reached(f))) or "-"))
             rendered = set()
             tabled_names = {n for o in leaves if o[0] == "table" for n in self.table_strings(o[1])}
             for o in leaves:
@@ -577,8 +657,8 @@ class Reader:
                 elif o[0] == "forward":
                     rendered.add(("  forward %s arg %d" % (o[1], o[2]),))
                 else:
-                    who = L.name(o[1]) if o[1] is not None else fname
-                    reach = sorted(self.reached(o[1] if o[1] is not None else f)) if (o[1] or f) is not None else []
+                    who = describe(L, o[1]) if o[1] is not None and not isinstance(o[1], str) else fname
+                    reach = sorted(self.reached(o[1] if o[1] is not None else f))
                     rendered.add(("  open %s: %s" % (who, o[2]), "    reached " + (" ".join(reach) or "-")))
             for r in sorted(rendered):
                 lines.extend(r)
@@ -589,6 +669,30 @@ class Reader:
         o = L.object_of(start)
         return [L.string(v) for off, (k, v) in L.relocs.items() if k == "addr" and o[0] <= off < o[1]
                 and L.string(v) is not None]
+
+
+def frame_address(i):
+    """True when instruction I puts an address in the frame where code can pass it on (lea off %rsp or %rbp, or a
+    copy of either), not the prologue's `mov %rsp,%rbp` or an epilogue's restore of %rsp."""
+    if not i.ops or len(i.ops) != 2:
+        return False
+    dst = reg_of(i.ops[1])
+    if i.mnem.startswith("lea"):
+        m = MEM.match(i.ops[0])
+        return bool(m) and reg_of(m.group(2) or "") in ("rsp", "rbp") and dst not in ("rsp", "rbp")
+    if i.mnem.startswith("mov") and reg_of(i.ops[0]) in ("rsp", "rbp") and i.ops[0] in ("%rsp", "%rbp"):
+        return not (i.ops[0] == "%rsp" and dst in ("rbp", "rsp")) and not (i.ops[0] == "%rbp" and dst == "rsp")
+    return False
+
+
+def overlaps(op, base, text):
+    """True when memory operand OP may write bytes of the 8-byte stack slot TEXT off BASE."""
+    a, b = MEM.match(op), MEM.match(text)
+    if not a or not b or reg_of(a.group(2) or "") != base:
+        return False
+    if a.group(3):
+        return True  # indexed off the frame: any slot
+    return abs(int(a.group(1) or "0", 0) - int(b.group(1) or "0", 0)) < 8
 
 
 def padding(insn):
@@ -628,6 +732,7 @@ def build_id(path):
 
 HAND = re.compile(r"^hand (\S+) forwards (none|\S+(?: \S+)*) \(#\d+\)$")
 POINTER = "called through a pointer"
+TAKEN = "the address of %s is taken"
 
 
 def read(root, allow, kept=""):
@@ -665,6 +770,25 @@ def read_listing(path):
     return text
 
 
+def update(root, allow, path):
+    """Read the [wrapper] files under ROOT into the listing at PATH in place: a block read replaces its pin's
+    block, a pin not under ROOT keeps its block, and a block for no pin is dropped. Returns the pins read."""
+    path = pathlib.Path(path)
+    kept = read_listing(path) if path.is_file() else ""
+    lines, found = read(root, allow, kept)
+    new, old = blocks("\n".join(lines)), blocks(kept)
+    pins = {(e.glob, h) for e in sweep.read_allow(allow)[3] for h in e.sha256}
+    out = []
+    for key in sorted(pins & (set(new) | set(old))):
+        out += ["[%s sha256=%s]" % key] + (new[key] if key in new else old[key]) + [""]
+    for g, h in sorted(set(old) - pins):
+        print("wrapper reads: dropped the block of %s sha256=%s, no [wrapper] pin" % (g, h), file=sys.stderr)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(out) + ("\n" if out else ""))
+    tmp.replace(path)
+    return found
+
+
 def blocks(text, path="listing"):
     """{(glob, sha256): [lines]} of a listing, or exits naming a malformed line. Lines end at "\n" only, and a
     character outside printable ASCII is refused, so no line holds a break an editor or a diff hides."""
@@ -695,7 +819,11 @@ def check(allow, listing_text):
     for (g, h), lines in sorted(got.items()):
         if not any(l.startswith("call ") for l in lines):
             errs.append("%s: its block lists no dlsym or dlvsym call" % g)
-        pointer = {l.split()[1][:-1] for l in lines if l.startswith("  open ") and l.endswith(": " + POINTER)}
+        pointer = {}  # function -> why the read stops there
+        for l in lines:
+            m = re.match(r"^  open (\S+): (%s|%s)$" % (re.escape(POINTER), TAKEN % "dlv?sym"), l)
+            if m:
+                pointer[m.group(1)] = m.group(2)
         hand = {}
         for l in lines:
             if l.startswith("hand"):
@@ -704,11 +832,13 @@ def check(allow, listing_text):
                     errs.append("%s: %s is not %s" % (g, l, HAND_FORMAT))
                     continue
                 hand[m.group(1)] = m.group(2).split()
-        for f in sorted(pointer - set(hand)):
-            errs.append("%s: %s is %s, which the read does not follow: read the indirect calls that can reach it "
-                        "by hand, then add a line %s" % (g, f, POINTER, HAND_FORMAT))
-        for f in sorted(set(hand) - pointer):
-            errs.append("%s: hand %s names no function the block lists as %s: drop it" % (g, f, POINTER))
+        for f in sorted(set(pointer) - set(hand)):
+            errs.append('%s: %s: %s, which the read does not follow: read by hand what can reach it, then add the '
+                        'line "hand %s forwards EXPORT ... (#ISSUE)" or "hand %s forwards none (#ISSUE)"'
+                        % (g, f, pointer[f], f, f))
+        for f in sorted(set(hand) - set(pointer)):
+            errs.append("%s: hand %s names no function the block lists as %s or with %s: drop it"
+                        % (g, f, POINTER, TAKEN % "dlsym"))
         for f, es in sorted(hand.items()):
             for e in es:
                 if e != "none" and e not in sweep.LOOKUP_FUNCS:
@@ -719,7 +849,7 @@ def check(allow, listing_text):
             if t[0] == "forward" and t[1] not in sweep.LOOKUP_FUNCS:
                 errs.append("%s: %s forwards a caller's name and is not in LOOKUP_FUNCS" % (g, t[1]))
             if t[0] == "open":
-                is_open = not l.endswith(": " + POINTER)  # judged by its hand line instead
+                is_open = not re.search(r": (%s|%s)$" % (re.escape(POINTER), TAKEN % "dlv?sym"), l)  # judged by hand
             elif t[0] == "reached" and is_open:
                 is_open = False
                 for e in (t[1:] if t[1:] != ["-"] else []):
@@ -737,13 +867,15 @@ def main(argv=None):
     r = sub.add_parser("read")
     r.add_argument("root")
     r.add_argument("--allow", default=str(sweep.ALLOW))
+    r.add_argument("--listing", default=str(LISTING))
     c = sub.add_parser("check")
     c.add_argument("--allow", default=str(sweep.ALLOW))
     c.add_argument("--listing", default=str(LISTING))
     a = ap.parse_args(argv)
     if a.cmd == "read":
-        lines, _ = read(a.root, a.allow, read_listing(LISTING) if LISTING.is_file() else "")
-        sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+        found = update(a.root, a.allow, a.listing)
+        for g, h in sorted(found):
+            print("wrapper reads: read %s sha256=%s" % (g, h), file=sys.stderr)
         return 0
     errs = check(a.allow, read_listing(a.listing))
     for e in errs:

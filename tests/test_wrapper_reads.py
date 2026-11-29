@@ -167,7 +167,7 @@ class PointerTest(unittest.TestCase):
         self.assertIn("  open dl_bind: called through a pointer", self.read_old)
         errs = wr.check(self.allow_old, "\n".join(self.read_old) + "\n")
         self.assertEqual(len(errs), 1)
-        self.assertIn("dl_bind is called through a pointer, which the read does not follow", errs[0])
+        self.assertIn("dl_bind: called through a pointer, which the read does not follow", errs[0])
 
     def test_a_hand_line_of_lookup_exports_holds_and_is_carried_while_the_pin_holds(self):
         listed = "\n".join(self.read_old + [HAND]) + "\n"
@@ -179,11 +179,89 @@ class PointerTest(unittest.TestCase):
         new = wr.read(self.new, self.allow_new, kept)[0]
         self.assertNotIn(HAND, new)
         errs = wr.check(self.allow_new, "\n".join(new) + "\n")
-        self.assertTrue(any("dl_bind is called through a pointer" in e for e in errs), errs)
+        self.assertTrue(any("dl_bind: called through a pointer" in e for e in errs), errs)
         # Read by hand again, the new forwarder is named, and it is not in LOOKUP_FUNCS.
         errs = wr.check(self.allow_new, "\n".join(new + ["hand dl_bind forwards DSO_bind_func DSO_new_forwarder (#6877)"]))
         self.assertEqual(errs, ["%s: DSO_new_forwarder forwards a caller's name through dl_bind and is not in "
                                 "LOOKUP_FUNCS" % PLACE])
+
+
+# Security and the combined lens on #6877: shapes the read cannot follow, each with an export outside
+# LOOKUP_FUNCS handing its caller's name to dlsym. Each must fail the check, not pass.
+FALSE_PASSES = {
+    "a sink's address stored in a writable pointer": (r"""
+#include <dlfcn.h>
+void *(*volatile sym)(void *, const char *) = dlsym;
+void *fix_lookup(void *h, const char *n) { return sym(h, n); }
+void *fix_open(void *h) { return dlsym(h, "fix_init"); }
+""", "sym: the address of dlsym is taken"),
+    "a sink's address in a read-only table": (r"""
+#include <dlfcn.h>
+typedef void *(*bind_fn)(void *, const char *);
+static bind_fn const meth[] = { dlsym };
+const bind_fn *fix_meth(void) { return meth; }
+""", "meth: the address of dlsym is taken"),
+    "a sink's address loaded in code": (r"""
+#include <dlfcn.h>
+void *fix_lookup(void *h, const char *n) { void *(*volatile p)(void *, const char *) = dlsym; return p(h, n); }
+""", "fix_lookup: the address of dlsym is taken"),
+    "a jump-table target with a direct predecessor": (r"""
+#include <dlfcn.h>
+void *fix_open(void *h) { return dlsym(h, "fix_init"); }
+__asm__(
+".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
+"  mov %rsi,%r8\n  lea .Ls1(%rip),%rsi\n  cmp $1,%edx\n  ja .Lsink\n  mov %r8,%rsi\n"
+"  lea .Ltbl(%rip),%rax\n  movslq (%rax,%rdx,4),%rdx\n  add %rax,%rdx\n  jmp *%rdx\n"
+".Lc0:\n  lea .Ls2(%rip),%rsi\n.Lsink:\n  jmp dlsym@PLT\n.size fix_lookup,.-fix_lookup\n"
+".section .rodata\n.align 4\n.Ltbl:\n  .long .Lc0-.Ltbl\n  .long .Lsink-.Ltbl\n"
+".Ls1: .string \"fix_one\"\n.Ls2: .string \"fix_two\"\n.text\n");
+""", "fix_lookup forwards a caller's name and is not in LOOKUP_FUNCS"),
+    "an indirect jump the read cannot place": (r"""
+#include <dlfcn.h>
+__asm__(
+".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n"
+"  lea .Lx(%rip),%rax\n  test %edx,%edx\n  je .Lsink\n  lea .Ls1(%rip),%rsi\n  jmp *%rax\n"
+".Lx:\n  nop\n.Lsink:\n  jmp dlsym@PLT\n.size fix_lookup,.-fix_lookup\n"
+".section .rodata\n.Ls1: .string \"fix_one\"\n.text\n");
+""", "fix_lookup reaches a name the read cannot fix"),
+    "a stack slot written through its address": (r"""
+#include <dlfcn.h>
+__attribute__((noinline,noipa)) void fix_put(const char **p, const char *n) { *p = n; }
+void *fix_lookup(void *h, const char *n) { const char *s = "fix_one"; fix_put(&s, n); return dlsym(h, s); }
+""", "fix_lookup reaches a name the read cannot fix"),
+}
+
+
+@NEEDS_TOOLS
+class FalsePassTest(unittest.TestCase):
+    def test_each_shape_the_read_cannot_follow_fails(self):
+        for case, (src, err) in FALSE_PASSES.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                a = allow(pathlib.Path(d, "a.allow"), build(d, src))
+                errs = wr.check(a, "\n".join(wr.read(d, a)[0]) + "\n")
+                self.assertTrue(any(err in e for e in errs), errs)
+
+
+@NEEDS_TOOLS
+class UpdateTest(unittest.TestCase):
+    """The listing is updated in place: other pins' blocks and an unchanged pin's hand lines stay."""
+
+    def test_a_root_holding_one_library_keeps_the_others(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d)
+            sha = build(str(t / "root"), METHOD)
+            other = "[/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s]\ncall f dlsym\n  reached f\n  name \"x\"\n" % ("ef" * 32)
+            a = t / "a.allow"
+            a.write_text("[wrapper]\n%s sha256=%s\n/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s\n" % (PLACE, sha, "ef" * 32))
+            listing = t / "wrapper_reads.txt"
+            first = wr.read(str(t / "root"), a)[0]
+            listing.write_text("\n".join(first + [HAND, ""]) + other + "[/usr/lib/x86_64-linux-gnu/libgone.so.1 sha256=%s]\n"
+                               "call f dlsym\n  reached f\n  name \"x\"\n" % ("aa" * 32))
+            self.assertEqual(wr.update(str(t / "root"), a, listing), {(PLACE, sha)})
+            got = wr.blocks(listing.read_text())
+            self.assertEqual(set(got), {(PLACE, sha), ("/usr/lib/x86_64-linux-gnu/libother.so.1", "ef" * 32)})
+            self.assertIn(HAND, got[(PLACE, sha)])
+            self.assertEqual(wr.check(a, wr.read_listing(listing)), [])
 
 
 class CheckTest(unittest.TestCase):
@@ -215,10 +293,12 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(wr.check(self.allow, self.head + body + "hand g forwards none (#1)\n"), [])
         self.assertEqual(wr.check(self.allow, self.head + body + "hand g forwards DSO_bind_func\n"),
                          ["%s: hand g forwards DSO_bind_func is not %s" % (PLACE, wr.HAND_FORMAT),
-                          "%s: g is called through a pointer, which the read does not follow: read the indirect calls "
-                          "that can reach it by hand, then add a line %s" % (PLACE, wr.HAND_FORMAT)])
+                          '%s: g: called through a pointer, which the read does not follow: read by hand what can reach '
+                          'it, then add the line "hand g forwards EXPORT ... (#ISSUE)" or "hand g forwards none (#ISSUE)"'
+                          % PLACE])
         self.assertEqual(wr.check(self.allow, self.head + 'call f dlsym\n  reached f\n  name "x"\nhand g forwards none (#1)\n'),
-                         ["%s: hand g names no function the block lists as called through a pointer: drop it" % PLACE])
+                         ["%s: hand g names no function the block lists as called through a pointer or with the "
+                          "address of dlsym is taken: drop it" % PLACE])
 
     def test_a_block_with_no_call_fails(self):
         self.assertEqual(wr.check(self.allow, self.head), ["%s: its block lists no dlsym or dlvsym call" % PLACE])
