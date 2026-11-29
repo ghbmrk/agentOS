@@ -8,12 +8,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ghbmrk/agentos/broker/enforcer/alert"
 	"github.com/ghbmrk/agentos/broker/enforcer/ap"
+	"github.com/ghbmrk/agentos/broker/enforcer/ap/push"
 	"github.com/ghbmrk/agentos/broker/enforcer/page"
 	"github.com/ghbmrk/agentos/broker/enforcer/policy"
+	"github.com/ghbmrk/agentos/broker/enforcer/wire"
 )
 
 // handOverStep is the step a failed hand-over gives the owner (#6018).
@@ -173,5 +177,31 @@ func TestFreshAfter(t *testing.T) {
 	}
 	if got, _ := freshAfter(apState{}, ap.Keys{}, nil); got != nil {
 		t.Errorf("an empty set is %v, want nil, so the page's Fresh reads 0", got)
+	}
+}
+
+// failJournal is an alert journal that refuses every append.
+type failJournal struct{ memJournal }
+
+func (failJournal) Append([]byte) error { return errors.New("disk full") }
+
+// TestStallAlertRefusedIsLogged (#6017, P6): a stall whose alert the
+// journal refuses still reaches the log, with the alert's kind and the
+// refusal, so a stall with an unsaved alert is not silent there too.
+func TestStallAlertRefusedIsLogged(t *testing.T) {
+	var log []string
+	var mu sync.Mutex
+	n := bareAP(&log, &mu, nil)
+	var err error
+	if n.d.alerts, err = alert.New(alert.Config{Send: func(wire.Alert) error { return errNoCore }, Light: &fakeLight{}, Journal: &failJournal{}}); err != nil {
+		t.Fatal(err)
+	}
+	n.report(n.points[0], 1, push.Result{Abandoned: push.MaxAbandoned}, push.ErrStalled)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(log, func(l string) bool {
+		return strings.Contains(l, "access point ap0: APStalled alert: ") && strings.Contains(l, "disk full")
+	}) {
+		t.Fatalf("log %q lacks the refused alert", log)
 	}
 }

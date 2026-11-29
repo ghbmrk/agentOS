@@ -147,3 +147,12 @@ func TestNewDeviceCardsMarked(t *testing.T) {
 		t.Fatal("home still marks confirmed cards")
 	}
 }
+
+// TestWiFiEnteredNeedsAccessPoints (#6019): with no access point wired
+// the confirm is not drawn, whatever its mark.
+func TestWiFiEnteredNeedsAccessPoints(t *testing.T) {
+	g := newRig(t)
+	if code, res := g.tapState(g.a, ActWiFiEntered, "1"); code != http.StatusNotFound || res["error"] != errMalformed.Error() {
+		t.Fatalf("confirm with no access points: %d %v", code, res)
+	}
+}
