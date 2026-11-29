@@ -3344,16 +3344,17 @@ def bpf_filter_why(files, section="Service"):
     return "SystemCallFilter= lets bpf() through"
 
 
-def bpf_unprivileged_why(files):
-    """The first Exec line of FILES' [Service] that runs outside its filter, as "Key=value" (a "+" command, or
-    any command but ExecStart= under PermissionsStartOnly=), and whether PermissionsStartOnly= is on."""
+def bpf_unprivileged_why(files, section="Service"):
+    """The Exec lines of FILES' SECTION that run outside its filter, as "Key=value" (a "+" command, or any
+    command but ExecStart= under a service's PermissionsStartOnly=), and whether PermissionsStartOnly= is on. A
+    socket's "+" commands skip its sandbox too (socket.c passes EXEC_APPLY_SANDBOXING, #6896 Security 3)."""
     on = False
-    for v in ini_assignments(files, "Service", "PermissionsStartOnly"):
+    for v in ini_assignments(files, "Service", "PermissionsStartOnly") if section == "Service" else ():
         on = v.strip().lower() not in FALSE_WORDS
     out = []
     for f in files:
         for s, k, v in config_lines(f.content()):
-            if s != "Service" or not k.startswith("Exec") or k in ("ExecPaths", "ExecSearchPath") or not v:
+            if s != section or not k.startswith("Exec") or k in ("ExecPaths", "ExecSearchPath") or not v:
                 continue
             words = v.split()
             starts = [words[0]] + [words[i + 1] for i, w in enumerate(words[:-1]) if w == ";"]
@@ -3363,8 +3364,10 @@ def bpf_unprivileged_why(files):
 
 
 def bpf_unit_names(root, dirs):
-    """Every service and socket name the unit directories DIRS hold, as a file, link or drop-in directory, but
-    a type-wide or "-" prefix directory (which name no unit)."""
+    """Every service and socket name the unit directories DIRS hold, as a file, link or drop-in directory. A
+    type-wide or "-" prefix directory names no unit, so it is read through a stand-in, "x.<type>" or
+    "<prefix>x.<type>", as a unit with no file of its own sees it: a transient or generated unit the tree does
+    not ship (#6896 Security 2)."""
     names = set()
     for d in dirs:
         try:
@@ -3374,7 +3377,14 @@ def bpf_unit_names(root, dirs):
         for n in listed:
             n = n[:-2] if n.endswith(".d") else n
             stem, _, typ = n.rpartition(".")
-            if typ in ("service", "socket") and stem and not stem.split("@", 1)[0].endswith("-"):
+            if typ not in ("service", "socket"):
+                continue
+            prefix = stem.split("@", 1)[0]
+            if not stem:
+                names.add("x." + typ)
+            elif prefix.endswith("-"):
+                names.add(prefix + "x." + typ)
+            else:
                 names.add(n)
     return sorted(names)
 
@@ -3426,14 +3436,15 @@ def bpf_violations(root):
                            if s == "Socket"):
                     continue
                 why = bpf_filter_why(files, "Socket")
+                lines, _ = bpf_unprivileged_why(files, "Socket")
             else:
                 why = bpf_filter_why(files)
                 lines, _ = bpf_unprivileged_why(files)
-                for line in lines:
-                    if "%s %s" % (name, line) not in BPF_ALLOWED:
-                        out.append("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the "
-                                   "\"+\" or PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)"
-                                   % (name, line))
+            for line in lines:
+                if "%s %s" % (name, line) not in BPF_ALLOWED:
+                    out.append("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the "
+                               "\"+\" or PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)"
+                               % (name, line))
         except (OSError, Unparsable, ValueError) as e:
             why = "unreadable (%s)" % (e.strerror if isinstance(e, OSError) else e)
         if why and name not in BPF_ALLOWED:

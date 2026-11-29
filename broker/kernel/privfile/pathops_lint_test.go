@@ -3088,6 +3088,8 @@ func (c *unitCheck) unit(name string, paths []string, alone bool, trusted map[st
 	edgeOurs := ""                // the first such line naming a package's socket or a service it feeds
 	pkgFile := false              // a file in trusted
 	listen := ""                  // the first Listen*= line of ours on a package socket's path (pkgListen)
+	pkgFilter := false            // a package's non-empty SystemCallFilter= line, with no reset after it
+	modeDeny := ""                // a denyOnly line of ours that sets the filter's mode (no pkgFilter before it)
 	// Every refusal the unit reaches is reported, and reading goes on past
 	// it, so its root programs still reach c.progs for grantsHeld (#5075 R2).
 	var errs []error
@@ -3107,6 +3109,21 @@ func (c *unitCheck) unit(name string, paths []string, alone bool, trusted map[st
 			k, v := line.key, line.value
 			if ours == "" && line.section == section && !trusted[f] && !(section == "Service" && denyOnly(k, v)) {
 				ours = rel + ": " + k + "=" + v
+			}
+			// A denyOnly line narrows only when it does not set the
+			// filter's mode, or no package line after it assigns one: the
+			// first assignment after a reset sets the mode, so ours first
+			// makes a deny list that a later package allow list only takes
+			// words off (load-fragment.c:3263-3270, #6896 L3 1).
+			if section == "Service" && line.section == section && k == "SystemCallFilter" {
+				switch {
+				case trusted[f] && modeDeny != "" && ours == "":
+					ours = modeDeny + ", read before a package's " + rel + ": " + k + "=" + v + ", which it turns from an allow list into a deny list"
+				case trusted[f]:
+					pkgFilter = v != ""
+				case denyOnly(k, v) && !pkgFilter && modeDeny == "":
+					modeDeny = rel + ": " + k + "=" + v
+				}
 			}
 			if unitOurs == "" && line.section == "Unit" && !trusted[f] && !orderKeys[k] {
 				unitOurs = rel + ": " + k + "=" + v
@@ -3440,20 +3457,14 @@ var userCapNames = map[string]bool{"CAP_NET_BIND_SERVICE": true, "CAP_NET_RAW": 
 // reads as root, whatever the unit's User= (#4718 item 5).
 var managerPaths = map[string]bool{"PIDFile": true, "USBFunctionDescriptors": true, "USBFunctionStrings": true}
 
-// denyOnlyFilter is a SystemCallFilter= deny list of plain words: systemd
-// 257 (config_parse_syscall_filter) adds each to a deny list, or takes it
-// off an allow list, so the value only narrows what the unit's processes
-// may call, whatever the package's lines (#6836). An empty value resets the
-// filter and a word without "~" widens an allow list; a quote or backslash
-// is read by extract_first_word, not here.
-var denyOnlyFilter = regexp.MustCompile(`^~[A-Za-z0-9_@:-]+([ \t]+[A-Za-z0-9_@:-]+)*$`)
-
-// denyOnly reports whether a [Service] line of ours only narrows a
-// package's service, so it may sit on one a package's socket feeds
-// (IMG-bpf-deny-by-class: the image's service.d drop-in denies every
-// service bpf()).
+// denyOnly reports whether a [Service] line of ours is the one line that
+// may sit on a service a package's socket feeds: the image's service.d
+// drop-in, which denies bpf() (IMG-bpf-deny-by-class, #6836). Only that
+// exact value: any other word or errno does more than deny bpf
+// (`~mprotect:0` fakes success for a hardening call, #6896 Security 1), and
+// unit() still refuses it when its parse order would widen the filter.
 func denyOnly(k, v string) bool {
-	return k == "SystemCallFilter" && denyOnlyFilter.MatchString(v)
+	return k == "SystemCallFilter" && v == "~bpf:EPERM"
 }
 
 // rootSetting holds a setting of ours in a unit whose commands may run as
@@ -4499,27 +4510,31 @@ func TestBuiltUnitsPackageSocketsAndFed(t *testing.T) {
 		files                []file
 		want                 string // "" passes
 	}{
-		"socket by mark":        {"s.socket", false, true, false, []file{ourSock}, `ListenStream=/run/agentos-s: a line of ours on a package's socket`},
-		"socket by a file":      {"s.socket", false, false, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Socket]\nReusePort=yes\n", true}}, `ReusePort=yes: a line of ours on a package's socket`},
-		"socket alone":          {".socket", true, false, false, []file{{etc + "socket.d/z.conf", "[Socket]\nMark=7\n", true}}, `Mark=7: a line of ours`},
-		"socket of ours":        {"s.socket", false, false, false, []file{ourSock}, ""},
-		"socket unit lines":     {"s.socket", false, true, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Unit]\nAfter=x.service\n", true}}, ""},
-		"fed exec drop-in":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nExecStart=\nExecStart=/usr/lib/agentos/x\n", true}}, `ExecStart=: a line of ours on a service a package's socket feeds`},
-		"fed user drop-in":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nUser=agentos-x\n", true}}, `User=agentos-x: a line of ours on a service`},
-		"fed preload drop-in":   {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nEnvironment=LD_PRELOAD=/usr/lib/agentos/x.so\n", true}}, `LD_PRELOAD=/usr/lib/agentos/x.so: a line of ours on a service`},
-		"fed bind drop-in":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nBindReadOnlyPaths=/usr/lib/agentos/x:/usr/bin/f\n", true}}, `BindReadOnlyPaths=/usr/lib/agentos/x:/usr/bin/f: a line of ours on a service`},
-		"fed fragment of ours":  {"f.service", false, false, true, []file{{etc + "f.service", "[Service]\nUser=agentos-x\nExecStart=/usr/lib/agentos/x\n", true}}, `User=agentos-x: a line of ours on a service`},
-		"fed alone":             {"f@.service", true, false, true, []file{{etc + "f@.service.d/z.conf", "[Service]\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
-		"fed unit lines":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Unit]\nAfter=x.service\n", true}}, ""},
-		"fed deny-only filter":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM @mount\n", true}}, ""},
-		"fed alone deny filter": {"f@.service", true, false, true, []file{{lib + "service.d/99-agentos-bpf.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
-		"fed filter reset":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=\n", true}}, `SystemCallFilter=: a line of ours on a service`},
-		"fed allow filter":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=bpf\n", true}}, `SystemCallFilter=bpf: a line of ours on a service`},
-		"fed escaped filter":    {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~b\\pf\n", true}}, `a line of ours on a service`},
-		"fed filter then more":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
-		"fed errno with filter": {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf\nSystemCallErrorNumber=EPERM\n", true}}, `SystemCallErrorNumber=EPERM: a line of ours on a service`},
-		"socket deny filter":    {"s.socket", false, true, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Socket]\nSystemCallFilter=~bpf\n", true}}, `SystemCallFilter=~bpf: a line of ours on a package's socket`},
-		"not fed, user drop-in": {"f.service", false, false, false, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nUser=agentos-x\n", true}}, ""},
+		"socket by mark":          {"s.socket", false, true, false, []file{ourSock}, `ListenStream=/run/agentos-s: a line of ours on a package's socket`},
+		"socket by a file":        {"s.socket", false, false, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Socket]\nReusePort=yes\n", true}}, `ReusePort=yes: a line of ours on a package's socket`},
+		"socket alone":            {".socket", true, false, false, []file{{etc + "socket.d/z.conf", "[Socket]\nMark=7\n", true}}, `Mark=7: a line of ours`},
+		"socket of ours":          {"s.socket", false, false, false, []file{ourSock}, ""},
+		"socket unit lines":       {"s.socket", false, true, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Unit]\nAfter=x.service\n", true}}, ""},
+		"fed exec drop-in":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nExecStart=\nExecStart=/usr/lib/agentos/x\n", true}}, `ExecStart=: a line of ours on a service a package's socket feeds`},
+		"fed user drop-in":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nUser=agentos-x\n", true}}, `User=agentos-x: a line of ours on a service`},
+		"fed preload drop-in":     {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nEnvironment=LD_PRELOAD=/usr/lib/agentos/x.so\n", true}}, `LD_PRELOAD=/usr/lib/agentos/x.so: a line of ours on a service`},
+		"fed bind drop-in":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nBindReadOnlyPaths=/usr/lib/agentos/x:/usr/bin/f\n", true}}, `BindReadOnlyPaths=/usr/lib/agentos/x:/usr/bin/f: a line of ours on a service`},
+		"fed fragment of ours":    {"f.service", false, false, true, []file{{etc + "f.service", "[Service]\nUser=agentos-x\nExecStart=/usr/lib/agentos/x\n", true}}, `User=agentos-x: a line of ours on a service`},
+		"fed alone":               {"f@.service", true, false, true, []file{{etc + "f@.service.d/z.conf", "[Service]\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
+		"fed unit lines":          {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Unit]\nAfter=x.service\n", true}}, ""},
+		"fed deny-only filter":    {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed other deny words":    {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM @mount\n", true}}, `a line of ours on a service`},
+		"fed fake-success errno":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~mprotect:0 setresuid:0 capset:0 landlock_restrict_self:ENOSYS\n", true}}, `a line of ours on a service`},
+		"fed deny then pkg allow": {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/a.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}, {lib + "f.service.d/z.conf", "[Service]\nSystemCallFilter=@system-service\n", false}}, `turns from an allow list into a deny list`},
+		"fed pkg allow then deny": {"f.service", false, false, true, []file{pkgSvc, {lib + "f.service.d/a.conf", "[Service]\nSystemCallFilter=@system-service\n", false}, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed alone deny filter":   {"f@.service", true, false, true, []file{{lib + "service.d/99-agentos-bpf.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed filter reset":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=\n", true}}, `SystemCallFilter=: a line of ours on a service`},
+		"fed allow filter":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=bpf\n", true}}, `SystemCallFilter=bpf: a line of ours on a service`},
+		"fed escaped filter":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~b\\pf\n", true}}, `a line of ours on a service`},
+		"fed filter then more":    {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
+		"fed errno with filter":   {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\nSystemCallErrorNumber=EPERM\n", true}}, `SystemCallErrorNumber=EPERM: a line of ours on a service`},
+		"socket deny filter":      {"s.socket", false, true, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Socket]\nSystemCallFilter=~bpf\n", true}}, `SystemCallFilter=~bpf: a line of ours on a package's socket`},
+		"not fed, user drop-in":   {"f.service", false, false, false, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nUser=agentos-x\n", true}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			u := map[string]any{"unit": c.unit, "alone": c.alone, "package": c.package_, "fed": c.fed}

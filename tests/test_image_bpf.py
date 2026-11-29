@@ -110,7 +110,10 @@ class BpfTest(unittest.TestCase):
                 (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=b\\pf\n"),),
                  "SystemCallFilter=b\\pf holds a byte this check does not read")):
             with self.subTest(files=files):
-                self.assertEqual(self.got((unit, plain), *files), [self.unit_refusal("x-y.service", why)])
+                got = self.got((unit, plain), *files)
+                self.assertIn(self.unit_refusal("x-y.service", why), got)
+                self.assertEqual([v for v in got if not v.startswith("x-x.service:")],
+                                 [self.unit_refusal("x-y.service", why)])
         # A higher directory's file of the same name hides the image's drop-in, from every service.
         got = self.got((unit, plain), ("etc/systemd/system/service.d/99-agentos-bpf.conf", "[Service]\n"))
         self.assertIn(self.unit_refusal("x-y.service", "no SystemCallFilter="), got)
@@ -118,6 +121,19 @@ class BpfTest(unittest.TestCase):
         # A drop-in that names a unit no file holds (a transient one) is held the same way.
         self.assertEqual(self.got((UNITS + "t.service.d/zz.conf", "[Service]\nSystemCallFilter=\n")),
                          [self.unit_refusal("t.service", "no SystemCallFilter=")])
+
+    def test_a_prefix_or_type_wide_drop_in_is_held_with_no_unit_it_reaches(self):
+        # A "-" prefix directory that only units the tree does not ship read (systemd-run's run-u*.service)
+        # is read through a stand-in, as is the type-wide one alone (#6896 Security 2).
+        reset = "[Service]\nSystemCallFilter=\n"
+        self.assertEqual(self.got((UNITS + "run-.service.d/zz-reset.conf", reset)),
+                         [self.unit_refusal("run-x.service", "no SystemCallFilter=")])
+        self.assertEqual(self.got((UNITS + "run-u-.service.d/zz-reset.conf", reset)),
+                         [self.unit_refusal("run-u-x.service", "no SystemCallFilter=")])
+        self.assertIn(self.unit_refusal("x.service", "no SystemCallFilter="),
+                      self.got(("etc/systemd/system/service.d/zz-reset.conf", reset)))
+        self.assertEqual(self.got((UNITS + "run-.service.d/zz.conf", "[Service]\nSystemCallFilter=~@mount\n")),
+                         [])
 
     def test_an_instance_drop_in_is_held_for_that_instance(self):
         self.assertEqual(self.got((UNITS + "a@.service", "[Service]\nExecStart=/usr/bin/true %i\n"),
@@ -210,6 +226,10 @@ class BpfTest(unittest.TestCase):
                          [self.unit_refusal("x-y.socket", "no SystemCallFilter=", "socket")])
         self.assertEqual(self.got((sock, "[Socket]\nListenStream=/run/x\nExecStartPre=/usr/bin/true\n"
                                          "SystemCallFilter=~bpf\n")), [])
+        # A socket's "+" command skips its sandbox too (#6896 Security 3).
+        self.assertEqual(self.got((sock, "[Socket]\nListenStream=/run/x\nSystemCallFilter=~bpf:EPERM\n"
+                                         "ExecStartPre=+/usr/bin/true\n")),
+                         [self.outside("x-y.socket", "ExecStartPre=+/usr/bin/true")])
 
     def test_the_journal_flush_unit_takes_the_bpf_drop_in_and_no_other(self):
         self.assertEqual(check.journal_flush_violations(self.root), [])
