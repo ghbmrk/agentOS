@@ -359,6 +359,9 @@ func mut4SetupAnswersShutdownAndItsStepsErrors(t *testing.T) {
 	if err := enrollErr(nil); err != nil {
 		t.Errorf("enrollErr(nil) = %v", err)
 	}
+	if err := recoveryCode(nil); err != nil {
+		t.Errorf("recoveryCode(nil) = %v", err) // recovery.go
+	}
 }
 
 // mut4LostFake is a lost-card kernel whose reads answer what the test sets.
