@@ -4684,6 +4684,51 @@ class ReadReach(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(self.reach({**files, "r/read_test.go": read_test(body, imports)}, path))
 
+    def test_an_unnamed_file_added_or_deleted_is_every_test(self):
+        # REQ: MUT-unnamed-data
+        # Security on #6812: the base side holds the added-file guard. A file added at the head is
+        # absent at the merge base, so base_changed_tests (given mb) reads it as every test, and so does
+        # bases_for; an edit of a file on both sides stays no test.
+        files = {**READ_PKG, "r/sitl/keep.sh": "x\n"}
+        for kind in ("change", "add", "delete"):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.dict(os.environ, {"GOFLAGS": ""}):
+                d = pathlib.Path(d).resolve()
+                path = "broker/r/sitl/build.sh"
+                with DataFiles.tree(None, d, files if kind == "add" else {**files, "r/sitl/build.sh": "x\n"}):
+                    def git(*a):
+                        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                               "-c", "commit.gpgsign=false", *a], cwd=d, check=True,
+                                              capture_output=True, text=True)
+                    git("init", "-q")
+                    git("add", "-A")
+                    git("commit", "-qm", "base")
+                    f = d / path
+                    if kind == "delete":
+                        f.unlink()
+                    else:
+                        f.write_text("y\n")
+                    git("add", "-A")
+                    git("commit", "-qm", "head")
+                    diff = git("diff", "-U0", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "HEAD~1").stdout
+                    tests = mutgate.added_lines(diff)[1]
+                    with mock.patch.object(mutgate, "ROOT", d):
+                        mutgate.read_index.cache_clear()
+                        try:
+                            self.assertEqual(tests, {path: None})
+                            got = mutgate.bases_for(diff, "HEAD~1", "HEAD", tests, ["r"])
+                            self.assertEqual(got, {"r": [] if kind == "change" else None})
+                            if kind == "add":
+                                # The head alone reads no change; only the base's absence widens it.
+                                self.assertEqual(mutgate.head_tests(tests, "r"), [])
+                                self.assertIsNone(mutgate.base_changed_tests(
+                                    mutgate.base_test_lines(diff, mutgate.moved(diff, "HEAD~1", "HEAD")[0]),
+                                    "r", git("rev-parse", "HEAD~1").stdout.strip(), tests))
+                            if kind != "change":
+                                self.assertIsNone(mutgate.changed_tests(tests, "r", got))
+                        finally:
+                            mutgate.read_index.cache_clear()
+
     def test_the_other_tests_run_watched(self):
         # REQ: MUT-read-reach
         # The trace's other half: every test outside the narrowed ones runs with the file watched,
