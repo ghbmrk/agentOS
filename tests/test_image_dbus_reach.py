@@ -415,7 +415,7 @@ class BusDaemonTest(unittest.TestCase):
         self.assertEqual([r for r in allowed if re.match(r"(etc|usr/local/lib|usr/lib)/systemd/system/"
                                                          r"(dbus\.(service|socket)|service|socket)\.d/", r)],
                          [check.BPF_DROPIN])
-        self.assertTrue(check.bpf_only(check.Conf(str(MK / "mkosi.extra"), check.BPF_DROPIN)))
+        self.assertEqual(tuple(check.config_lines((MK / "mkosi.extra" / check.BPF_DROPIN).read_bytes())), check.BPF_LINES)
 
 
 if __name__ == "__main__":
