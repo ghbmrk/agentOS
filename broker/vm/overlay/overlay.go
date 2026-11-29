@@ -871,10 +871,7 @@ func unixMode(m fs.FileMode) uint32 {
 // link makes dname in ddir a hardlink to prev, a path already in the
 // copy, resolved beneath the copy's root.
 func (c *copier) link(prev string, ddir int, dname string) error {
-	parts, err := split(prev)
-	if err != nil {
-		return err
-	}
+	parts := strings.Split(prev, string(filepath.Separator)) // names this copy joined
 	pdir, ok, err := beneath(c.root, parts[:len(parts)-1])
 	if err == nil && !ok {
 		err = fmt.Errorf("%w: %q left the copy", ErrUnsafe, prev)
