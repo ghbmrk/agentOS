@@ -10,10 +10,13 @@ package overlay_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/ghbmrk/agentos/broker/vm/overlay"
@@ -67,13 +70,16 @@ while True:
 func reset(a, outside string) {
 	link := a + ".link"
 	kind := func(p string) string {
-		fi, err := os.Lstat(p)
-		switch {
-		case err != nil:
-			return ""
-		case fi.IsDir():
-			os.RemoveAll(filepath.Join(p, "b"))
+		// Emptied through a handle opened without following p, so a
+		// swap mid-reset never removes anything outside.
+		fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err == nil {
+			os.RemoveAll("/proc/self/fd/" + strconv.Itoa(fd) + "/b")
+			syscall.Close(fd)
 			return "dir"
+		}
+		if _, err := os.Lstat(p); err != nil {
+			return ""
 		}
 		return "link"
 	}
@@ -136,6 +142,7 @@ func TestPutNeverWritesOutsideTheLayer(t *testing.T) {
 		for _, rel := range []string{"a/b/f", "a/b/d", "a/b"} {
 			overlay.Put(dst, src, rel)
 		}
+		empty(t, out) // before reset, so nothing an op wrote outside is cleared first
 		reset(a, out)
 	}
 	stop()
@@ -246,6 +253,7 @@ func TestWriteNewNeverWritesOutsideTheLayer(t *testing.T) {
 	stop := swapper(t, a, out)
 	for range raceRounds {
 		overlay.WriteNew(upper, "a/b/seed", []byte("seed"))
+		empty(t, out) // before reset, so nothing an op wrote outside is cleared first
 		reset(a, out)
 	}
 	stop()
@@ -262,5 +270,29 @@ func TestWriteNewNeverWritesOutsideTheLayer(t *testing.T) {
 	}
 	if err := overlay.WriteNew(upper, "../escape", []byte("x")); err == nil {
 		t.Fatal("WriteNew took a .. path")
+	}
+}
+
+// A guest can nest directories without end, and Scan, Diff and Copy hold
+// a handle per level: past MaxTreeDepth they stop with ErrTooDeep, as
+// Measure does, rather than spend the broker's fds (L3 2 on #6837).
+func TestScanAndCopyStopPastMaxTreeDepth(t *testing.T) {
+	for _, levels := range []int{overlay.MaxTreeDepth, overlay.MaxTreeDepth + 1} {
+		upper := t.TempDir()
+		p := upper
+		for range levels {
+			p = filepath.Join(p, "a")
+			if err := os.Mkdir(p, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, scanErr := overlay.Scan(upper)
+		_, diffErr := overlay.Diff(overlay.View{Lower: t.TempDir(), Upper: upper}, overlay.View{Lower: t.TempDir(), Upper: t.TempDir()})
+		copyErr := overlay.Copy(upper, filepath.Join(t.TempDir(), "copy"))
+		for name, err := range map[string]error{"Scan": scanErr, "Diff": diffErr, "Copy": copyErr} {
+			if deep := levels > overlay.MaxTreeDepth; deep != errors.Is(err, overlay.ErrTooDeep) || !deep && err != nil {
+				t.Errorf("%s of %d levels: %v", name, levels, err)
+			}
+		}
 	}
 }

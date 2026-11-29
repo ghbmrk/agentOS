@@ -275,7 +275,7 @@ func Scan(root string) (map[string]Entry, error) {
 	if err != nil {
 		return out, &os.PathError{Op: "open", Path: root, Err: err}
 	}
-	return out, scanned(scanDir(fd, "", out))
+	return out, scanned(scanDir(fd, "", 0, out))
 }
 
 // scanBeneath is Scan of directory rel beneath layer root.
@@ -293,7 +293,7 @@ func scanBeneath(root, rel string) (map[string]Entry, error) {
 	if err != nil {
 		return out, err
 	}
-	return out, scanned(scanDir(fd, "", out))
+	return out, scanned(scanDir(fd, "", 0, out))
 }
 
 // scanned is a scan's error: none when a path vanished mid-walk.
@@ -304,10 +304,15 @@ func scanned(err error) error {
 	return err
 }
 
-// scanDir adds every entry beneath directory handle fd, which it closes,
-// to out under prefix.
-func scanDir(fd int, prefix string, out map[string]Entry) error {
+// scanDir adds every entry beneath directory handle fd, which it closes
+// and which lies depth levels below the scan's root, to out under prefix.
+// It holds one handle per level, so a tree deeper than MaxTreeDepth is
+// ErrTooDeep, as for Measure: a guest can nest directories without end.
+func scanDir(fd int, prefix string, depth int, out map[string]Entry) error {
 	defer syscall.Close(fd)
+	if depth > MaxTreeDepth {
+		return ErrTooDeep
+	}
 	names, err := readdirnames(fd)
 	if err != nil {
 		return err
@@ -331,7 +336,7 @@ func scanDir(fd int, prefix string, out map[string]Entry) error {
 		if err != nil {
 			return &os.PathError{Op: "openat", Path: rel, Err: err}
 		}
-		if err := scanDir(cfd, rel, out); err != nil {
+		if err := scanDir(cfd, rel, depth+1, out); err != nil {
 			return err
 		}
 	}
@@ -725,7 +730,7 @@ func Copy(src, dst string) error {
 	}
 	defer syscall.Close(dfd)
 	c.root = dfd
-	return c.tree(sfd, dfd, "")
+	return c.tree(sfd, dfd, "", 0)
 }
 
 // copier copies entries between directory handles. root is the copy's
@@ -738,7 +743,10 @@ type copier struct {
 
 // tree copies what directory handle sfd holds into dfd; rel is its path
 // in the copy.
-func (c *copier) tree(sfd, dfd int, rel string) error {
+func (c *copier) tree(sfd, dfd int, rel string, depth int) error {
+	if depth > MaxTreeDepth {
+		return ErrTooDeep // two handles a level, as scanDir
+	}
 	names, err := readdirnames(sfd)
 	if err != nil {
 		return err
@@ -759,7 +767,7 @@ func (c *copier) tree(sfd, dfd int, rel string) error {
 		}
 		cd, err := syscall.Openat(dfd, n, dirFlags, 0)
 		if err == nil {
-			err = c.tree(cs, cd, r)
+			err = c.tree(cs, cd, r, depth+1)
 			syscall.Close(cd)
 		}
 		syscall.Close(cs)
