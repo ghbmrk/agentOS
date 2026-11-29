@@ -1,6 +1,6 @@
 package overlay_test
 
-// REQ: REV-1, REV-4
+// REQ: PLN-6
 //
 // IMG-layer-ops-beneath (#6834): a machine escapee owns its layer and may
 // swap any directory in it for a symlink while the broker works there. No

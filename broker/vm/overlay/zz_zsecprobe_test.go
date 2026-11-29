@@ -1,6 +1,6 @@
 package overlay_test
 
-// REQ: REV-1, REV-4
+// REQ: PLN-6
 //
 // Security on #6837 (its probe, kept as a test): an escapee that owns a
 // destination upper renames its own file over the name Put just created,
