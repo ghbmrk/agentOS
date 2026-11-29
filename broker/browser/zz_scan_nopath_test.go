@@ -1,13 +1,13 @@
 package browser
 
-// REQ: CRED-10
+// REQ: CLK-4
 
 import (
 	"os"
 	"testing"
 )
 
-// CRED-10 / G5, G6 (#6168): a screenshot or download answered ok with no
+// CLK-4 (was CRED-10) / G5, G6 (#6168): a screenshot or download answered ok with no
 // path is withheld without removing the workspace, so a later output file
 // still lands there and passes.
 func TestOutputWithNoPathKeepsTheWorkspace(t *testing.T) {
