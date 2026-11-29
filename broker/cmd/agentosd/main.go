@@ -37,7 +37,7 @@ import (
 	"github.com/ghbmrk/agentos/broker/owner/kernelsock"
 	"github.com/ghbmrk/agentos/broker/owner/notice"
 	"github.com/ghbmrk/agentos/broker/provagent"
-	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/vm"
 	"github.com/ghbmrk/agentos/broker/vm/gvisor"
 	"github.com/ghbmrk/agentos/broker/workers"
@@ -1127,7 +1127,7 @@ func measuredFree(meminfo string, headroomMB int64) func() (int64, error) {
 // workerLayerBytes is -worker-layer-mb in bytes: 0 or less is no cap
 // beyond the disk reserve, and a value past 1 PiB is clamped there
 // rather than overflow.
-func workerLayerBytes(mb int64) int64 { return quota.WorkerLayerBytes(mb) }
+func workerLayerBytes(mb int64) int64 { return pool.WorkerLayerBytes(mb) }
 
 // reapWorkers ends worker commands in flight while STOP holds, checked
 // every 5 s (security R2 on #146), and parks idle and orphaned workers

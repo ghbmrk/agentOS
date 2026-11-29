@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/vm"
 )
 
@@ -16,14 +16,14 @@ import (
 // of every pool the broker's machines are given, from the broker's budgets,
 // and does nothing with quotas declared off.
 
-type poolRecorder struct{ set []quota.Pool }
+type poolRecorder struct{ set []pool.Pool }
 
-func (r *poolRecorder) SetPool(p quota.Pool) error { r.set = append(r.set, p); return nil }
+func (r *poolRecorder) SetPool(p pool.Pool) error { r.set = append(r.set, p); return nil }
 
 func recordPools(t *testing.T) (*poolRecorder, *[]string) {
 	r, opened := &poolRecorder{}, &[]string{}
 	old := openPools
-	openPools = func(dir string) (interface{ SetPool(quota.Pool) error }, error) {
+	openPools = func(dir string) (interface{ SetPool(pool.Pool) error }, error) {
 		*opened = append(*opened, dir)
 		return r, nil
 	}
@@ -34,12 +34,12 @@ func recordPools(t *testing.T) (*poolRecorder, *[]string) {
 func TestTheStepSetsTheBrokersPools(t *testing.T) {
 	r, opened := recordPools(t)
 	dir := filepath.Join(t.TempDir(), "machines")
-	if err := run("on", dir, quota.DefaultMachineDiskMB, quota.DefaultWorkerLayerMB); err != nil {
+	if err := run("on", dir, pool.DefaultMachineDiskMB, pool.DefaultWorkerLayerMB); err != nil {
 		t.Fatal(err)
 	}
 	// The pools the broker checks with agentosd's defaults (vm.Config as
 	// agentosd fills it, then Open's defaults).
-	want := vm.QuotaPools(vm.Config{MachineDiskBytes: quota.DefaultMachineDiskMB << 20, WorkerLayerBytes: quota.DefaultWorkerLayerMB << 20})
+	want := vm.QuotaPools(vm.Config{MachineDiskBytes: pool.DefaultMachineDiskMB << 20, WorkerLayerBytes: pool.DefaultWorkerLayerMB << 20})
 	if len(*opened) != 1 || (*opened)[0] != dir || len(r.set) != 2 || r.set[0] != want[0] || r.set[1] != want[1] {
 		t.Fatalf("opened %v, set %+v, want %+v", *opened, r.set, want)
 	}
@@ -70,12 +70,12 @@ func TestTheStepDoesNothingWithQuotasOff(t *testing.T) {
 }
 
 func TestTheStepFailsWhereQuotasAreOff(t *testing.T) {
-	if err := run("on", t.TempDir(), 8192, 4096); !errors.Is(err, quota.ErrUnsupported) {
+	if err := run("on", t.TempDir(), 8192, 4096); !errors.Is(err, pool.ErrUnsupported) {
 		t.Fatalf("on a plain file system: %v", err)
 	}
 	failed := errors.New("fake: EPERM")
 	old := openPools
-	openPools = func(string) (interface{ SetPool(quota.Pool) error }, error) { return failingPools{failed}, nil }
+	openPools = func(string) (interface{ SetPool(pool.Pool) error }, error) { return failingPools{failed}, nil }
 	t.Cleanup(func() { openPools = old })
 	if err := run("on", t.TempDir(), 8192, 4096); !errors.Is(err, failed) {
 		t.Fatalf("a refused limit: %v", err)
@@ -84,4 +84,4 @@ func TestTheStepFailsWhereQuotasAreOff(t *testing.T) {
 
 type failingPools struct{ err error }
 
-func (f failingPools) SetPool(quota.Pool) error { return f.err }
+func (f failingPools) SetPool(pool.Pool) error { return f.err }

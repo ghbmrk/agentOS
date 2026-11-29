@@ -11,6 +11,7 @@ import (
 
 	"github.com/ghbmrk/agentos/broker/admission"
 	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/vm/overlay"
 )
 
@@ -49,11 +50,11 @@ func (q *fakeQuota) setPools(cfg Config) *fakeQuota {
 	return q
 }
 
-func (q *fakeQuota) setPool(p quota.Pool) {
+func (q *fakeQuota) setPool(p pool.Pool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for id := p.First; id < p.First+p.Size; id++ {
-		q.limits[id] = [2]int64{quota.LimitBytes(p.Bytes), p.Inodes}
+		q.limits[id] = [2]int64{pool.LimitBytes(p.Bytes), p.Inodes}
 	}
 }
 

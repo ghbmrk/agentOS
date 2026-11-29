@@ -7,9 +7,10 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 )
 
 // REQ: RES-4
@@ -19,36 +20,14 @@ import (
 // directories and reads their project's use and limits through statfs,
 // and cannot set or raise a limit.
 
-func TestLimitBytesRoundsUpToAWholeMiB(t *testing.T) {
-	for in, want := range map[int64]int64{0: 0, 1: 1 << 20, 1 << 20: 1 << 20, 1<<20 + 1: 2 << 20, 8 << 30: 8 << 30} {
-		if got := LimitBytes(in); got != want {
-			t.Fatalf("LimitBytes(%d) = %d, want %d", in, got, want)
-		}
-	}
-}
-
-func TestSetPoolRefusesAPoolWithoutLimits(t *testing.T) {
-	q := &FS{dir: t.TempDir()}
-	for _, p := range []Pool{
-		{First: 0, Size: 1, Bytes: 1 << 20, Inodes: 1},
-		{First: 1, Size: 0, Bytes: 1 << 20, Inodes: 1},
-		{First: 1, Size: 1, Bytes: 0, Inodes: 1},
-		{First: 1, Size: 1, Bytes: 1 << 20, Inodes: 0},
-		{First: 1<<32 - 2, Size: 4, Bytes: 1 << 20, Inodes: 1},
-	} {
-		if err := q.SetPool(p); err == nil || errors.Is(err, ErrUnsupported) || errors.Is(err, syscall.ENOTTY) {
-			t.Fatalf("SetPool(%+v): %v, want a refusal before any call", p, err)
-		}
-	}
-}
-
 func TestThePreStepSetsAPoolTheBrokerOnlyReads(t *testing.T) {
 	eachFS(t, 64, func(t *testing.T, root string) {
 		q, err := Open(root)
 		must(t, err)
-		p := Pool{First: 5000, Size: 3, Bytes: 3<<20 + 1, Inodes: 50}
-		must(t, q.SetPool(p))
-		must(t, q.SetPool(p)) // again at the next boot: already set
+		pools, err := pool.Open(root)
+		must(t, err)
+		p := pool.Pool{First: 5000, Size: 3, Bytes: 3<<20 + 1, Inodes: 50}
+		must(t, pools.SetPool(p))
 		dir := func(id uint32) string {
 			d := filepath.Join(root, "d", string(rune('a'+id-5000)))
 			must(t, os.MkdirAll(d, 0o700))
@@ -74,25 +53,12 @@ func TestThePreStepSetsAPoolTheBrokerOnlyReads(t *testing.T) {
 				t.Fatalf("unset project reads %+v (%v)", u, err)
 			}
 			// Without CAP_SYS_ADMIN no limit is set or raised.
-			if err := q.SetPool(Pool{First: 5000, Size: 1, Bytes: 1 << 30, Inodes: 50}); !errors.Is(err, syscall.EPERM) {
+			if err := pools.SetPool(pool.Pool{First: 5000, Size: 1, Bytes: 1 << 30, Inodes: 50}); !errors.Is(err, syscall.EPERM) {
 				t.Fatalf("raised a limit without CAP_SYS_ADMIN: %v", err)
 			}
 		})
 		if u, err := q.Usage(dirs[0], 5000); err != nil || u.LimitBytes != 4<<20 {
 			t.Fatalf("after the refused raise: %+v %v", u, err)
-		}
-		// A soft limit (statfs reads it first) is put back by the next pre-step.
-		f, err := openDir(root)
-		must(t, err)
-		defer f.Close()
-		d := dqblk{Bhardlimit: 4 << 10, Bsoftlimit: 1 << 10, Ihardlimit: 50, Valid: qifBLimits | qifILimits}
-		must(t, quotactl(f, qSetQuota, 5001, unsafe.Pointer(&d)))
-		if u, _ := q.Usage(dirs[1], 5001); u.LimitBytes == 4<<20 {
-			t.Fatalf("soft limit not read: %+v", u)
-		}
-		must(t, q.SetPool(p))
-		if u, _ := q.Usage(dirs[1], 5001); u.LimitBytes != 4<<20 {
-			t.Fatalf("soft limit kept by the pre-step: %+v", u)
 		}
 	})
 }

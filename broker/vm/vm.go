@@ -52,6 +52,7 @@ import (
 	"github.com/ghbmrk/agentos/broker/cgroup"
 	"github.com/ghbmrk/agentos/broker/durable"
 	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/vm/overlay"
 )
 
@@ -667,13 +668,13 @@ func (m *Manager) diskDir(id string) string { return filepath.Join(m.machineDir(
 // QuotaPools alike.
 func (c *Config) diskDefaults() {
 	if c.MachineDiskBytes == 0 {
-		c.MachineDiskBytes = quota.DefaultMachineDiskMB << 20
+		c.MachineDiskBytes = pool.DefaultMachineDiskMB << 20
 	}
 	if c.MaxLayerBytes == 0 {
 		c.MaxLayerBytes = c.MachineDiskBytes
 	}
 	if c.MaxLayerInodes == 0 {
-		c.MaxLayerInodes = quota.DefaultLayerInodes
+		c.MaxLayerInodes = pool.DefaultLayerInodes
 	}
 }
 
@@ -681,7 +682,7 @@ func (c *Config) diskDefaults() {
 // kept at once: one quota project each, from fixed pools whose limits a
 // step run before the broker sets (QuotaPools; agentos-quota-pool), so the
 // broker itself never sets one (RES-4).
-const PoolSize = quota.PoolSize
+const PoolSize = pool.PoolSize
 
 // ErrNoProject: every quota project of a machine's pool is held by a
 // machine kept on the box.
@@ -694,13 +695,13 @@ var ErrQuotaLimit = errors.New("vm: a machine's disk quota is not its budget: ag
 
 // QuotaPools is the project pools, with their limits, that machines under
 // cfg are given: what the step run before the broker sets.
-func QuotaPools(cfg Config) []quota.Pool {
+func QuotaPools(cfg Config) []pool.Pool {
 	cfg.diskDefaults()
-	return quota.Pools(cfg.MachineDiskBytes, cfg.WorkerLayerBytes, cfg.MaxLayerInodes)
+	return pool.Pools(cfg.MachineDiskBytes, cfg.WorkerLayerBytes, cfg.MaxLayerInodes)
 }
 
 // pool is the project pool, and its budget, of machine id.
-func (m *Manager) pool(id string) quota.Pool {
+func (m *Manager) pool(id string) pool.Pool {
 	p := QuotaPools(m.cfg)
 	if strings.HasPrefix(id, WorkerPrefix) {
 		return p[1]
@@ -718,20 +719,20 @@ func (m *Manager) inPool(id string, p uint32) bool {
 // its project is of, whose Bytes is its budget.
 type liveDisk struct {
 	dir  string
-	pool quota.Pool
+	pool pool.Pool
 }
 
 // diskUse is the use of project p, which dir is tagged with, refused with
 // ErrQuotaLimit unless its limits are the budget of pool pl: a missing or
 // other limit never reads as a quota.
-func (m *Manager) diskUse(dir string, p uint32, pl quota.Pool) (quota.Usage, error) {
+func (m *Manager) diskUse(dir string, p uint32, pl pool.Pool) (quota.Usage, error) {
 	u, err := m.cfg.Quota.Usage(dir, p)
 	if err != nil {
 		return u, fmt.Errorf("vm: disk use of project %d: %w", p, err)
 	}
-	if u.LimitBytes != quota.LimitBytes(pl.Bytes) || u.LimitInodes != pl.Inodes {
+	if u.LimitBytes != pool.LimitBytes(pl.Bytes) || u.LimitInodes != pl.Inodes {
 		return u, fmt.Errorf("%w (project %d: %d bytes and %d inodes, want %d and %d)", ErrQuotaLimit, p,
-			u.LimitBytes, u.LimitInodes, quota.LimitBytes(pl.Bytes), pl.Inodes)
+			u.LimitBytes, u.LimitInodes, pool.LimitBytes(pl.Bytes), pl.Inodes)
 	}
 	return u, nil
 }

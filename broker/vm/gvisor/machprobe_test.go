@@ -290,7 +290,7 @@ func TestIntegrationExhaustionProbeInAGuest(t *testing.T) {
 		// Below the test file system's inode count, which statfs caps a
 		// project's limit at (IMG-quota-out-of-core-1).
 		c.MaxLayerInodes = 10_000
-		setPools(t, q, *c)
+		setPools(t, state, *c)
 	})
 	ctx := context.Background()
 	clean := r.exhaustProbe(svc, q, "load", 3*time.Second, nil)

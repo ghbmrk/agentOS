@@ -9,6 +9,7 @@ import (
 
 	"github.com/ghbmrk/agentos/broker/admission"
 	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/quota/quotatest"
 	"github.com/ghbmrk/agentos/broker/vm"
 )
@@ -35,7 +36,7 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 		// Below the test file system's inode count, which statfs caps a
 		// project's limit at (IMG-quota-out-of-core-1).
 		c.MaxLayerInodes = 10_000
-		setPools(t, q, *c)
+		setPools(t, state, *c)
 	})
 	r.create("m1", admission.Accepted)
 	r.ask("m1", "token") // serving
@@ -84,8 +85,12 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 
 // setPools is the pre-step agentos-quota-pool runs before the broker:
 // the limits of every project machines under c are given.
-func setPools(t *testing.T, q *quota.FS, c vm.Config) {
+func setPools(t *testing.T, dir string, c vm.Config) {
 	t.Helper()
+	q, err := pool.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range vm.QuotaPools(c) {
 		if err := q.SetPool(p); err != nil {
 			t.Fatal(err)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/ghbmrk/agentos/broker/admission"
 	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/quota/quotatest"
 )
 
@@ -23,13 +24,13 @@ import (
 
 // The pools' bases, one below each pool's first project.
 const (
-	projectBase = quota.MachinePool - 1
-	workerPool  = quota.WorkerPool - 1
+	projectBase = pool.MachinePool - 1
+	workerPool  = pool.WorkerPool - 1
 )
 
 func TestQuotaPoolsAreTheMachinesBudgets(t *testing.T) {
 	got := QuotaPools(Config{MachineDiskBytes: 64 << 20, WorkerLayerBytes: 16 << 20})
-	want := []quota.Pool{
+	want := []pool.Pool{
 		{First: projectBase + 1, Size: PoolSize, Bytes: 64 << 20, Inodes: 200_000},
 		{First: workerPool + 1, Size: PoolSize, Bytes: 16 << 20, Inodes: 200_000},
 	}
@@ -229,8 +230,10 @@ func TestTheBrokerReadsThePreStepsLimits(t *testing.T) {
 	if _, err := Open(bg, e.cfg); !errors.Is(err, ErrQuotaLimit) {
 		t.Fatalf("opened without the pre-step: %v", err)
 	}
+	pools, err := pool.Open(root)
+	must(t, err)
 	for _, p := range QuotaPools(e.cfg) {
-		must(t, fs.SetPool(p))
+		must(t, pools.SetPool(p))
 	}
 	e.open()
 	a := e.create("a", admission.Accepted, 100)

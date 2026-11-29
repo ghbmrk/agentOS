@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/quota/quotatest"
 )
 
@@ -43,7 +44,9 @@ func TestAProjectStopsAtItsHardLimit(t *testing.T) { eachFS(t, 64, projectStopsA
 // limit is the pre-step for one project: its pool of one, then d tagged.
 func limit(t *testing.T, q *FS, d string, id uint32, bytes, inodes int64) {
 	t.Helper()
-	must(t, q.SetPool(Pool{First: id, Size: 1, Bytes: bytes, Inodes: inodes}))
+	pools, err := pool.Open(d)
+	must(t, err)
+	must(t, pools.SetPool(pool.Pool{First: id, Size: 1, Bytes: bytes, Inodes: inodes}))
 	must(t, q.TagDir(d, id))
 }
 
@@ -197,15 +200,12 @@ func TestProjectZeroIsRefused(t *testing.T) {
 	if err := q.TagDir(root, 0); err == nil {
 		t.Fatal("tagged a directory with project 0")
 	}
-	if err := q.SetPool(Pool{First: 0, Size: 1, Bytes: 1 << 20, Inodes: 1}); err == nil {
-		t.Fatal("set limits on project 0")
-	}
 }
 
 func TestOpenRefusesAFileSystemWithoutQuotas(t *testing.T) {
 	// The test's temporary directory is on a file system mounted without
 	// prjquota (tmpfs or the runner's root).
-	if _, err := Open(t.TempDir()); !errors.Is(err, ErrUnsupported) {
+	if _, err := Open(t.TempDir()); !errors.Is(err, pool.ErrUnsupported) {
 		t.Fatalf("Open on a plain file system: %v", err)
 	}
 }

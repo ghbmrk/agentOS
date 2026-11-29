@@ -88,8 +88,9 @@ var controlPath = map[string][]string{
 	// below, whose rules refuse third-party imports; TestAgentosdLinks-
 	// NoInference holds it instead, through netOK.
 	// It serves the worker-machine tools (workers, CAP-8) on the live guest
-	// plane. It opens the machines' disk quotas (quota, RES-4); quota
-	// imports golang.org/x/sys/unix, so like clock it is held by
+	// plane. It opens the machines' disk quotas (quota, RES-4) and reads
+	// their pools' budgets (quota/pool); both import golang.org/x/sys/unix,
+	// so like clock they are held by
 	// TestAgentosdLinksNoInference through netOK. It hands the modem
 	// link's state to the page's socket as a localapi.Line (P2-2w d2a).
 	// It changes where updates come from (follow, OSS-10): the follow
@@ -120,7 +121,7 @@ var controlPath = map[string][]string{
 	// It hosts the follow clerk on kernel/proc's clerk socket, under the
 	// owner's anchors read with clerk/handoff (#3430); kernel/proc serves
 	// and dials only unix sockets (netOK in inference_test.go).
-	"cmd/agentosd": {"daemon", "admission", "cgroup", "budget", "accel", "vm", "vm/gvisor", "guest", "meter", "modelroute", "journal", "owner", "change", "loops", "question", "clock", "grants", "workers", "quota", "modemlink", "guesterr", "localapi", "localsrv", "sockets", "follow", "update", "bridgeproto", "modem", "control", "mail", "mail/mailsock", "verb", "provagent", "owner/notice", "owner/notice/noticesock", "infer", "infer/supervise", "vision", "vision/supervise", "checker/checkersock", "localsrv/accountsock", "owner/kernelsock", "kernel/key", "kernel/privfile", "backup", "kernel/proc", "follow/followclerk", "clerk/handoff"},
+	"cmd/agentosd": {"daemon", "admission", "cgroup", "budget", "accel", "vm", "vm/gvisor", "guest", "meter", "modelroute", "journal", "owner", "change", "loops", "question", "clock", "grants", "workers", "quota", "quota/pool", "modemlink", "guesterr", "localapi", "localsrv", "sockets", "follow", "update", "bridgeproto", "modem", "control", "mail", "mail/mailsock", "verb", "provagent", "owner/notice", "owner/notice/noticesock", "infer", "infer/supervise", "vision", "vision/supervise", "checker/checkersock", "localsrv/accountsock", "owner/kernelsock", "kernel/key", "kernel/privfile", "backup", "kernel/proc", "follow/followclerk", "clerk/handoff"},
 }
 
 // compositionRoot links the machine plane, so its transitive dependencies
@@ -136,7 +137,7 @@ var machinePlane = map[string]struct {
 	allowed []string
 	forbid  []string
 }{
-	"vm":         {[]string{"admission", "cgroup", "vm/overlay", "quota"}, forbiddenStd},
+	"vm":         {[]string{"admission", "cgroup", "vm/overlay", "quota", "quota/pool"}, forbiddenStd},
 	"vm/overlay": {nil, []string{"net", "net/http", "net/rpc", "net/smtp", "os/exec", "plugin", "unsafe", "C"}},
 	"vm/gvisor":  {[]string{"vm", "vm/overlay", "quota", "childproc", "cgroup"}, []string{"net", "net/http", "net/rpc", "net/smtp", "os/exec", "plugin", "unsafe", "C"}},
 	// photo re-encodes owner photos through agentos-photo in a one-shot

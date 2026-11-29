@@ -36,8 +36,9 @@ root cmd/agentos-port1
 root sockets/peers
 # The broker's disk quota step (IMG-quota-out-of-core, #6829): agentosd.service's
 # ExecStartPre=+-/usr/lib/agentos/agentos-quota-pool runs as root at every broker start and sets the
-# machines' quota pools' limits. It links broker/quota and the standard library only.
-root quota
+# machines' quota pools' limits. It links broker/quota/pool (the limit setting alone; tagging and
+# reading are broker/quota, outside the core) and the standard library only.
+root quota/pool
 root cmd/agentos-quota-pool
 
 allow golang.org/x/sys/unix

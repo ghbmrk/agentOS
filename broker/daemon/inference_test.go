@@ -142,11 +142,16 @@ var netOK = map[string]allowance{
 			"syscall.MS_NOSUID", "syscall.MS_PRIVATE", "syscall.Mount", "syscall.O_CLOEXEC", "syscall.O_DIRECTORY",
 			"syscall.O_RDONLY", "syscall.Open", "syscall.SysProcAttr", "syscall.Unmount"}},
 	// Per-machine disk quotas (RES-4, SR2-3).
-	"quota": {"quotactl_fd and FS_IOC_FS[GS]ETXATTR on the machines' directories; fstatfs to read a tagged directory's project use and limits (#6829); capget/capset to drop CAP_SYS_RESOURCE on one thread; O_NOFOLLOW to tag a tree without following links, and O_DIRECTORY|O_NOFOLLOW to open a directory refusing a link or FIFO (REV-CHK-links, #3945); no network client",
+	"quota": {"FS_IOC_FS[GS]ETXATTR on the machines' directories; fstatfs to read a tagged directory's project use and limits (#6829); capget/capset to drop CAP_SYS_RESOURCE on one thread; O_NOFOLLOW to tag a tree without following links, and O_DIRECTORY|O_NOFOLLOW to open a directory refusing a link or FIFO (REV-CHK-links, #3945); no network client",
 		[]string{"golang.org/x/sys/unix.CAP_SYS_RESOURCE", "golang.org/x/sys/unix.CapUserData", "golang.org/x/sys/unix.CapUserHeader",
 			"golang.org/x/sys/unix.Capget", "golang.org/x/sys/unix.Capset", "golang.org/x/sys/unix.LINUX_CAPABILITY_VERSION_3",
-			"golang.org/x/sys/unix.SYS_IOCTL", "golang.org/x/sys/unix.SYS_QUOTACTL_FD", "golang.org/x/sys/unix.Syscall", "golang.org/x/sys/unix.Syscall6",
-			"golang.org/x/sys/unix.ENOENT", "golang.org/x/sys/unix.Fstatfs", "golang.org/x/sys/unix.Statfs_t", "syscall.O_DIRECTORY", "syscall.O_NOFOLLOW"}},
+			"golang.org/x/sys/unix.SYS_IOCTL", "golang.org/x/sys/unix.Syscall",
+			"golang.org/x/sys/unix.Fstatfs", "golang.org/x/sys/unix.Statfs_t", "syscall.O_DIRECTORY", "syscall.O_NOFOLLOW"}},
+	// The quota pools' limits (IMG-quota-out-of-core, #6829): linked by
+	// agentosd for the pools' budgets; only agentos-quota-pool sets them.
+	"quota/pool": {"quotactl_fd to check a file system has project quotas and to read and set a project's limits; O_DIRECTORY|O_NOFOLLOW to open a directory refusing a link or FIFO (REV-CHK-links, #3945); no network client",
+		[]string{"golang.org/x/sys/unix.SYS_QUOTACTL_FD", "golang.org/x/sys/unix.Syscall6", "golang.org/x/sys/unix.ENOENT",
+			"syscall.O_DIRECTORY", "syscall.O_NOFOLLOW"}},
 	// The box clock check (P2-9, W9 links it for question deadlines).
 	"clock": {"read-only adjtimex (is NTP synced) and CLOCK_BOOTTIME; O_NOFOLLOW on its state and sysfs reads (REV-CHK-links, #3945); no network client",
 		[]string{"golang.org/x/sys/unix.Adjtimex", "golang.org/x/sys/unix.CLOCK_BOOTTIME", "golang.org/x/sys/unix.ClockGettime", "golang.org/x/sys/unix.STA_UNSYNC", "golang.org/x/sys/unix.TIME_ERROR", "golang.org/x/sys/unix.Timespec", "golang.org/x/sys/unix.Timex", "syscall.O_NOFOLLOW"}},
@@ -197,9 +202,10 @@ var netOK = map[string]allowance{
 // escapeOK are the broker packages in the graph allowed an escape hatch
 // import (escapes), and why.
 var escapeOK = map[string]map[string]string{
-	"vm/gvisor": {"os/exec": "starts runsc, the only executable (vm/gvisor TestOnlyRunscIsExecuted)"},
-	"clock":     {"os/exec": "runs /usr/bin/chronyc for read-only sync queries, the only executable (clock TestOnlyChronycIsExecuted; HOST-1b)"},
-	"quota":     {"unsafe": "hands the quotactl and fsxattr structs to the kernel"},
+	"vm/gvisor":  {"os/exec": "starts runsc, the only executable (vm/gvisor TestOnlyRunscIsExecuted)"},
+	"clock":      {"os/exec": "runs /usr/bin/chronyc for read-only sync queries, the only executable (clock TestOnlyChronycIsExecuted; HOST-1b)"},
+	"quota":      {"unsafe": "hands the fsxattr struct to the kernel"},
+	"quota/pool": {"unsafe": "hands the quotactl structs to the kernel"},
 	// LOOP-7's runners (P3-4b-3a, design A in cmd/agentosd ASSUMPTIONS):
 	// each runs only a file directly in its release directory, a constant
 	// in agentosd, never a link and never a path from configuration or
@@ -215,7 +221,7 @@ var escapeOK = map[string]map[string]string{
 // rawOK are the syscall numbers besides SYS_IOCTL a broker package may
 // pass to a raw Syscall, and why: a raw call could otherwise open a socket.
 var rawOK = map[string]map[string]string{
-	"quota": {"golang.org/x/sys/unix.SYS_QUOTACTL_FD": "reads and sets project quotas (RES-4)"},
+	"quota/pool": {"golang.org/x/sys/unix.SYS_QUOTACTL_FD": "reads and sets project quotas (RES-4)"},
 	"owner/kernelsock": {
 		"golang.org/x/sys/unix.SYS_SETRESUID": "sets one thread's effective uid to the owner side's and back to root's (#2682)",
 		"golang.org/x/sys/unix.SYS_GETEUID":   "checks the thread's effective uid took (#2682)",

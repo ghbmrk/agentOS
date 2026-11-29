@@ -103,7 +103,7 @@ class NoQuotaOffTest(unittest.TestCase):
     def test_the_quota_pools_are_set_first_for_the_brokers_budgets(self):
         # #6829: after the drive check and before the broker, agentos-quota-pool sets the pools' limits
         # with full privileges ("+"), its failure not stopping the broker ("-"), which then keeps machines
-        # off. Its defaults are the broker's (quota.Default*): CANON passes none of the sizing flags, so
+        # off. Its defaults are the broker's (pool.Default*): CANON passes none of the sizing flags, so
         # both read them; a CANON that sets one must pass it to the step too.
         pre = [v for sec, k, v in finalize.config_lines(UNIT.read_bytes())
                if sec == "Service" and k == "ExecStartPre"]

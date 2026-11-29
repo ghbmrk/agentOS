@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ghbmrk/agentos/broker/quota"
+	"github.com/ghbmrk/agentos/broker/quota/pool"
 	"github.com/ghbmrk/agentos/broker/quota/quotatest"
 	"github.com/ghbmrk/agentos/broker/vm"
 )
@@ -18,7 +18,7 @@ import (
 func TestMachinesNeedADiskQuotaUnlessDeclaredOff(t *testing.T) {
 	plain := t.TempDir() // no project quotas here
 	q, off, err := machineQuota("on", plain)
-	if !errors.Is(err, quota.ErrUnsupported) || !strings.Contains(err.Error(), "-disk-quota=off") || q != nil || off {
+	if !errors.Is(err, pool.ErrUnsupported) || !strings.Contains(err.Error(), "-disk-quota=off") || q != nil || off {
 		t.Fatalf("on, without quotas: %v %v %v", q, off, err)
 	}
 	if q, off, err := machineQuota("off", plain); err != nil || q != nil || !off {
@@ -47,7 +47,7 @@ func TestQuotasOffIsAStatusLine(t *testing.T) {
 	if n := quotaNote(true, nil); !strings.Contains(n, "could fill the disk") {
 		t.Fatalf("declared off: %q", n)
 	}
-	if n := quotaNote(false, quota.ErrUnsupported); !strings.Contains(n, "can't limit") {
+	if n := quotaNote(false, pool.ErrUnsupported); !strings.Contains(n, "can't limit") {
 		t.Fatalf("unavailable: %q", n)
 	}
 	if n := quotaNote(false, errors.New("mkdir /x: read-only file system")); !strings.Contains(n, "could not be set up") || strings.Contains(n, "/") {
