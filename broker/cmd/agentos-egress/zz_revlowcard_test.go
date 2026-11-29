@@ -3,6 +3,7 @@ package main
 // REQ: REC-4, CH-3
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 
@@ -67,15 +68,17 @@ func TestRefusedBeginKeepsPending(t *testing.T) {
 	}
 }
 
-// An authorized begin replaces the waiting rotation: the earlier one's
-// commit answers gone, and the new one's lands.
+// An authorized begin replaces the waiting rotation: the earlier one is
+// cancelled (its Pending lapses, wiping its copy of the typed passphrase),
+// its commit answers gone, and the new one's lands.
 func TestAuthorizedBeginReplacesPending(t *testing.T) {
 	x := newCardRig(t)
 	x.open(t)
-	if code, _ := x.begin(t, map[string]any{"code": x.next(), "parts": []string{"setup"}}); code != http.StatusOK {
-		t.Fatal("begin A")
+	a := newRotationID()
+	pa, err := x.c.beginRotation(rotateBegin{ID: a, Code: x.next(), Parts: []string{"setup"}})
+	if err != nil {
+		t.Fatal("begin A:", err)
 	}
-	a := x.id
 	if code, _ := x.begin(t, map[string]any{"recovery": x.rk.Text(), "parts": []string{"setup"}}); code != http.StatusOK {
 		t.Fatal("begin B")
 	}
@@ -83,6 +86,14 @@ func TestAuthorizedBeginReplacesPending(t *testing.T) {
 	late.ID = a
 	if code, _ := x.commit(t, late); code != http.StatusGone {
 		t.Fatalf("A's commit after an authorized begin: %d", code)
+	}
+	// Called directly, A's own Pending is spent: a replaced rotation that
+	// was only overwritten, not cancelled, would commit here.
+	x.c.rot.mu.Lock()
+	box := x.c.rot.box
+	x.c.rot.mu.Unlock()
+	if _, err := pa.Commit(box, recovery.Card{SetupSecret: late.SetupSecret, SetupCode: late.SetupCode}, x.clk.now()); !errors.Is(err, recovery.ErrPendingLapsed) {
+		t.Fatalf("the replaced rotation was not cancelled: %v", err)
 	}
 	next := nextSetup(t)
 	if code, out := x.commit(t, next); code != http.StatusOK {
