@@ -158,9 +158,12 @@ via /usr/lib/x86_64-linux-gnu/libpopt.so.0.*
 # entry pins the bytes whose dlsym calls were read, as [glob] entries do; a file's own dlsym import always
 # counts, and an entry that a lookup's sources do not include fails.
 
-# libsystemd-shared (systemd 257): dlsym_many_or_warn (src/basic/dlfcn-util.c) resolves the
-# DLSYM_ARG(name) list its callers spell (idn-util.c, bpf-dlopen.c, cryptsetup-util.c and the other
-# *-util.c loaders), userdb.c looks up "_nss_systemd_block", and tpm2-util.c TSS2_TCTI_INFO_SYMBOL.
+# libsystemd-shared (systemd 257.13): its dlsym calls are userdb.c's "_nss_systemd_block", tpm2-util.c's
+# TSS2_TCTI_INFO_SYMBOL and dlfcn-util.c's dlsym_many_or_warnv, which resolves the DLSYM_ARG(name) list
+# the library's own loaders spell (idn-util.c, bpf-dlopen.c, cryptsetup-util.c and the other *-util.c).
+# A caller's names reach dlsym_many_or_warnv only through the exports dlsym_many_or_warn_sentinel and
+# dlopen_many_sym_or_warn_sentinel (libshared.sym exports every symbol), which the sweep counts as lookup
+# functions of their own (LOOKUP_FUNCS; #6484), as it does libcrypto's DSO exports below.
 /usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-*.so sha256=9f6f06ff4883d23eee5e628c625878e8bc7f60613e945e04ead7793ae969f37c pkg=libsystemd-shared ver=257.13-1~deb13u1 syms=dlsym
 
 # libpam (Linux-PAM 1.7.0): pam_handlers.c _load_module resolves the pam_sm_* names its switch spells
