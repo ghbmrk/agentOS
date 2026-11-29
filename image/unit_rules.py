@@ -1250,6 +1250,14 @@ PID1_NAME_SPECIFIERS = "abBgGHijlmMnNopuUvwWA"
 PID1_HEX_SPECIFIERS = "mb"  # 32 hex digits: never empty, '.' or '..'
 
 
+def may_vanish(c):
+    """Whether path component C (%% as NUL), holding a specifier, may expand to '', '.' or '..': its fixed
+    bytes are all dots and it holds no hex specifier. systemd's path_simplify drops a '' or '.' component of
+    a *Directory= path after expansion (and refuses '..'); elsewhere the kernel would read it."""
+    return "%" in c and not re.sub(r"%.", "", c).strip(".") and not set(re.findall(r"%(.?)", c)) & set(
+        PID1_HEX_SPECIFIERS)
+
+
 def specifier_word(q, dirs=False):
     """Absolute word Q (%% as NUL) holding a specifier, as a made path: PID1_UNREAD if a specifier in it may
     hold a '/' (not in PID1_NAME_SPECIFIERS), if a .. step follows the cut, or, unless DIRS (a *Directory=
@@ -1264,7 +1272,7 @@ def specifier_word(q, dirs=False):
         letters = re.findall(r"%(.?)", c)
         if any(x not in PID1_NAME_SPECIFIERS for x in letters):
             return PID1_UNREAD
-        if not dirs and not re.sub(r"%.", "", c).strip(".") and not set(letters) & set(PID1_HEX_SPECIFIERS):
+        if not dirs and may_vanish(c):
             return PID1_UNREAD
     out = PrefixPath(q.split("%")[0].replace("\0", "%"))
     out.whole = q  # planted_ways reads the steps after the cut
@@ -1425,11 +1433,12 @@ def canonical(p, finals):
 
 
 def way_steps(m):
-    """Made path M (pid1_made) as its steps after /, each (text, open): a step holding a specifier is open, any
-    name its fixed text begins (a name specifier holds no '/')."""
+    """Made path M (pid1_made) as its steps after /, each (text, open, gone): a step holding a specifier is
+    open, any name its fixed text begins (a name specifier holds no '/'), and GONE if it may expand to nothing
+    (may_vanish: systemd's path_simplify then drops it from a *Directory= path)."""
     whole = getattr(m, "whole", None)
-    return ([(c.split("%")[0].replace("\0", "%"), "%" in c) for c in whole.split("/")[1:]] if whole is not None
-            else [(c, False) for c in m.split("/")[1:] if c])
+    return ([(c.split("%")[0].replace("\0", "%"), "%" in c, may_vanish(c)) for c in whole.split("/")[1:]]
+            if whole is not None else [(c, False, False) for c in m.split("/")[1:] if c])
 
 
 def step_meets(a, b):
@@ -1440,14 +1449,16 @@ def step_meets(a, b):
 
 
 def way_entries(steps, n, links):
-    """The entries PID 1 may step on walking the first N of STEPS (way_steps), and every way those N may
-    resolve: at each step, the entry it names (an open one may name any entry its text begins) and, for each
-    link at that entry's path (LINKS, by depth: (its steps, its end's)), the link's end, which the walk then
-    goes on from (#6822 L3 1 and delta 1: a specifier step may name a link). A link's end is resolved, so
-    each step of the walk consumes one of STEPS, and it ends within N."""
+    """The entries PID 1 may step on walking the first N of STEPS (way_steps; None, all), and every way those N may
+    resolve. A specifier step is read as each thing its expansion may be (#6822 L3 rounds 1-3): nothing (a GONE
+    step, which leaves the way as it was), any one entry its fixed text begins, or any link at that entry's
+    path (LINKS, by depth: (its steps, its end's)), whose resolved end the walk then goes on from; a fixed
+    step is its entry, or the link's end if a link is there. Each step of the walk consumes one of STEPS, so
+    it ends within N."""
     seen, ways = set(), {()}
-    for t in steps[:n]:
-        nxt = set()
+    for t, o, gone in steps[:n]:
+        t = (t, o)
+        nxt = set(ways) if gone else set()
         for r in ways:
             raw = r + (t,)
             seen.add(raw)
@@ -1473,10 +1484,10 @@ def planted_ways(made, finals):
             ks = tuple((c, False) for c in k.split("/") if c)
             links.setdefault(len(ks), []).append((ks, tuple((c, False) for c in e.split("/") if c)))
     dirs = [("/" + d, steps, None) for d in FINALIZE.WORLD_WRITABLE + FINALIZE.SERVICE_DIRS
-            for steps in way_entries(way_steps("/" + d), 99, links)[1]]
+            for steps in way_entries(way_steps("/" + d), None, links)[1]]
     dirs += [(m, steps, i) for i, (m, why) in enumerate(made)
              if m is not PID1_UNREAD and why.split("=", 1)[0] in FINALIZE.UNIT_MADE_DIRS
-             for steps in way_entries(way_steps(m), 99, links)[1]]
+             for steps in way_entries(way_steps(m), None, links)[1]]
     out = []
     for i, (m, why) in enumerate(made):
         if m is PID1_UNREAD:

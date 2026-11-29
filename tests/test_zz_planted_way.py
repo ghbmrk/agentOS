@@ -111,6 +111,22 @@ class PlantedWayTest(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, re.escape("names %s, which steps below %s," % (made, under))):
                     run(["[Socket]\nListenStream=%s\n" % line], files=files)
 
+    def test_a_specifier_step_may_expand_to_nothing(self):
+        # #6822 L3 round 3: systemd's path_simplify drops an empty or '.' component of a *Directory= path, so
+        # c/%i/x/y/z may be /var/lib/c/x/y/z, which is /tmp/z through the tree's links
+        files = {"/var/lib/c/x": "-> /srv/m", "/srv/m/y": "-> /tmp", "/srv/m/.keep": ""}
+        for value in ("c/x/y/z", "c/%i/x/y/z", "c/%i%j/x/y/z", "c/.%i/x/y/z", "c/x/%i/y/z"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(SystemExit, "which steps below /tmp,"):
+                    run(["[Service]\nStateDirectory=%s\n" % value], files=files)
+        # a component with a fixed byte other than '.', or a hex specifier, never vanishes
+        for value in ("c/a%i/x/y/z", "c/%m/x/y/z"):
+            with self.subTest(value=value):
+                self.assertEqual(run(["[Service]\nStateDirectory=%s\n" % value], files=files), ({}, {}))
+        # a made directory may be shorter too: q/%i may be /var/lib/q itself, so a path below it counts
+        self.refused(["[Service]\nUser=nobody\nStateDirectory=q/%i\n",
+                      "[Socket]\nListenStream=/var/lib/q/x/s\n"], "/var/lib/q/x/s", "/var/lib/q/")
+
     def test_a_specifier_step_that_may_name_a_link_may_name_a_plain_entry_too(self):
         # /t%i may be the link /tx (to /etc) or /tmp
         with self.assertRaisesRegex(SystemExit, re.escape("names /t, which steps below /tmp,")):
