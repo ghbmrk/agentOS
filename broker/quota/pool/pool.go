@@ -78,7 +78,7 @@ type FS struct {
 
 // Open checks that dir's file system enforces project quotas.
 func Open(dir string) (*FS, error) {
-	f, err := openDir(dir)
+	f, err := OpenDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +95,7 @@ func (q *FS) SetPool(p Pool) error {
 	if p.First == 0 || p.Size == 0 || p.First+p.Size < p.First || p.Bytes <= 0 || p.Inodes <= 0 {
 		return fmt.Errorf("quota: pool %+v: want IDs above 0 and both limits set", p)
 	}
-	f, err := openDir(q.dir)
+	f, err := OpenDir(q.dir)
 	if err != nil {
 		return err
 	}
@@ -114,8 +114,9 @@ func (q *FS) SetPool(p Pool) error {
 	return nil
 }
 
-// openDir opens a directory, refusing a link or any other kind at the path
-// (REV-CHK-links, #3945): a FIFO planted there would hang the open.
-func openDir(p string) (*os.File, error) {
+// OpenDir opens a directory to set, tag or query its quotas, refusing a
+// link or any other kind at the path (REV-CHK-links, #3945): a FIFO planted
+// there would hang the open.
+func OpenDir(p string) (*os.File, error) {
 	return os.OpenFile(p, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 }

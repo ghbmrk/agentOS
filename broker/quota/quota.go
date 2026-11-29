@@ -56,7 +56,7 @@ func (q *FS) TagDir(dir string, id uint32) error {
 	if id == 0 {
 		return errors.New("quota: project 0 is every untagged file")
 	}
-	f, err := openDir(dir)
+	f, err := pool.OpenDir(dir)
 	if err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (q *FS) Project(path string) (uint32, error) {
 // Usage reports, through statfs on dir, the use and limits of project id,
 // which dir must be tagged with. It needs no capability.
 func (q *FS) Usage(dir string, id uint32) (Usage, error) {
-	f, err := openDir(dir)
+	f, err := pool.OpenDir(dir)
 	if err != nil {
 		return Usage{}, err
 	}
@@ -131,10 +131,3 @@ func (q *FS) Usage(dir string, id uint32) (Usage, error) {
 // credentials it was made with. The capability is restored afterwards. fn
 // must do its work on the calling goroutine.
 func Enforced(fn func() error) error { return enforced(fn) }
-
-// openDir opens a directory to tag or query it, refusing a link or any
-// other kind at the path (REV-CHK-links, #3945): a FIFO planted there would
-// hang the open.
-func openDir(p string) (*os.File, error) {
-	return os.OpenFile(p, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-}
