@@ -56,7 +56,8 @@ inert  github.com/ghbmrk/agentos/broker/kernel/privfile -- checks and replaces a
 inert  github.com/ghbmrk/agentos/broker/kernel/secret -- holds a key behind a pointer to a pointer; decodes nothing
 inert  github.com/ghbmrk/agentos/broker/procguard -- process hardening; decodes nothing
 inert  github.com/ghbmrk/agentos/broker/provagent -- declares plan routes as values
-inert  github.com/ghbmrk/agentos/broker/quota -- sets disk quotas; decodes nothing
+inert  github.com/ghbmrk/agentos/broker/quota -- tags directories with quota projects and reads their use; decodes nothing
+inert  github.com/ghbmrk/agentos/broker/quota/pool -- sets and reads the quota pools' limits; decodes nothing
 inert  github.com/ghbmrk/agentos/broker/reversible -- declarations as values
 inert  github.com/ghbmrk/agentos/broker/routerule -- rule types as values
 inert  github.com/ghbmrk/agentos/broker/sendrules -- recipient rules over parsed values
