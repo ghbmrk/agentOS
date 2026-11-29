@@ -7,6 +7,17 @@ const b64u = {
 };
 const say = t => { document.getElementById("result").textContent = t; };
 
+// Each enrolment screen states on its Status line whether a passkey is in
+// force, so every fallback keys the owner's next step to that one line
+// rather than to which code a form asks for (#6821 step back). The server
+// draws the line; the script redraws it only when an answer settles it.
+const ENROLLED = "Status: your passkey is enrolled.", NONE = "Status: no passkey is enrolled.",
+  UNKNOWN = "Status: not known until the enforcer answers.";
+const state = t => { document.getElementById("state").textContent = t; };
+const REOPEN = "Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and read its Status line. " +
+  "If it says your passkey is enrolled, open the home page and tap Make a new recovery code with your passkey. " +
+  "If it says no passkey is enrolled, enrol with the code inside the case.";
+
 async function tap(challenge, rp) {
   const c = await navigator.credentials.get({ publicKey: {
     challenge: b64u.dec(challenge), rpId: rp, userVerification: "required", timeout: 120000 } });
@@ -79,6 +90,9 @@ let pending = null, pw = "";
 // the card alone, then asks for its last four characters before it offers
 // the switch.
 function shown(r) {
+  // An enrolling answer: the join step enrols nothing; any other answer
+  // means a passkey is in force (a recovery's new one replaces it later).
+  state(r.join ? NONE : ENROLLED);
   for (const f of document.querySelectorAll("form")) f.hidden = true;
   document.getElementById("shown").hidden = false;
   document.getElementById("recovery-box").hidden = !r.recovery;
@@ -135,7 +149,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (err.status === 410) {
         // The kept tap expired or a restart dropped it: no retry can work.
         document.getElementById("rejoin").hidden = true;
-        say("Not switched: this enrolment has ended. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
+        state(UNKNOWN);
+        say("Not switched: this enrolment has ended. " + REOPEN + " Enrolling again shows the same Owner Wi-Fi.");
         return;
       }
       if (err.body && !err.body.switching) { say("Not switched: " + err.message + ". The setup Wi-Fi is still on; try again in a minute."); hb.disabled = false; return; }
@@ -156,18 +171,24 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (r.enrolled) {
         // The same tap again after an enrolment whose answer was lost.
         pending = null; document.getElementById("finish").hidden = true;
+        state(ENROLLED);
         document.getElementById("net-join").hidden = true;
         document.getElementById("net-new").hidden = false;
         say("Enrolled: your passkey is in force, but its recovery code did not reach this phone. On the Owner Wi-Fi, open the home page, tap Make a new recovery code with your passkey and write the new code down.");
         return;
       } else { pending = null; shown(r); say(""); }
     } catch (err) {
+      // A Finish refused as switching enrolled nothing. Any other refusal,
+      // or a lost answer, has more than one cause (an enrolment that
+      // ended, or one that took effect with its answer lost), so the
+      // Status line claims neither and a refusal sends the owner to the
+      // reopened page's own Status line.
       if (err.body && err.body.switching) say("The switch to your Owner Wi-Fi is still running. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
-      // A refusal here has more than one cause (an enrolment that ended,
-      // or one that took effect with its answer lost), so the words
-      // claim neither: the reopened page shows which.
-      else say(err.body ? "Finish enrolling was refused: " + err.message + ". Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi. If it asks for the code inside the case, enrol with it. If it asks for a recovery code instead, you are already enrolled: open the home page and tap Make a new recovery code with your passkey."
-        : "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+      else {
+        state(UNKNOWN);
+        say(err.body ? "Finish enrolling was refused: " + err.message + ". " + REOPEN
+          : "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+      }
     }
     fb.disabled = false;
   });

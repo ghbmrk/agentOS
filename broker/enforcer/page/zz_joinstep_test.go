@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -78,23 +79,53 @@ func TestEnrolSwitchingMarked(t *testing.T) {
 	}
 }
 
-// TestEnrolFallbackKeyedToScreen (HW-10; #6821 UX round 3): the "page
-// closed" fallback on the enrol screen keys the owner's next step to what
-// the reopened screen asks for (the case code, or a recovery code once a
-// passkey is in force), never to a refused code, which a typo also
-// causes. Catches an instruction that infers enrolment from a refusal.
-func TestEnrolFallbackKeyedToScreen(t *testing.T) {
-	b, err := files.ReadFile("templates/enrol.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(b)
-	for _, want := range []string{"If it asks for the code inside the case, enrol with it.", "If it asks for a recovery code instead, you are already enrolled", `<label>Recovery code<br>`} {
-		if !strings.Contains(s, want) {
-			t.Errorf("enrol screen lacks %q", want)
+// TestEnrolScreenStatesItsStatus (HW-10, ENF-c-7; #6821 step back): every
+// enrolment screen, rendered as the book moves through first boot, a
+// passkey in force, a recovery waiting and a factory reset, opens with one
+// Status line, and it names exactly one of the two conditions the "page
+// closed" fallback keys the owner's next step to. The fallback names no
+// code a form asks for, since the enrolled screen's reset form asks for
+// the case code too. Catches a fallback condition with two causes, and a
+// screen that states no status or the wrong one.
+func TestEnrolScreenStatesItsStatus(t *testing.T) {
+	const (
+		enrolled = "your passkey is enrolled"
+		none     = "no passkey is enrolled"
+	)
+	line := regexp.MustCompile(`<p id="state">([^<]*)</p>`)
+	g := newEnrolScreens(t)
+	dir := t.TempDir()
+	check := func(name, want string) {
+		t.Helper()
+		_, page := g.screen(dir, name)
+		got := line.FindAllStringSubmatch(page, -1)
+		if len(got) != 1 {
+			t.Fatalf("%s screen: %d Status lines", name, len(got))
+		}
+		s := got[0][1]
+		if s != "Status: "+want+"." || strings.Contains(s, enrolled) == strings.Contains(s, none) {
+			t.Errorf("%s screen states %q, want %q", name, s, want)
+		}
+		f := regexp.MustCompile(`<p id="finish-text">([^<]*)</p>`).FindStringSubmatch(page)
+		if f == nil || !strings.Contains(f[1], "read its Status line. If it says "+enrolled+",") || !strings.Contains(f[1], "If it says "+none+", enrol with the code inside the case.") {
+			t.Errorf("%s screen's fallback is not keyed to the Status line: %v", name, f)
+		}
+		if strings.Contains(page, "If it asks for") {
+			t.Errorf("%s screen keys a step to the code a form asks for", name)
 		}
 	}
-	if strings.Contains(s, "is refused, you are already enrolled") {
-		t.Error("enrol screen infers enrolment from a refused code")
+	check("factory", none)
+	code := g.enrol(caseCode)
+	check("enrolled", enrolled)
+	g.enrol(code)
+	if _, ok := g.book.Recovery(); !ok {
+		t.Fatal("no recovery waiting")
 	}
+	check("waiting", enrolled)
+	if err := g.book.FactoryReset(caseCode); err != nil {
+		t.Fatal(err)
+	}
+	check("reset", none)
+	g.enrol(caseCode)
+	check("re-enrolled", enrolled)
 }

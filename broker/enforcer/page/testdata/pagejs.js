@@ -30,6 +30,8 @@ function dom(html) {
       replaceChildren(...c) { this.children = c; }, prepend(c) { this.children.unshift(c); },
     };
     if (tag === "div") divs.push(el);
+    // A paragraph with an id keeps the text the server drew in it.
+    if (tag === "p" && el.id) el.textContent = html.slice(m.index + m[0].length).split("<")[0];
     for (const d of ["rp", "action", "target", "confirm"]) {
       const v = attr("data-" + d);
       if (v !== null) el.dataset[d] = v;
@@ -99,7 +101,23 @@ const shownOnly = (el, ids) => {
   for (const id of ["net-join", "net-new", "net-kept", "rejoin", "finish"]) assert.equal(el[id].hidden, !ids.includes(id), id);
 };
 
+// The Status line each screen states as the server drew it (#6821 step
+// back); the script must redraw it with these same words.
+const statusOf = html => dom(html).byId.state.textContent;
+const NONE = statusOf(factoryHTML), ENROLLED = statusOf(enrolledHTML), UNKNOWN = "Status: not known until the enforcer answers.";
+// The screen's own "page closed" fallback, which every refusal repeats.
+const REOPEN = "Open this page again, " + dom(factoryHTML).byId["finish-text"].textContent.split("If this page closed, open it again, ")[1];
+
 const cases = {
+  // Each screen states its status, and the fallback keys the next step
+  // to that line alone, each condition true on one kind of screen only.
+  async statusStated() {
+    assert.equal(NONE, "Status: no passkey is enrolled.");
+    assert.equal(statusOf(resetHTML), NONE);
+    assert.equal(ENROLLED, "Status: your passkey is enrolled.");
+    assert.match(REOPEN, /read its Status line\. If it says your passkey is enrolled, open the home page and tap Make a new recovery code with your passkey\. If it says no passkey is enrolled, enrol with the code inside the case\.$/);
+    for (const s of [NONE, ENROLLED, UNKNOWN]) assert.equal([/your passkey is enrolled/, /no passkey is enrolled/].filter(r => r.test(s)).length, s === UNKNOWN ? 0 : 1, s);
+  },
   // The first enrolment (#6338): the join step shows the card while the
   // setup Wi-Fi is up, the last four unlock the switch, whose answer is
   // lost with the setup Wi-Fi, and the same tap sent from the Owner Wi-Fi
@@ -108,8 +126,10 @@ const cases = {
     const { el, posted, bodies } = run(factoryHTML, { "/enrol/begin": begin,
       "/enrol/finish": [[200, { join: true, id: "t", network: card(true) }], [200, { recovery: "ABCD-EFGH", network: card(true) }]],
       "/enrol/handover": [0, null] });
+    assert.equal(el.state.textContent, NONE);
     await submit(el, "enrol");
     assert.equal(el.result.textContent, "");
+    assert.equal(el.state.textContent, NONE);
     assert.equal(el.enrol.hidden, true);
     assert.equal(el.shown.hidden, false);
     assert.equal(el["recovery-box"].hidden, true);
@@ -132,6 +152,7 @@ const cases = {
     assert.equal(el.result.textContent, "");
     assert.equal(el["recovery-box"].hidden, false);
     assert.equal(el.recovery.textContent, "ABCD-EFGH");
+    assert.equal(el.state.textContent, ENROLLED);
     shownOnly(el, ["net-new"]);
     assert.equal(el.qr.children.length, 1);
   },
@@ -151,9 +172,12 @@ const cases = {
     shownOnly(el, ["net-join", "finish"]);
     await el["finish-enrol"].listeners.click();
     assert.equal(el.result.textContent, "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+    // The lost answer may have enrolled: the line claims neither.
+    assert.equal(el.state.textContent, UNKNOWN);
     assert.equal(el["finish-enrol"].disabled, false);
     await el["finish-enrol"].listeners.click();
     assert.match(el.result.textContent, /^The switch did not finish/);
+    assert.equal(el.state.textContent, NONE);
     shownOnly(el, ["net-join", "rejoin"]);
     assert.equal(el.joined.hidden, true);
     assert.equal(el.handover.disabled, false);
@@ -166,7 +190,8 @@ const cases = {
     await submit(el, "enrol");
     await el.handover.listeners.click();
     await el["finish-enrol"].listeners.click();
-    assert.equal(el.result.textContent, "Finish enrolling was refused: Disk full. Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi. If it asks for the code inside the case, enrol with it. If it asks for a recovery code instead, you are already enrolled: open the home page and tap Make a new recovery code with your passkey.");
+    assert.equal(el.result.textContent, "Finish enrolling was refused: Disk full. " + REOPEN);
+    assert.equal(el.state.textContent, UNKNOWN);
     assert.equal(el["recovery-box"].hidden, true);
   },
   // Finish sent while the switch still pushes (#6821 L3 point 1): the
@@ -185,6 +210,7 @@ const cases = {
     shownOnly(el, ["net-join", "finish"]);
     await el["finish-enrol"].listeners.click();
     assert.equal(el.result.textContent, "The switch to your Owner Wi-Fi is still running. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
+    assert.equal(el.state.textContent, NONE);
     assert.equal(el["recovery-box"].hidden, true);
     assert.equal(el["finish-enrol"].disabled, false);
     await el["finish-enrol"].listeners.click();
@@ -202,7 +228,9 @@ const cases = {
     await el.handover.listeners.click();
     await el["finish-enrol"].listeners.click();
     assert.match(el.result.textContent, /^This page cannot be reached yet/);
+    assert.equal(el.state.textContent, UNKNOWN);
     await el["finish-enrol"].listeners.click();
+    assert.equal(el.state.textContent, ENROLLED);
     assert.equal(el.result.textContent, "Enrolled: your passkey is in force, but its recovery code did not reach this phone. On the Owner Wi-Fi, open the home page, tap Make a new recovery code with your passkey and write the new code down.");
     assert.doesNotMatch(el.result.textContent, /Not enrolled/);
     assert.equal(el["recovery-box"].hidden, true);
@@ -219,7 +247,8 @@ const cases = {
     await submit(el, "enrol");
     el.last4.listeners.input({ target: { value: "efgh" } });
     await el.handover.listeners.click();
-    assert.equal(el.result.textContent, "Not switched: this enrolment has ended. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
+    assert.equal(el.result.textContent, "Not switched: this enrolment has ended. " + REOPEN + " Enrolling again shows the same Owner Wi-Fi.");
+    assert.equal(el.state.textContent, UNKNOWN);
     assert.equal(el.handover.disabled, true);
     shownOnly(el, ["net-join"]);
   },
@@ -245,6 +274,7 @@ const cases = {
     const { el } = run(factoryHTML, { "/enrol/begin": begin, "/enrol/finish": [500, { error: "Disk full" }] });
     await submit(el, "enrol");
     assert.equal(el.result.textContent, "Not enrolled: Disk full");
+    assert.equal(el.state.textContent, NONE);
     assert.equal(el.enrol.hidden, false);
     assert.equal(el.enrol.button.disabled, false);
     assert.equal(el.shown.hidden, true);
@@ -266,6 +296,7 @@ const cases = {
     assert.equal(el.result.textContent, "");
     assert.equal(el.due.textContent, "Your new passkey replaces the old one at 10:10. Come back to this page after that to finish.");
     assert.equal(el.network.hidden, true);
+    assert.equal(el.state.textContent, ENROLLED);
   },
   // After a factory reset the owner is on the Owner network already.
   async afterReset() {
@@ -273,6 +304,8 @@ const cases = {
     await submit(el, "enrol");
     assert.equal(el.result.textContent, "");
     assert.equal(el.enrol.hidden, true);
+    assert.equal(statusOf(resetHTML), NONE);
+    assert.equal(el.state.textContent, ENROLLED);
     shownOnly(el, ["net-kept"]);
   },
   async afterResetFailed() {
