@@ -453,6 +453,8 @@ __asm__(".text\n.byte 0x48,0xb8\n.type fix_open,@function\nfix_open:\n  lea .Ls(
                                                 False),
             "a REX-prefixed indirect call between": ("lea .Ls(%rip),%rsi\n  lea fix_buf(%rip),%rax\n  .byte 0x48\n"
                                                      "  call *%rax\n  jmp dlsym@PLT", False),
+            "a lone REX word between (9afe81fc)": ("lea .Ls(%rip),%rsi\n  .byte 0x48,0x66\n  mov %edx,%eax\n  jmp dlsym@PLT",
+                                                   False),
             "a register mov between": ("lea .Ls(%rip),%rsi\n  mov %r15,%rdi\n  nop\n  jmp dlsym@PLT", True),
             "a memory mov between": ("lea .Ls(%rip),%rsi\n  mov (%rdx),%rdi\n  jmp dlsym@PLT", False),
             "any other instruction between": ("lea .Ls(%rip),%rsi\n  add $1,%rdi\n  jmp dlsym@PLT", False),
@@ -497,6 +499,9 @@ class ParseTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(wr.parse_insn(0x10, text).target, 0x1130)
         self.assertEqual(wr.parse_insn(0x10, "addr32 call 1130 <dlsym@plt>").mnem, "call")
+        for text in ("rex.W call *%rax", "data16 data16 rex.W call 1130 <x>", "rex call 1130 <x>"):
+            with self.subTest(text=text):
+                self.assertEqual(wr.parse_insn(0x10, text).mnem, "call")
 
 
 class CheckTest(unittest.TestCase):
