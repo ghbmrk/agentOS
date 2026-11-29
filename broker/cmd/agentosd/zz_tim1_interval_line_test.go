@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/ghbmrk/agentos/broker/clock"
 	"github.com/ghbmrk/agentos/broker/control"
+	"github.com/ghbmrk/agentos/broker/question"
 )
 
 // REQ: TIM-1, LOG-8
@@ -81,6 +83,24 @@ func tim1StatusLineIsTheInterval(t *testing.T) {
 			t.Errorf("%+v: line %q lacks one of %q", c.s, l, c.want)
 		}
 	}
+	for _, c := range []struct {
+		s    clock.Status
+		want string
+	}{
+		{clock.Status{State: clock.Disagree, Since: since, Verified: true, Authenticated: true}, "Time check: saved check unreadable at 09:30; authenticated network time stands. Nothing to do."},
+		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, "Time check: saved check unreadable since 09:30; holds and timeouts wait until time is confirmed."},
+		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true, Authenticated: true}, "Time check: phone-network time off by 2 hours since 09:30; authenticated network time stands."},
+		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, "Time check: clocks differ by 2 hours since 09:30; holds and timeouts wait until they agree."},
+		{clock.Status{State: clock.Held, Skew: time.Hour, Since: since, Verified: true}, "Time check: my clock jumped by 1 hour at 09:30, unconfirmed; my own count of time stands."},
+		{clock.Status{State: clock.NetworkOnly, Start: since}, "Time check: not confirmed since start at 09:30 (waiting for network or phone-network time)."},
+		{clock.Status{State: clock.NetworkOnly, Verified: true}, "Time check: network only (no phone-network time)."},
+		{clock.Status{State: clock.CarrierOnly, Verified: true}, "Time check: phone network only (offline)."},
+		{clock.Status{State: clock.Unchecked, Verified: true}, "Time check: not checked."},
+	} {
+		if l := clockLine(c.s, time.UTC); l != c.want {
+			t.Errorf("%+v: line %q, want %q", c.s, l, c.want)
+		}
+	}
 	if l := clockLine(clock.Status{State: clock.Agreed, Verified: true}, time.UTC); l != "" {
 		t.Errorf("agreed: %q", l)
 	}
@@ -105,5 +125,35 @@ func tim1NoGuardLineNamesNoRestrictedMode(t *testing.T) {
 	}
 	if !containsAll(l, []string{"updates wait", "cannot ask you questions"}) || len(l) > 100 || !strings.HasSuffix(statusNote(l), " "+l) {
 		t.Fatalf("no guard line %q reaches STATUS as %q", l, statusNote(l))
+	}
+}
+
+// unopenedRefusesAsks: with no book open (no guard, #1246) the question
+// tools refuse ask and status, as the no-guard STATUS line says, and pass
+// on every other name (#6754 mutgate).
+func unopenedRefusesAsks(t *testing.T, q *questions) {
+	t.Helper()
+	for _, name := range []string{question.ToolAsk, question.ToolStatus} {
+		if _, handled, err := q.Call(context.Background(), "m", "l", name, nil); !handled || err == nil || !strings.Contains(err.Error(), "cannot text the owner now") {
+			t.Fatalf("%s with no book: handled %v, err %v", name, handled, err)
+		}
+	}
+	if _, handled, err := q.Call(context.Background(), "m", "l", "not-a-question-tool", nil); handled || err != nil {
+		t.Fatalf("other tool with no book: handled %v, err %v", handled, err)
+	}
+}
+
+// guardChecks: the guard openClock starts runs its loop, whose first
+// check comes at once (Guard.Run), so STATUS reads a fresh check rather
+// than only the saved one (#6754 mutgate).
+func guardChecks(t *testing.T, g *clock.Guard) {
+	t.Helper()
+	if g == nil {
+		t.Fatal("no guard open")
+	}
+	for end := time.Now().Add(10 * time.Second); g.Status().At.IsZero(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the guard's loop ran no check")
+		}
 	}
 }

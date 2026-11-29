@@ -172,6 +172,7 @@ func TestTheClockGuardOutlivesAQuestionStoreFailure(t *testing.T) {
 	if l := unopened.Clock(); l != clockNotRunning {
 		t.Fatalf("STATUS clock line with no guard: %q", l)
 	}
+	unopenedRefusesAsks(t, &unopened)
 
 	for _, ownerless := range []bool{false, true} {
 		dir := t.TempDir()
@@ -200,6 +201,7 @@ func TestTheClockGuardOutlivesAQuestionStoreFailure(t *testing.T) {
 		}
 		caps := newCapState("")
 		qs.start(ctx, d, &preempter{}, qc, caps)
+		guardChecks(t, qs.g.Load())
 		if !caps.questionsOff.Load() {
 			t.Fatalf("ownerless %v: questions opened on a corrupt store", ownerless)
 		}
