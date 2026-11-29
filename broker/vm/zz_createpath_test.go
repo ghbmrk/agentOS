@@ -9,7 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -238,5 +240,163 @@ func TestRetireDirLogsOnlyAFailedRemoval(t *testing.T) {
 	must(t, retireDir(dir))
 	if !strings.Contains(buf.String(), "removing retired") {
 		t.Fatal("a failed removal was not logged")
+	}
+}
+
+// A hold that must grow fails on the free-space read's own error.
+func TestGrowFailsOnTheFreeSpaceRead(t *testing.T) {
+	e := newEnv(t, 4096)
+	statfs := errors.New("statfs fails")
+	e.m.cfg.FreeBytes = func(string) (int64, error) { return 0, statfs }
+	if _, err := e.m.reserveDisk(10); !errors.Is(err, statfs) {
+		t.Fatalf("grow with a failing free-space read: %v, want its error", err)
+	}
+}
+
+// A seed is written whole, and one naming the layer itself is refused.
+func TestSeedIsWrittenWholeAndRefusesTheLayerRoot(t *testing.T) {
+	e := newEnv(t, 4096)
+	spec := Spec{Image: "base", Class: admission.Experiment, MemMB: 500, Label: Private}
+	seed := map[string][]byte{}
+	for i := range 40 {
+		seed["f"+strconv.Itoa(i)] = []byte("x")
+	}
+	fds := openFDs(t)
+	if _, err := e.m.CreateSeeded(bg, "a1", spec, seed); err != nil {
+		t.Fatal(err)
+	}
+	if n := openFDs(t); n >= fds+len(seed) {
+		t.Errorf("%d descriptors open after the seed, %d before: seed files left open", n, fds)
+	}
+	upper := e.m.launch(e.m.machines["a1"]).Upper
+	for p := range seed {
+		if b, err := os.ReadFile(filepath.Join(upper, p)); err != nil || string(b) != "x" {
+			t.Errorf("seed %s: %q, %v", p, b, err)
+		}
+	}
+	if _, err := e.m.CreateSeeded(bg, "a2", spec, map[string][]byte{".": []byte("x")}); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("a seed naming the layer: %v, want ErrExist", err)
+	}
+}
+
+func openFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("no /proc/self/fd")
+	}
+	return len(ents)
+}
+
+// A seed as large as the layer cap fits; one byte more does not.
+func TestSeedAtTheLayerCapFits(t *testing.T) {
+	e := newEnv(t, 4096)
+	e.cfg.MaxLayerBytes = 5
+	e.open()
+	spec := Spec{Image: "base", Class: admission.Experiment, MemMB: 500, Label: Private}
+	if _, err := e.m.CreateSeeded(bg, "a1", spec, map[string][]byte{"f": []byte("12345")}); err != nil {
+		t.Fatalf("a seed at the cap: %v", err)
+	}
+	if _, err := e.m.CreateSeeded(bg, "a2", spec, map[string][]byte{"f": []byte("123456")}); !errors.Is(err, ErrQuota) {
+		t.Fatalf("a seed past the cap: %v, want ErrQuota", err)
+	}
+}
+
+// stopRuntime returns the backstop's first failure: the group's kill,
+// else its removal.
+func TestStopRuntimeReturnsTheBackstopsFailure(t *testing.T) {
+	for _, killable := range []bool{false, true} {
+		parent := t.TempDir()
+		write(t, parent, "cgroup.controllers", "cpu io memory pids")
+		write(t, parent, "cgroup.subtree_control", "")
+		g, err := cgroup.Open(parent)
+		must(t, err)
+		e := newEnv(t, 4096)
+		e.cfg.Cgroups, e.cfg.NoCgroups = g, false
+		e.open()
+		e.create("m1", admission.Experiment, 500)
+		if killable {
+			write(t, filepath.Join(parent, "m1"), "cgroup.events", "populated 0\n")
+		}
+		mc := e.m.machines["m1"]
+		mc.mu.Lock()
+		err = e.m.stopRuntime(bg, mc)
+		mc.mu.Unlock()
+		want := fs.ErrNotExist // no cgroup.events: the kill's wait fails
+		if killable {
+			want = syscall.ENOTEMPTY // the fake group's files stay: its removal fails
+		}
+		if !errors.Is(err, want) {
+			t.Errorf("killable %v: %v, want %v", killable, err, want)
+		}
+	}
+}
+
+// A restore is not reserved for a snapshot that cannot be measured.
+func TestReserveRestoreOfAnUnmeasurableSnapshotFails(t *testing.T) {
+	e := newEnv(t, 4096)
+	if _, err := e.m.reserveRestore(1, "s-none"); err == nil {
+		t.Fatal("reserved a restore of a snapshot with no file system")
+	}
+}
+
+// Resume refuses an unknown or running machine, rebuilds one whose layer
+// is gone, and a start that keeps the layer needs one.
+func TestResumeRefusesAndRebuilds(t *testing.T) {
+	e := newEnv(t, 4096)
+	if err := e.m.Resume(bg, "none"); !errors.Is(err, ErrUnknown) {
+		t.Errorf("resume of an unknown machine: %v", err)
+	}
+	e.create("a1", admission.Experiment, 500)
+	if err := e.m.Resume(bg, "a1"); !errors.Is(err, ErrState) {
+		t.Errorf("resume of a running machine: %v", err)
+	}
+	must(t, e.m.Preempt("a1"))
+	e.adm.Release("a1")
+	mc := e.m.machines["a1"]
+	upper := e.m.launch(mc).Upper
+	must(t, os.RemoveAll(upper))
+	mc.mu.Lock()
+	err := e.m.startFrom(bg, mc, keepLayer)
+	mc.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "no layer to resume on") {
+		t.Errorf("a kept-layer start with no layer: %v", err)
+	}
+	if err := e.m.Resume(bg, "a1"); err != nil {
+		t.Fatalf("resume with its layer gone: %v, want a rebuild", err)
+	}
+}
+
+// Preempt pauses a running guest before its kill, refuses a handle
+// destroyed since its lookup, and leaves a machine not running as it is.
+func TestPreemptPausesRefusesAndLeaves(t *testing.T) {
+	e := newEnv(t, 4096)
+	e.create("a1", admission.Experiment, 500)
+	paused := false
+	e.rt.onPause = func(string) { paused = true }
+	must(t, e.m.Preempt("a1"))
+	if !paused {
+		t.Error("preempt killed the guest without pausing it")
+	}
+	e.adm.Release("a1")
+
+	e.create("v", admission.Experiment, 500)
+	e.m.afterGet = func(id string) {
+		e.m.afterGet = nil
+		must(t, e.m.Destroy(bg, id))
+	}
+	if err := e.m.Preempt("v"); !errors.Is(err, ErrUnknown) {
+		t.Errorf("preempt of a handle destroyed since its lookup: %v, want ErrUnknown", err)
+	}
+
+	e.create("s", admission.Experiment, 500)
+	mc := e.m.machines["s"]
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	must(t, e.m.stopRuntime(bg, mc))
+	mc.preempting.Store(true)
+	must(t, e.m.preemptLocked(mc, false))
+	if mc.State != Stopped || !mc.revoked {
+		t.Errorf("a stopped machine preempted reads %v, revoked %v; want stopped and revoked", mc.State, mc.revoked)
 	}
 }
