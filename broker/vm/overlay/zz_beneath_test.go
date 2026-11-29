@@ -258,7 +258,14 @@ func TestWriteNewNeverWritesOutsideTheLayer(t *testing.T) {
 	}
 	stop()
 	empty(t, out)
-	os.RemoveAll(filepath.Join(a, "b"))
+	// The race may leave a link at a: start the plain checks afresh.
+	os.Remove(a)
+	os.RemoveAll(a)
+	os.Remove(a + ".link")
+	os.RemoveAll(a + ".link")
+	if err := os.Mkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := overlay.WriteNew(upper, "a/b/seed", []byte("seed")); err != nil {
 		t.Fatal(err)
 	}
