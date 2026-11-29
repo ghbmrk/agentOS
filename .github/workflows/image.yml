@@ -102,15 +102,18 @@ on:
       - "assurance/vulncheck.json"
 env:
   GOWORK: "off" # = ci.yml: a go.work cannot change what a Go command here loads
+  # Every apt-get call passes $APT_OPTS, so a stalled mirror fails in minutes, not at the job
+  # timeout (CI-apt-timeout, #6581; tests/test_workflows.py checks each call).
+  APT_OPTS: "-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
 permissions:
   contents: read
 # CI-cancel-superseded (#5345, #5348): a PR's first-attempt run cancels that PR's older first
-# attempts, so a superseded head never holds the queue. A rerun (attempt 2 or later) and every push,
-# merge-queue, schedule or dispatch run is a group of its own (run id), so it never cancels or
-# replaces the current head's run.
+# attempts, so a superseded head never holds the queue. A first-attempt push to main cancels main's
+# older one (CI-main-supersede, #6394), so main's tip always finishes. A rerun (attempt 2 or later) and
+# every other run is a group of its own (run id), so it never cancels or replaces the current head's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 }}
+  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'head' || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ (startsWith(github.event_name, 'pull_request') || github.event_name == 'push' && github.ref == 'refs/heads/main') && github.run_attempt == 1 }}
 jobs:
   # IMG-repro-security-pin (#5021): one debian-security snapshot for the whole run, chosen before
   # either build starts, so builds a and b (the image, its initrd and both guest roots) install the
@@ -156,8 +159,8 @@ jobs:
           cache: false
       - name: Install staging tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends debian-archive-keyring erofs-utils dosfstools mtools \
+          sudo apt-get $APT_OPTS update -q
+          sudo apt-get $APT_OPTS install -y -q --no-install-recommends debian-archive-keyring erofs-utils dosfstools mtools \
             e2fsprogs cpio zstd kmod bubblewrap cryptsetup-bin mmdebstrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # IMG-disk (#6150): the stage writes the stage in RUNNER_TEMP, build.sh's mktemp and GOCACHE in /tmp,
@@ -235,8 +238,8 @@ jobs:
           cache: false
       - name: Install build and boot tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends debian-archive-keyring systemd-boot systemd-boot-efi \
+          sudo apt-get $APT_OPTS update -q
+          sudo apt-get $APT_OPTS install -y -q --no-install-recommends debian-archive-keyring systemd-boot systemd-boot-efi \
             systemd-container erofs-utils dosfstools mtools e2fsprogs cpio zstd kmod bubblewrap cryptsetup-bin \
             qemu-system-x86 ovmf swtpm swtpm-tools mmdebstrap
           # Ubuntu 24.04 confines user namespaces via AppArmor, which breaks mkosi's bubblewrap sandbox.
@@ -461,6 +464,17 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
+      - name: build uploaded the release artifacts
+        # build is skipped when stage failed or timed out, and cancelled when it timed out itself:
+        # then no release-* artifact exists, so this job stops here with that cause, not at the
+        # download with "Artifact not found" (CI-apt-timeout, #6581). A failed build still uploads
+        # them (if: always()), so this job runs on after one (#1984).
+        if: ${{ needs.build.result == 'skipped' || needs.build.result == 'cancelled' }}
+        env:
+          RESULT: ${{ needs.build.result }}
+        run: |
+          echo "::error::build was $RESULT, so it uploaded no release artifacts; the cause is in the stage or build job" >&2
+          exit 1
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
@@ -501,8 +515,8 @@ jobs:
       - name: tpm2-tools, virt-firmware and the host disk's tools (from Ubuntu's archive)
         # They read the host's state and build the host disk; the stack the check boots is not here.
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq tpm2-tools busybox-static ntfs-3g dosfstools cpio fdisk zstd \
+          sudo apt-get $APT_OPTS update -q
+          sudo apt-get $APT_OPTS install -yq tpm2-tools busybox-static ntfs-3g dosfstools cpio fdisk zstd \
             python3-virt-firmware mmdebstrap debian-archive-keyring
           sh image/debian-archive-keyring.sh  # exactly the pinned keys (#5578)
       - name: QEMU, OVMF and swtpm, from the image's Debian snapshot
@@ -555,6 +569,8 @@ jobs:
     # root's manifest the reproduce job compares. The scanners and their pins are vulncheck.yml's, and the control
     # runs first, so a clean scan counts only because the same scanners caught every plant.
     # vulncheck.yml rescans main's latest image daily, for advisories published after a build.
+    # Inherited mode (#6631): on a PR, main's current records also apply, read live, so one record landed on
+    # main clears every PR that changes no image input on a rerun of this job alone (vulncheck.py IMAGE_INPUTS).
     needs: build
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
@@ -565,8 +581,20 @@ jobs:
     env:
       GOTOOLCHAIN: local
     steps:
+      - name: build uploaded the release artifacts
+        # build is skipped when stage failed or timed out, and cancelled when it timed out itself:
+        # then no release-* artifact exists, so this job stops here with that cause, not at the
+        # download with "Artifact not found" (CI-apt-timeout, #6581). A failed build still uploads
+        # them (if: always()), so this job runs on after one (#1984).
+        if: ${{ needs.build.result == 'skipped' || needs.build.result == 'cancelled' }}
+        env:
+          RESULT: ${{ needs.build.result }}
+        run: |
+          echo "::error::build was $RESULT, so it uploaded no release artifacts; the cause is in the stage or build job" >&2
+          exit 1
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
+          fetch-depth: 2 # a PR's merge commit and its parents: the diff inherited mode reads
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
@@ -599,10 +627,20 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Control (planted vulnerabilities, offline databases)
         run: python3 tools/vulncheck.py control
+      # Inherited mode only on a PR's merge commit (two parents) whose main records were read; else the full check.
       - name: Known vulnerabilities in the image's, initrd's and guests' packages (EVL-5)
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/vulncheck.py image rec --check-issues --report image-vulncheck-report.json
+          EVENT: ${{ github.event_name }}
+        run: |
+          inherit=()
+          main="$RUNNER_TEMP/main-vulncheck.json"
+          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify 'HEAD^2' > /dev/null && \
+              curl -fsS --retry 3 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
+                -o "$main" "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/assurance/vulncheck.json?ref=refs/heads/main"; then
+            inherit=(--inherit "$main" --base 'HEAD^1')
+          fi
+          python3 tools/vulncheck.py image rec --check-issues --report image-vulncheck-report.json "${inherit[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
         with:
