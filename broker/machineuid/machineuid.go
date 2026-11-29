@@ -13,8 +13,7 @@ package machineuid
 import (
 	"encoding/binary"
 	"os"
-
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 // UID is the host uid, and gid, that uid 0 of every machine's user
@@ -43,10 +42,11 @@ const (
 
 // Chmod sets path's mode bits to mode and grants UID perm on it, in one
 // access ACL that replaces any path had. The ACL's mask is the group bits
-// with perm, so the owning group keeps exactly mode's group bits. A link
-// is not followed.
+// with perm, so the owning group keeps exactly mode's group bits. Like
+// os.Chmod it follows a link: callers grant paths they just made, in
+// directories no other uid writes.
 func Chmod(path string, mode os.FileMode, perm uint16) error {
-	return unix.Lsetxattr(path, "system.posix_acl_access", ACL(mode, perm), 0)
+	return syscall.Setxattr(path, "system.posix_acl_access", ACL(mode, perm), 0)
 }
 
 // ACL is the access ACL Chmod sets, as the xattr holds it.

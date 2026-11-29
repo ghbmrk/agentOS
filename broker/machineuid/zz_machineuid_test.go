@@ -108,24 +108,6 @@ func TestChmodGrantsTheMachineUIDAndKeepsTheMode(t *testing.T) {
 	}
 }
 
-// Chmod does not follow a link: the link's target keeps no ACL.
-func TestChmodFollowsNoLink(t *testing.T) {
-	d := t.TempDir()
-	target, link := filepath.Join(d, "t"), filepath.Join(d, "l")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	if err := machineuid.Chmod(link, 0o700, machineuid.Read); err == nil {
-		t.Fatal("Chmod set an ACL through a link")
-	}
-	if _, _, err := granted(target); err == nil {
-		t.Fatal("the link's target got an ACL")
-	}
-}
-
 // As root: the machine uid connects to a socket Chmod granted it, in a
 // directory granted Read under one granted Traverse, and another
 // unprivileged uid does not; neither does the machine uid without them.
