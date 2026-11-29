@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,7 +96,7 @@ func TestNewRefusesMissingParts(t *testing.T) {
 
 // attention.go:204: a saved state with no classes still takes decisions.
 func TestLoadedStateWithoutClasses(t *testing.T) {
-	o := gated(t, &mem{b: []byte(`{}`)}, func(c *attention.Config) { c.Threshold = 1 }, "mail")
+	o := gated(t, &mem{b: []byte(`{"classes":null}`)}, func(c *attention.Config) { c.Threshold = 1 }, "mail")
 	see(t, o, send("mail", 0))
 	if sg := suggest(t, o); len(sg) != 1 {
 		t.Fatalf("suggestions: %+v", sg)
@@ -168,7 +169,22 @@ func argBound(cs []key.Caveat, name string) *key.ArgBound {
 	return nil
 }
 
-// attention.go:345: the drafted recipients are one sorted set.
+// attention.go:345: the run's recipients are kept as one set, so
+// alternating recipients do not grow the saved state.
+func TestRecipientsSavedOnce(t *testing.T) {
+	st := &mem{}
+	o := gated(t, st, nil, "mail")
+	for i := range 20 {
+		d := send("mail", i)
+		d.Recipients = []string{[]string{"b@x.test", "a@x.test"}[i%2]}
+		see(t, o, d)
+	}
+	if n := strings.Count(string(st.b), `"a@x.test"`); n != 1 {
+		t.Fatalf("a@x.test saved %d times:\n%s", n, st.b)
+	}
+}
+
+// The drafted recipients are one sorted set.
 func TestRecipientsSorted(t *testing.T) {
 	o := gated(t, &mem{}, func(c *attention.Config) { c.Threshold = 3 }, "mail")
 	for i, r := range []string{"c@x.test", "a@x.test", "b@x.test"} {
