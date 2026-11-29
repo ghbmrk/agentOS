@@ -325,7 +325,7 @@ func answerNamesEachRefusal(t *testing.T) {
 		s := bareServer(t, nil, nil)
 		s.SetOwner(&scriptOwner{answered: c.answered, err: c.err})
 		sess := "phone"
-		if _, got := s.answer(context.Background(), "tok", sess, approveForm(s, sess, "req")); got != c.want {
+		if _, got, _ := s.answer(context.Background(), "tok", sess, approveForm(s, sess, "req")); got != c.want {
 			t.Errorf("case %d: %q", i, got)
 		}
 	}
@@ -341,7 +341,7 @@ func wrongAnswersKeepTheirSlot(t *testing.T) {
 		for i := 0; i < PageWrongPerMinute; i++ {
 			s.answer(context.Background(), "tok", "phone", approveForm(s, "phone", "req"))
 		}
-		_, got := s.answer(context.Background(), "tok", "phone", approveForm(s, "phone", "req"))
+		_, got, _ := s.answer(context.Background(), "tok", "phone", approveForm(s, "phone", "req"))
 		if o.calls != PageWrongPerMinute || got != "Too many wrong codes from this phone. Wait a minute, then try again." {
 			t.Fatalf("%s: %d calls, %q", r, o.calls, got)
 		}
