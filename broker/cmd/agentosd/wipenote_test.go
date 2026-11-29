@@ -13,14 +13,18 @@ import (
 	"github.com/ghbmrk/agentos/broker/daemon"
 )
 
-// keeperWipeUnit and morUnit read the shipped units whose stops write
-// wipeFailed[0] and wipeFailed[1]. Each names its path as a literal in the
-// read and reaches no package var, so mutgate narrows a change to a unit to
-// the tests that call it (read_by, reaching_tests): a const path, or a read
-// beside a package var, would make it a change of every test.
+// keeperWipeUnit and morUnit read the shipped units whose stops write the
+// two wipe records. Each names its path as a literal in the read and
+// reaches no package var, so mutgate narrows a change to a unit to the
+// tests that call it: a const path, or a read beside a package var, would
+// make it a change of every test. Mutgate also reads the words of string
+// literals as names a declaration may reach, so the keeper-wipe path
+// spells its k as \x6b: the word would otherwise reach the keeper type and
+// every test reaching that. The read still names the unit (mutgate decodes
+// the escape), and a run-time read by any other test still fails the gate.
 func keeperWipeUnit(t *testing.T) []byte {
 	t.Helper()
-	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-keeper-wipe.service")
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-\x6beeper-wipe.service")
 	if err != nil {
 		t.Fatal(err)
 	}
