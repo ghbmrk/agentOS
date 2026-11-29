@@ -85,15 +85,19 @@ SERIAL = {}
 SPLIT = {"test_image": "about 10 min on a shared runner; one class is 45% of it, so it splits by test (#4332)",
          "test_image_keeper": "481s on the runner after #5167's way tests, over the step's long pole; it splits by test",
          "test_mutgate": "890s to 1189s on #6000's runs (633s on main), over 1.25 times the step's ideal; it splits by test"}
-# Seconds per module on the CI runner (checks job 136812618291 of #6430's run, 2026-11-21), for
-# ordering and for shard(): a module not listed starts after these, biggest file first, and weighs 1.
-SECONDS = {"test_image_keeper": 1407, "test_mutgate": 746, "test_image": 480, "test_premerge": 246,
-           "test_slice_inbox_slice": 173, "test_image_noexec": 145, "test_trusted_base": 80,
-           "test_image_dbus_reach": 49, "test_slice_boot": 49, "test_image_drivers": 47, "test_image_imapconn": 43,
-           "test_workflows": 40, "test_image_mor": 36, "test_image_repro": 36, "test_hostcheck": 32,
-           "test_image_clerk_keys": 24, "test_boot_net": 19, "test_unit_tests": 18, "test_image_drill": 16,
-           "test_image_import_sweep": 16, "test_record_merge": 15, "test_root_tests": 15, "test_image_wifidel": 14,
-           "test_ci_disk": 13, "test_image_disk": 13, "test_require_ran": 12, "test_fuzzrun": 12}
+# Seconds per module on the CI runner, for ordering and for shard(): each the median of the module's
+# wall time over both unit-tests shards of main's ci runs 45971689544, 46040157361, 46079253035,
+# 46110718959, 46129735884 and 46194617738 (2026-11-27/28, after test_mutgate split; CI-mutgate-split,
+# #6691). A split module's figure is its split wall time. A module not listed starts after these,
+# biggest file first, and weighs 1.
+SECONDS = {"test_mutgate": 524, "test_image": 481, "test_image_keeper": 442, "test_premerge": 376,
+           "test_image_noexec": 130, "test_slice_inbox_slice": 96, "test_trusted_base": 57,
+           "test_image_drivers": 55, "test_image_mor": 51, "test_image_dbus_reach": 48, "test_workflows": 45,
+           "test_slice_boot": 40, "test_zz_cancel_stale": 40, "test_image_import_sweep": 32,
+           "test_image_clerk_keys": 29, "test_record_merge": 29, "test_hostcheck": 28, "test_boot_net": 19,
+           "test_image_imapconn": 19, "test_image_repro": 19, "test_unit_tests": 16, "test_ci_disk": 15,
+           "test_premerge_records_merge": 15, "test_require_ran": 15, "test_image_static_elf": 13,
+           "test_pins": 13, "test_image_wifidel": 12}
 # git status and diff refresh the worktree's index under .git/index.lock as a side effect; two
 # modules doing so at once in the shared worktree is a clash (tests/clash_audit.py). Without the
 # optional lock, any write left there is a git command that changes the index: a real clash.
