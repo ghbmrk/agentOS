@@ -5,7 +5,9 @@
 (* A key is a root, the passkey's grant (the first link: an expiry and a    *)
 (* daily spend cap, KEY-4), then up to MaxLinks further links. Each further *)
 (* link adds one caveat and is signed by the key's holder, by a passkey     *)
-(* narrowing for that holder (key.Narrow), or by a stranger. The state is   *)
+(* narrowing for that holder (key.Narrow), by the kernel's endorsed         *)
+(* sub-key narrowing for it (key.SubNarrow, KEY-3), or by a stranger, whom   *)
+(* an unendorsed sub-key also stands for. The state is                      *)
 (* one key plus the context a check reads (time, prior uses, a stop, a      *)
 (* revocation or a pause), `verdict` is the check's answer for every step   *)
 (* in Steps, and `window` the hold of every verb in HeldList. Every         *)
@@ -24,7 +26,7 @@ CONSTANTS MaxLinks, MaxNow, MaxUsed
 
 Verbs   == {"organize", "unsubscribe"}   \* a reversible and an irreversible verb (VRB-2)
 Labels  == {"a", "b"}
-Signers == {"holder", "passkey", "stranger"}
+Signers == {"holder", "passkey", "subkey", "stranger"}
 
 \* One caveat. Every field is always present, so TLC compares like with like.
 Cav(k, s, n, m) == [k |-> k, s |-> s, n |-> n, m |-> m]

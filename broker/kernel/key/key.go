@@ -22,6 +22,8 @@ const (
 	DomainEnroll = "agentos.key.enroll.v1\x00"
 	// DomainUnenroll signs a passkey out of it for good (KEY-4, #3209).
 	DomainUnenroll = "agentos.key.unenroll.v1\x00"
+	// DomainSubKey endorses the kernel's narrow-only sub-key (KEY-3).
+	DomainSubKey = "agentos.key.subkey.v1\x00"
 	domainID       = "agentos.key.id.v1\x00"
 )
 
@@ -80,7 +82,26 @@ type Root struct {
 type Link struct {
 	Caveats []Caveat          `json:"caveats"`
 	Holder  ed25519.PublicKey `json:"holder"`
+	Sub     *SubKey           `json:"sub,omitempty"` // set: a sub-key signed it (SubNarrow)
 	Sig     []byte            `json:"sig"`
+}
+
+// SubKey is an owner passkey's endorsement of a narrow-only sub-key, the
+// kernel's (KEY-3): Sig is the passkey's signature over SubKeyMsg(Key). A
+// link carrying it is signed by Key, keeps its parent's holder and is never
+// a first link, so it only adds caveats; the endorsing passkey stands for
+// it as for its own narrowing (Verified.Narrowers), never as ByOwner.
+type SubKey struct {
+	Key ed25519.PublicKey `json:"key"`
+	Sig []byte            `json:"sig"`
+}
+
+// SubKeyMsg is the message a passkey signs to endorse sub-key sub.
+func SubKeyMsg(sub ed25519.PublicKey) []byte { return append([]byte(DomainSubKey), sub...) }
+
+// Endorse is passkey's endorsement of sub-key sub.
+func Endorse(passkey Signer, sub ed25519.PublicKey) SubKey {
+	return SubKey{Key: slices.Clone(sub), Sig: passkey.Sign(SubKeyMsg(sub))}
 }
 
 // Key is a root and the links derived from it.
@@ -380,7 +401,8 @@ func linkBody(l Link) []byte {
 	b, _ := json.Marshal(struct {
 		Caveats []Caveat          `json:"caveats"`
 		Holder  ed25519.PublicKey `json:"holder"`
-	}{l.Caveats, l.Holder})
+		Sub     *SubKey           `json:"sub,omitempty"`
+	}{l.Caveats, l.Holder, l.Sub})
 	return b
 }
 
@@ -542,6 +564,17 @@ func Narrow(k Key, passkey Signer, cav ...Caveat) (Key, error) {
 	return passkeyLink(k, passkey, Link{Caveats: cav, Holder: h})
 }
 
+// SubNarrow is sub-key sub, endorsed by e, narrowing k for k's own holder
+// (KEY-3), as Narrow is for a passkey. It refuses a bare root.
+func SubNarrow(k Key, sub ed25519.PrivateKey, e SubKey, cav ...Caveat) (Key, error) {
+	h := k.holder()
+	if h == nil {
+		return Key{}, ErrNotHolder
+	}
+	l := Link{Caveats: cav, Holder: h, Sub: &e}
+	return AttachLink(k, l, ed25519.Sign(sub, LinkMsg(k, l)))
+}
+
 // ClerkKey is the passkey's grant to a clerk: the root narrowed by caveats,
 // living ClerkLife from now under a daily spend cap (D-146). A renewal is a
 // new ClerkKey; plans already admitted keep the key they cite.
@@ -673,7 +706,24 @@ func verifyChain(k Key, owners []PublicKey) (*Verified, error) {
 			return nil, ErrMalformed
 		}
 		v.ByOwner = false
-		if owners != nil && !signedBy(holder, owners, linkMsg(prev, l), l.Sig) {
+		if s := l.Sub; s != nil {
+			// The sub-key narrows a key for its own holder (KEY-3). A bare
+			// root has no holder, so a first link, a grant, stays a
+			// passkey's (KEY-4).
+			if len(s.Key) != ed25519.PublicKeySize {
+				return nil, ErrMalformed
+			}
+			if !bytes.Equal(l.Holder, holder) {
+				return nil, ErrBadSig
+			}
+			if owners != nil {
+				p := whoSigned(owners, SubKeyMsg(s.Key), s.Sig)
+				if !p.Valid() || !ed25519.Verify(s.Key, linkMsg(prev, l), l.Sig) {
+					return nil, ErrBadSig
+				}
+				v.Narrowers = append(v.Narrowers, p)
+			}
+		} else if owners != nil && !signedBy(holder, owners, linkMsg(prev, l), l.Sig) {
 			// A passkey may narrow a key for its own holder (Narrow).
 			p := whoSigned(owners, linkMsg(prev, l), l.Sig)
 			if !p.Valid() || !bytes.Equal(l.Holder, holder) {
