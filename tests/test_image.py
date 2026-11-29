@@ -3111,7 +3111,7 @@ class NoDumpTest(unittest.TestCase):
             def run(*a, **k):
                 return None
 
-        entry = ENTRY % H
+        entry = (ENTRY % H).replace("rw quiet", "rw quiet " + finish.CGROUP_NO_V1)  # #6897
         with tempfile.TemporaryDirectory() as d, \
                 unittest.mock.patch.multiple(finish, subprocess=Proc, esp_offset=lambda img: 0,
                                              counted_entry=lambda src, v: ("a+3.conf", entry),

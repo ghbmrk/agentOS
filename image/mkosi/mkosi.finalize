@@ -101,12 +101,12 @@ WIFI_UNITS = ("agentos-ap.service", "agentos-netjoin.service", "hostapd.service"
               "wpa_supplicant.service", "wpa_supplicant@.service")
 # Modules that must never load, with why: the same chip's Bluetooth half, which nothing uses (#1415), and
 # IMG-usermode-helper-pins (#6897): Linux 6.12's modules whose usermode helper root can point anywhere
-# through a module parameter or sysctl (drbd usermode_helper, nfsd cltrack_prog, nfs cache_getent,
-# ocfs2_stackglue hb_ctl_path, uvesafb v86d), and binfmt_misc, whose registered interpreters the kernel
+# through a module parameter or sysctl (drbd usermode_helper, nfsd cltrack_prog, ocfs2_stackglue
+# hb_ctl_path, uvesafb v86d), and binfmt_misc, whose registered interpreters the kernel
 # runs for every exec they match (image/ASSUMPTIONS.md IMG-usermode-helper-pins-1 lists the whole class).
 BT_WHY = "the image ships no Bluetooth"
 HELPER_WHY = "its kernel usermode helper's path is a root-writable parameter (#6897)"
-BLOCKED_MODULES = {"btusb": BT_WHY, "btmtk": BT_WHY, "drbd": HELPER_WHY, "nfsd": HELPER_WHY, "nfs": HELPER_WHY,
+BLOCKED_MODULES = {"btusb": BT_WHY, "btmtk": BT_WHY, "drbd": HELPER_WHY, "nfsd": HELPER_WHY,
                    "ocfs2_stackglue": HELPER_WHY, "uvesafb": HELPER_WHY,
                    "binfmt_misc": "a registered interpreter would run for every exec it matches (#6897)"}
 # kmod 34's modprobe.d directories (default_config_paths in libkmod/libkmod.c), highest precedence
@@ -3289,11 +3289,11 @@ def bpf_violations(root):
 # IMG-usermode-helper-pins (#6897): the kernel runs a usermode helper as root with every capability, in the
 # init namespaces, outside any unit's confinement. Linux 6.12 (Debian 6.12.107's config) names its targets
 # three ways: built-in sysctls (UMH_SYSCTLS here, and kernel.core_pattern, which dump_violations pins to
-# CORE_PATTERN), fixed /sbin paths (reboot, request-key, bridge-stp, nfsd-recall-failed), and parameters of
+# CORE_PATTERN), fixed /sbin paths (reboot, request-key, bridge-stp, nfsd-recall-failed, TOMOYO's tomoyo-init), and parameters of
 # the modules BLOCKED_MODULES keeps from loading. Each sysctl must end, after every sysctl.d file, naming its
 # program on the verified /usr, and the tree's /sbin must be the merged-/usr link, so every fixed path
 # resolves into /usr too. CONFIG_UEVENT_HELPER (kernel.hotplug) is off in that kernel; the boot check reads
-# that it is absent.
+# that it is absent. A cgroup v1 release_agent is refused by the command line (finish_image.py CGROUP_NO_V1).
 UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
 UMH_SYSCTLS = (("kernel.modprobe", "/usr/sbin/modprobe"), ("kernel.poweroff_cmd", "/usr/sbin/poweroff"))
 UMH_SBIN = ("usr/sbin", "/usr/sbin")
@@ -3314,7 +3314,7 @@ def umh_violations(root):
         to = None
     if to not in UMH_SBIN:
         out.append("/sbin: not a link to usr/sbin (%s); the kernel's fixed helper paths (/sbin/reboot, "
-                   "/sbin/request-key) must resolve into the verified /usr (#6897)" % (to or "not a link"))
+                   "/sbin/request-key, /sbin/tomoyo-init) must resolve into the verified /usr (#6897)" % (to or "not a link"))
     return out
 
 

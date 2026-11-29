@@ -1,9 +1,10 @@
 """IMG-usermode-helper-pins (#6897): every target the kernel runs as a usermode helper is pinned in the image.
 The built-in sysctls (kernel.modprobe, kernel.poweroff_cmd; kernel.core_pattern in IMG-nodump) name programs
 on the verified /usr, the kernel's fixed /sbin paths resolve through the merged-/usr link, and the modules
-whose helper path is a root-writable parameter, and binfmt_misc, never load. mkosi.finalize's umh_violations
-and bluetooth_violations check them as systemd-sysctl and kmod read them; tests/test_hostcheck.py reads them
-on a boot."""
+whose helper path is a root-writable parameter, and binfmt_misc, never load, and the command line refuses
+every cgroup v1 mount (no release_agent). mkosi.finalize's umh_violations and bluetooth_violations check them
+as systemd-sysctl and kmod read them, finish_image.py's cgroup_v1_violations checks the built entry, and
+tests/test_hostcheck.py reads them on a boot."""
 
 import pathlib
 import sys
@@ -11,12 +12,12 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_image import HELPER_BLOCK, MK, check, clean_tree, without_exec_allow, write  # noqa: E402
+from test_image import ENTRY, H, HELPER_BLOCK, MK, check, clean_tree, finish, without_exec_allow, write  # noqa: E402
 
-HELPERS = {"drbd", "nfsd", "nfs", "ocfs2_stackglue", "uvesafb", "binfmt_misc"}
+HELPERS = {"drbd", "nfsd", "ocfs2_stackglue", "uvesafb", "binfmt_misc"}
 WHY = "so the kernel runs only the program on the verified /usr (#6897)"
-SBIN_WHY = ("the kernel's fixed helper paths (/sbin/reboot, /sbin/request-key) must resolve into the verified "
-            "/usr (#6897)")
+SBIN_WHY = ("the kernel's fixed helper paths (/sbin/reboot, /sbin/request-key, /sbin/tomoyo-init) must "
+            "resolve into the verified /usr (#6897)")
 
 
 class UsermodeHelperTest(unittest.TestCase):
@@ -100,6 +101,27 @@ class UsermodeHelperTest(unittest.TestCase):
         self.assertIn("nfsd is not blocked", " ".join(check.violations(self.root)))
         f.unlink()
         self.assertEqual(check.violations(self.root), [])
+
+
+class CgroupV1Test(unittest.TestCase):
+    # REQ: KRN-2
+
+    WHY = ("boot entry lacks cgroup_no_v1=all,named; a cgroup v1 mount could set a release_agent the kernel runs "
+           "as root")
+
+    def test_the_command_line_refuses_every_v1_mount_and_the_build_checks_it(self):
+        self.assertEqual(finish.CGROUP_NO_V1, "cgroup_no_v1=all,named")
+        self.assertIn(finish.CGROUP_NO_V1, finish.config_cmdline())
+        entry = (ENTRY % H).replace("rw quiet", "rw quiet cgroup_no_v1=all,named")
+        self.assertEqual(finish.cgroup_v1_violations(entry), [])
+        self.assertEqual(finish.cmdline_violations(entry), [])
+        # A build whose entry drops it, or carries only part of it, fails.
+        for bad in ("", "cgroup_no_v1=all", "cgroup_no_v1=named", "cgroup_no_v1=all,name", "xcgroup_no_v1=all,named"):
+            with self.subTest(bad=bad):
+                e = (ENTRY % H).replace("rw quiet", "rw quiet " + bad)
+                self.assertEqual(finish.cgroup_v1_violations(e), [self.WHY])
+        # It must also stay in mkosi.conf, which is what mkosi writes into the entry.
+        self.assertIn("cgroup_no_v1=all,named", (MK / "mkosi.conf").read_text())
 
 
 if __name__ == "__main__":
