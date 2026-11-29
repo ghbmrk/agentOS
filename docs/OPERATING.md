@@ -130,14 +130,14 @@ Cause: defect
 Record: PR #400 · package DOC-4 · head a74ee45
 <!-- record: l3 -->
 
-1. blocker (defect, judgment, DOC-4.2) tools/index.py:42: the index skips the last entry. Repro: `python3 -m unittest tests.test_index.Last` fails.
+1. blocker (defect, judgment, DOC-4.2) tools/index.py:42: skips the last entry. Repro: `python3 -m unittest tests.test_index.Last` fails.
 
 Next: fix 1, then a delta L3 review; owed: none
 ```
 
 A lens verdict has the same shape, with its own lens in the marker, for example `<!-- record: security -->`.
 
-Each fix-list point cites a requirement ID or a concrete defect and carries its class (§2). The builder answers each finding, whatever the verdict, with a line `Finding <blocker|release>: <fixed|wrong|intentional|didn't-matter>` in a PR conversation comment, not an inline review-thread reply: the review-noise count (#2168) reads conversation comments, so an inline answer goes uncounted. METRICS counts causes per week, so L4 can tell whether to fix the spec, the briefs, the builders or the reviewers.
+Each fix-list point cites a requirement ID or a concrete defect and carries its class (§2). The builder answers each finding, whatever the verdict, with a line `Finding <blocker|release>: <fixed|wrong|intentional|didn't-matter>` in a PR conversation comment, not an inline review-thread reply: the review-noise count (#2168) reads conversation comments only, so an inline answer goes uncounted. METRICS counts causes per week, so L4 can tell whether to fix the spec, the briefs, the builders or the reviewers.
 
 The verdict comment's last line states the PR's next step and the reviews still owed (for example `Next: merge on green CI; owed: none`), so the comment alone tells a cold session what happens next (§5, §7).
 

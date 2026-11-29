@@ -923,7 +923,8 @@ def render(weeks, raw, previous_md=None):
         "Counted once per such head change.",
         "- **Blocker tags** (#6008): the evidence tags (mutation, ci, claim, corpus, judgment) of blocker points in "
         "collaborators' verdicts on PRs merged that week, from the parentheses of `1. blocker (defect, judgment, DOC-4.2) "
-        "path:line:` (docs/OPERATING.md §4); a review and its comment copy count once. `none` is a blocker without a tag.",
+        "path:line:` (docs/OPERATING.md §4); a review and its comment copy count once, and a blocker re-listed in a later round counts again (per posted point). "
+        "`none` is a blocker without a tag.",
         "- **red** / **n/a**: red marks a week above the D-086 baseline; `n/a` means the data to compute a column is "
         "absent (never printed as 0).",
         "- **Closed weeks**: once a finished week is recorded, its L3, defect and flake cells are kept as "

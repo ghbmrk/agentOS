@@ -1064,7 +1064,8 @@ class BlockerTagTest(unittest.TestCase):
                          "submitted_at": "2", "author_association": "NONE"}]
             if path.startswith("issues/7/comments"):
                 return [{"body": fix, "created_at": "1", "author_association": "OWNER"},
-                        {"body": "Finding blocker: fixed\n> 1. blocker (defect, ci, X-1) quoted", "created_at": "3",
+                        {"body": "Finding blocker: fixed\n> 1. blocker (defect, ci, X-1) quoted\n"
+                                 "1. blocker (defect, ci, X-1) restated unquoted", "created_at": "3",
                          "author_association": "OWNER"}] if "page=1&" in path + "&" else []
             if path.startswith("actions/runs?"):
                 return {"workflow_runs": []}
