@@ -13,9 +13,28 @@ import (
 	"github.com/ghbmrk/agentos/broker/daemon"
 )
 
-// The shipped units are named at each read, as literals, so mutgate can
-// trace which tests read them (read_by): a const holding the path is a read
-// it cannot trace, and a change to a unit would then change every test.
+// keeperWipeUnit and morUnit read the shipped units whose stops write
+// wipeFailed[0] and wipeFailed[1]. Each names its path as a literal in the
+// read and reaches no package var, so mutgate narrows a change to a unit to
+// the tests that call it (read_by, reaching_tests): a const path, or a read
+// beside a package var, would make it a change of every test.
+func keeperWipeUnit(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-keeper-wipe.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func morUnit(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 // unitValue is key's one value in the unit's text.
 func unitValue(t *testing.T, text, key string) string {
@@ -36,10 +55,7 @@ func unitValue(t *testing.T, text, key string) string {
 // systemd hands it, drives STATUS. A failed wipe adds the line, and only a
 // later successful one removes it.
 func TestFailedWipeIsToldInStatus(t *testing.T) {
-	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-keeper-wipe.service")
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := keeperWipeUnit(t)
 	text := string(b)
 	if got := "/var/lib/" + unitValue(t, text, "StateDirectory") + "/failed"; got != wipeFailed[0] {
 		t.Fatalf("the unit writes %s; STATUS reads %s", got, wipeFailed[0])
@@ -95,10 +111,7 @@ func TestFailedWipeIsToldInStatus(t *testing.T) {
 // is there. broker/cmd/agentos-mor's TestRefusalIsRecorded drives each
 // refusal through the same step to the record read here.
 func TestRefusedClearIsToldInStatus(t *testing.T) {
-	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service")
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := morUnit(t)
 	stop := strings.ReplaceAll(unitValue(t, string(b), "ExecStopPost"), "$$", "$")
 	shipped := filepath.Dir(wipeFailed[1])
 	if n := strings.Count(stop, wipeFailed[1]); n != 4 {
@@ -199,10 +212,7 @@ func TestWipeLineIsOwnerWorded(t *testing.T) {
 // changes the package's run list, which mutgate reads as a change of every
 // test in a package with a parallel test.
 func repeatedClearFailureStopsAskingForRestart(t *testing.T) {
-	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service")
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := morUnit(t)
 	stop := strings.ReplaceAll(unitValue(t, string(b), "ExecStopPost"), "$$", "$")
 	dir := filepath.Join(t.TempDir(), "agentos-mor")
 	stop = strings.ReplaceAll(stop, filepath.Dir(wipeFailed[1]), dir)
