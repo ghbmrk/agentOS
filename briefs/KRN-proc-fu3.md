@@ -15,7 +15,7 @@ Board row: issue #6427. Source: the L3 release items on #6391 (row #6367). Class
 
 ## Scope
 
-`broker/kernel/proc/keytable.go`, `backup.go`, `kernelmain.go`, `zz_procfu3_test.go`, `ASSUMPTIONS.md`, `briefs/KRN-proc-fu3.md`.
+`broker/kernel/proc/keytable.go`, `backup.go`, `kernelmain.go`, `zz_procfu3_test.go`, `ASSUMPTIONS.md`, `MUTANTS-EQUIVALENT`, `briefs/KRN-proc-fu3.md`.
 
 ## Done
 
