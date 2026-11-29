@@ -2478,8 +2478,10 @@ class ConfigTest(unittest.TestCase):
                     self.assertEqual(log.read_text(), "fallback\n")
 
     def test_broker_runs_only_on_the_boot_drive(self):
-        u = ini(MK / "mkosi.extra/usr/lib/systemd/system/agentosd.service")
-        self.assertEqual(u["Service"]["ExecStartPre"], "/usr/lib/agentos/drive-id check")
+        # First, before the quota pools' step (tests/test_image_quota.py).
+        unit = (MK / "mkosi.extra/usr/lib/systemd/system/agentosd.service").read_bytes()
+        pre = [v for sec, k, v in check.config_lines(unit) if sec == "Service" and k == "ExecStartPre"]
+        self.assertEqual(pre[0], "/usr/lib/agentos/drive-id check")
 
     def test_the_modem_roles_directory_exists_before_the_bridge_starts(self):
         # G1-e2e: agentosd records the SIM setup binds in agentos-modem's roles file, and the bridge

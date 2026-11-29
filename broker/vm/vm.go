@@ -217,15 +217,16 @@ type Launch struct {
 // running machine.
 const ConsoleMaxBytes = 8 << 20
 
-// Quota sets per-machine hard disk quotas (quota.FS). Limit tags the
-// directory dir with project, so all later created beneath it counts
-// against the project, and sets the project's hard limits. Tag tags every
-// directory and file already in the tree at root with project.
+// Quota is per-machine hard disk quotas (quota.FS) whose limits were set
+// before the broker ran, one budget per pool of projects (QuotaPools). TagDir
+// tags directory dir with project, so all later created beneath it counts
+// against the project. Tag tags every directory and file already in the
+// tree at root with project. Usage reads the use and limits of project,
+// which dir is tagged with.
 type Quota interface {
-	Limit(dir string, project uint32, bytes, inodes int64) error
+	TagDir(dir string, project uint32) error
 	Tag(root string, project uint32) error
-	Usage(project uint32) (quota.Usage, error)
-	Clear(project uint32) error
+	Usage(dir string, project uint32) (quota.Usage, error)
 }
 
 // ServicesMount is where a machine sees its Launch.Services directory.
@@ -491,11 +492,14 @@ type Manager struct {
 	diskMu   sync.Mutex // serializes disk reservations
 	diskHeld int64      // bytes reserved for copies in progress
 	// live holds the quota project of each guest that may write (started,
-	// and not known dead), under diskMu. It is keyed by project, unique to
-	// one machine's life, so a guest whose kill failed stays counted even
-	// after its ID is taken again.
-	live    map[uint32]int64 // project -> its disk budget
-	project uint32           // highest quota project given out, under mu
+	// and not known dead), under diskMu. It is keyed by project, which no
+	// other machine is given while the guest is held here, so a guest whose
+	// kill failed stays counted even after its ID is taken again.
+	live map[uint32]liveDisk
+	// stray holds projects that tag files no machine record covers (a
+	// directory a retirement or a cut-short creation left), under mu: no
+	// machine is given one until a later Open finds them gone.
+	stray map[uint32]bool
 
 	now func() time.Time // nil: time.Now (tests age snapshots for Prune)
 }
@@ -609,12 +613,7 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 	if cfg.Quota == nil && !cfg.NoQuota {
 		return nil, errors.New("vm: a disk quota is required so no guest can fill the state disk (RES-4)")
 	}
-	if cfg.MachineDiskBytes == 0 {
-		cfg.MachineDiskBytes = 8 << 30
-	}
-	if cfg.MaxLayerBytes == 0 {
-		cfg.MaxLayerBytes = cfg.MachineDiskBytes
-	}
+	cfg.diskDefaults()
 	if cfg.KillTimeout == 0 {
 		cfg.KillTimeout = 10 * time.Second
 	}
@@ -623,9 +622,6 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 	}
 	if cfg.FreeBytes == nil {
 		cfg.FreeBytes = overlay.FreeBytes
-	}
-	if cfg.MaxLayerInodes == 0 {
-		cfg.MaxLayerInodes = 200_000
 	}
 	dirs := []string{cfg.StateDir, filepath.Join(cfg.StateDir, "machines"), filepath.Join(cfg.StateDir, "snapshots")}
 	// Checked before anything is made, so a refusal changes nothing, and
@@ -648,7 +644,10 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 			return nil, err
 		}
 	}
-	m := &Manager{cfg: cfg, machines: map[string]*machine{}, snaps: map[string]Snapshot{}, unread: map[string]bool{}, live: map[uint32]int64{}}
+	m := &Manager{cfg: cfg, machines: map[string]*machine{}, snaps: map[string]Snapshot{}, unread: map[string]bool{}, live: map[uint32]liveDisk{}, stray: map[uint32]bool{}}
+	if err := m.probePools(); err != nil {
+		return nil, err
+	}
 	if err := m.load(ctx); err != nil {
 		return nil, err
 	}
@@ -663,9 +662,114 @@ func (m *Manager) snapDir(id string) string    { return filepath.Join(m.cfg.Stat
 // cannot stop the broker recording the machine.
 func (m *Manager) diskDir(id string) string { return filepath.Join(m.machineDir(id), "disk") }
 
-// projectBase starts the quota projects the manager gives machines, clear
-// of small IDs an administrator may use.
-const projectBase = 0x41470000
+// diskDefaults fills in the disk budgets left zero, for Open and
+// QuotaPools alike.
+func (c *Config) diskDefaults() {
+	if c.MachineDiskBytes == 0 {
+		c.MachineDiskBytes = 8 << 30
+	}
+	if c.MaxLayerBytes == 0 {
+		c.MaxLayerBytes = c.MachineDiskBytes
+	}
+	if c.MaxLayerInodes == 0 {
+		c.MaxLayerInodes = 200_000
+	}
+}
+
+// The quota projects machines are given: two fixed pools, clear of small
+// IDs an administrator may use, whose limits a step run before the broker
+// sets (QuotaPools; agentosd -quota-pool), so the broker itself never sets
+// one (RES-4). Workers have a pool of their own, with their smaller budget.
+const (
+	projectBase = 0x41470000
+	workerPool  = projectBase + 0x10000
+	PoolSize    = 1024
+)
+
+// ErrNoProject: every quota project of a machine's pool is held by a
+// machine kept on the box.
+var ErrNoProject = errors.New("vm: every disk quota of this kind of machine is in use: destroy one first")
+
+// ErrQuotaLimit: statfs on a machine's quota directory shows a limit other
+// than its pool's budget, so the step that sets the pools did not run, or
+// ran with other flags, or the budget is not below the file system's size.
+var ErrQuotaLimit = errors.New("vm: a machine's disk quota is not its budget: agentosd -quota-pool did not set it before the broker started (RES-4)")
+
+// QuotaPools is the project pools, with their limits, that machines under
+// cfg are given: what the step run before the broker sets.
+func QuotaPools(cfg Config) []quota.Pool {
+	cfg.diskDefaults()
+	m := &Manager{cfg: cfg}
+	return []quota.Pool{m.pool(""), m.pool(WorkerPrefix)}
+}
+
+// pool is the project pool, and its budget, of machine id.
+func (m *Manager) pool(id string) quota.Pool {
+	first := uint32(projectBase + 1)
+	if strings.HasPrefix(id, WorkerPrefix) {
+		first = workerPool + 1
+	}
+	return quota.Pool{First: first, Size: PoolSize, Bytes: m.diskBudget(id), Inodes: m.cfg.MaxLayerInodes}
+}
+
+// inPool reports whether project p is of machine id's pool.
+func (m *Manager) inPool(id string, p uint32) bool {
+	pl := m.pool(id)
+	return p >= pl.First && p-pl.First < pl.Size
+}
+
+// liveDisk is a guest that may write: its quota directory, and the pool
+// its project is of, whose Bytes is its budget.
+type liveDisk struct {
+	dir  string
+	pool quota.Pool
+}
+
+// diskUse is the use of project p, which dir is tagged with, refused with
+// ErrQuotaLimit unless its limits are the budget of pool pl: a missing or
+// other limit never reads as a quota.
+func (m *Manager) diskUse(dir string, p uint32, pl quota.Pool) (quota.Usage, error) {
+	u, err := m.cfg.Quota.Usage(dir, p)
+	if err != nil {
+		return u, fmt.Errorf("vm: disk use of project %d: %w", p, err)
+	}
+	if u.LimitBytes != quota.LimitBytes(pl.Bytes) || u.LimitInodes != pl.Inodes {
+		return u, fmt.Errorf("%w (project %d: %d bytes and %d inodes, want %d and %d)", ErrQuotaLimit, p,
+			u.LimitBytes, u.LimitInodes, quota.LimitBytes(pl.Bytes), pl.Inodes)
+	}
+	return u, nil
+}
+
+// probePools checks, before any machine is loaded, that the first project
+// of each pool has its budget, on an empty directory tagged with it and
+// removed again: a box whose pre-step did not run keeps every machine off
+// from the start. Each start checks its own project again (limitDisk).
+func (m *Manager) probePools() error {
+	if m.cfg.Quota == nil {
+		return nil
+	}
+	dir := filepath.Join(m.cfg.StateDir, ".quota-probe")
+	for _, id := range []string{"", WorkerPrefix} {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+		pl := m.pool(id)
+		err := m.cfg.Quota.TagDir(dir, pl.First)
+		if err == nil {
+			_, err = m.diskUse(dir, pl.First, pl)
+		}
+		if rerr := os.Remove(dir); err == nil {
+			err = rerr
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (m *Manager) launch(mc *machine) Launch {
 	d := m.machineDir(mc.ID)
@@ -786,7 +890,7 @@ func (m *Manager) create(ctx context.Context, id string, s Spec, seed map[string
 			m.stopRuntime(ctx, mc)
 		}
 		if live == nil {
-			live = retireDir(m.machineDir(id))
+			live = m.retire(mc)
 		}
 	}
 	out := mc.Machine
@@ -873,7 +977,9 @@ func (m *Manager) reserve(id string, s Spec, l Label, forkBase, lineage string) 
 	mc := &machine{Machine: Machine{ID: id, Spec: s, Label: l, State: Stopped, ForkBase: forkBase, Lineage: lineage, Instance: inst, Created: time.Now().UTC()}}
 	mc.label.Store(uint32(l))
 	if m.cfg.Quota != nil {
-		mc.Project = m.nextProjectLocked()
+		if mc.Project, err = m.freeProjectLocked(id); err != nil {
+			return nil, err
+		}
 	}
 	m.machines[id] = mc
 	return mc, nil
@@ -888,14 +994,43 @@ func newInstance() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// nextProjectLocked gives out a quota project no machine holds. Called
-// with m.mu held.
-func (m *Manager) nextProjectLocked() uint32 {
-	if m.project < projectBase {
-		m.project = projectBase
+// freeProjectLocked gives machine id the lowest project of its pool that
+// no machine kept, no guest that may still write, and no stray files
+// hold. A destroyed machine's project is given out again: its files went
+// with it, and its limits stay as the pre-step set them. Called with m.mu
+// held.
+func (m *Manager) freeProjectLocked(id string) (uint32, error) {
+	held := map[uint32]bool{}
+	for p := range m.stray {
+		held[p] = true
 	}
-	m.project++
-	return m.project
+	for _, mc := range m.machines {
+		held[mc.Project] = true
+	}
+	m.diskMu.Lock()
+	for p := range m.live {
+		held[p] = true
+	}
+	m.diskMu.Unlock()
+	pl := m.pool(id)
+	for p := pl.First; p-pl.First < pl.Size; p++ {
+		if !held[p] {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("%w (%d)", ErrNoProject, pl.Size)
+}
+
+// retire is retireDir for mc's directory; files its removal left keep
+// mc's project out of use until a later Open sweeps them.
+func (m *Manager) retire(mc *machine) error {
+	left, err := retireDir(m.machineDir(mc.ID))
+	if left && mc.Project != 0 {
+		m.mu.Lock()
+		m.stray[mc.Project] = true
+		m.mu.Unlock()
+	}
+	return err
 }
 
 // servicesFor is where machine id gets its Launch.Services directory, or
@@ -1004,13 +1139,14 @@ func (m *Manager) startFrom(ctx context.Context, mc *machine, s *Snapshot) error
 	return m.saveMachine(mc)
 }
 
-// limitDisk makes mc's quota directory and sets its quota there, before
-// any layer is written into it: files made beneath it count against mc's
-// project. When mc resumes on the layer it has (keep), every file of it is
-// tagged again first: a layer copied, restored, or written with quotas off
-// is untagged, and its directories would pass project 0, which no limit
-// covers, to what the guest writes in them. A machine recorded without a
-// project gets one.
+// limitDisk makes mc's quota directory and tags it with mc's project,
+// before any layer is written into it: files made beneath it count against
+// the project. When mc resumes on the layer it has (keep), every file of
+// it is tagged again first: a layer copied, restored, or written with
+// quotas off is untagged, and its directories would pass project 0, which
+// no limit covers, to what the guest writes in them. A machine recorded
+// without a project of its pool gets one. Then the project's limits must
+// read as its pool's budget, or the guest does not start.
 func (m *Manager) limitDisk(mc *machine, keep bool) error {
 	dir := m.diskDir(mc.ID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1019,18 +1155,26 @@ func (m *Manager) limitDisk(mc *machine, keep bool) error {
 	if m.cfg.Quota == nil {
 		return nil
 	}
-	if mc.Project == 0 {
+	if !m.inPool(mc.ID, mc.Project) {
 		m.mu.Lock()
-		mc.Project = m.nextProjectLocked()
+		p, err := m.freeProjectLocked(mc.ID)
+		if err == nil {
+			mc.Project = p
+		}
 		m.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
-	if err := m.cfg.Quota.Limit(dir, mc.Project, m.diskBudget(mc.ID), m.cfg.MaxLayerInodes); err != nil {
+	tag := m.cfg.Quota.TagDir
+	if keep {
+		tag = m.cfg.Quota.Tag
+	}
+	if err := tag(dir, mc.Project); err != nil {
 		return err
 	}
-	if keep {
-		return m.cfg.Quota.Tag(dir, mc.Project)
-	}
-	return nil
+	_, err := m.diskUse(dir, mc.Project, m.pool(mc.ID))
+	return err
 }
 
 // diskBudget is machine id's disk quota: MachineDiskBytes, or a worker's
@@ -1056,14 +1200,15 @@ func (m *Manager) commitDisk(mc *machine) error {
 	if err != nil {
 		return err
 	}
-	need, err := m.unusedLocked(mc.Project, m.diskBudget(mc.ID))
+	l := liveDisk{m.diskDir(mc.ID), m.pool(mc.ID)}
+	need, err := m.unusedLocked(mc.Project, l)
 	if err != nil {
 		return err
 	}
 	if need > room {
 		return fmt.Errorf("%w (%s may write %d bytes; %d free above the reserve and running machines)", ErrDiskFull, mc.ID, need, room)
 	}
-	m.live[mc.Project] = m.diskBudget(mc.ID)
+	m.live[mc.Project] = l
 	return nil
 }
 
@@ -1075,13 +1220,15 @@ func (m *Manager) uncommitDisk(mc *machine) {
 }
 
 // unusedLocked is what a running guest of project p may still write: its
-// budget less its use, plus its console. Called with diskMu held.
-func (m *Manager) unusedLocked(p uint32, budget int64) (int64, error) {
-	u, err := m.cfg.Quota.Usage(p)
+// budget less its use, plus its console. A use read high on a disk with
+// less free than that (statfs caps it) leaves no room anyway. Called with
+// diskMu held.
+func (m *Manager) unusedLocked(p uint32, l liveDisk) (int64, error) {
+	u, err := m.diskUse(l.dir, p, l.pool)
 	if err != nil {
-		return 0, fmt.Errorf("vm: disk use of project %d: %w", p, err)
+		return 0, err
 	}
-	return max(0, budget-u.Bytes) + ConsoleMaxBytes, nil
+	return max(0, l.pool.Bytes-u.Bytes) + ConsoleMaxBytes, nil
 }
 
 // roomLocked is the state disk's free space less the reserve, every hold,
@@ -1092,8 +1239,8 @@ func (m *Manager) roomLocked() (int64, error) {
 		return 0, err
 	}
 	room := free - m.cfg.DiskReserveBytes - m.diskHeld
-	for p, budget := range m.live {
-		n, err := m.unusedLocked(p, budget)
+	for p, l := range m.live {
+		n, err := m.unusedLocked(p, l)
 		if err != nil {
 			return 0, err
 		}
@@ -1943,7 +2090,7 @@ func (m *Manager) Fork(ctx context.Context, id string, ids []string) (Snapshot, 
 				m.stopRuntime(ctx, mc)
 			}
 			if live == nil {
-				live = retireDir(m.machineDir(mc.ID))
+				live = m.retire(mc)
 			}
 		}
 		mc.mu.Unlock()
@@ -2295,10 +2442,7 @@ func (m *Manager) destroy(ctx context.Context, mc *machine) error {
 	}
 	err := m.stopRuntime(ctx, mc)
 	if err == nil {
-		err = retireDir(m.machineDir(id))
-	}
-	if err == nil && m.cfg.Quota != nil && mc.Project != 0 {
-		err = m.cfg.Quota.Clear(mc.Project)
+		err = m.retire(mc)
 	}
 	if err != nil {
 		mc.mu.Unlock()
@@ -2510,11 +2654,12 @@ func (m *Manager) load(ctx context.Context) error {
 		return err
 	}
 	for _, e := range ms {
-		if m.cfg.Quota != nil {
-			// A directory left by a creation cut short still holds files
-			// of its project: no new machine is given that project.
-			if p, err := quota.Project(m.diskDir(e.Name())); err == nil {
-				m.project = max(m.project, p)
+		// A directory no record covers, left by a retirement not swept or
+		// a creation cut short, still holds files of its project: no new
+		// machine is given that project.
+		stray := func() {
+			if p, err := quota.Project(m.diskDir(e.Name())); err == nil && p != 0 && m.cfg.Quota != nil {
+				m.stray[p] = true
 			}
 		}
 		if strings.HasPrefix(e.Name(), retiredPrefix) {
@@ -2522,11 +2667,13 @@ func (m *Manager) load(ctx context.Context) error {
 			// finish: never loaded, swept here (LOG-4).
 			if err := removeAll(m.machineDir(e.Name())); err != nil {
 				log.Printf("vm: sweeping retired machine directory: %v", err)
+				stray()
 			}
 			continue
 		}
 		mc := &machine{}
 		if err := readJSON(filepath.Join(m.machineDir(e.Name()), "meta.json"), &mc.Machine); err != nil || mc.ID != e.Name() {
+			stray()
 			continue
 		}
 		if mc.State == Running {
@@ -2541,10 +2688,9 @@ func (m *Manager) load(ctx context.Context) error {
 				return err
 			}
 		}
-		m.project = max(m.project, mc.Project)
 		if err := m.stopRuntime(ctx, mc); err != nil && m.cfg.Quota != nil && mc.Project != 0 {
 			// Its guest may outlive the broker: it stays counted.
-			m.live[mc.Project] = m.diskBudget(mc.ID)
+			m.live[mc.Project] = liveDisk{m.diskDir(mc.ID), m.pool(mc.ID)}
 		}
 		m.machines[mc.ID] = mc
 		if err := m.saveMachine(mc); err != nil {
@@ -2606,25 +2752,26 @@ const retiredPrefix = ".retired-"
 // admission be released. An error means it may still load: the caller
 // keeps its owner, so a later Destroy or erase retries (LOG-4). A removal
 // that fails after the rename is logged and finished by load's sweep.
-func retireDir(dir string) error {
+func retireDir(dir string) (left bool, err error) {
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return err
+		return false, err
 	}
 	to := filepath.Join(filepath.Dir(dir), retiredPrefix+filepath.Base(dir)+"-"+hex.EncodeToString(b[:]))
-	err := renameDir(dir, to)
+	err = renameDir(dir, to)
 	if errors.Is(err, os.ErrNotExist) {
 		// Gone already, maybe by a rename whose sync failed: make that
 		// durable before saying so.
-		return syncParent(filepath.Dir(dir))
+		return false, syncParent(filepath.Dir(dir))
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := removeAll(to); err != nil {
 		log.Printf("vm: removing retired %s (load sweeps it): %v", filepath.Base(dir), err)
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // removeAll, renameDir, syncParent and unlink are os.RemoveAll,

@@ -110,14 +110,37 @@ func setLimits(f *os.File, id uint32, bytes, inodes int64) error {
 	return quotactl(f, qSetQuota, id, unsafe.Pointer(&d))
 }
 
-func getQuota(f *os.File, id uint32) (Usage, error) {
+// hasLimits reports whether project id has exactly the hard limits bytes
+// and inodes and no soft limits (statfs reads a soft limit first). XFS
+// reports a project it holds no record of as ENOENT: it has none.
+func hasLimits(f *os.File, id uint32, bytes, inodes int64) (bool, error) {
 	var d dqblk
-	if err := quotactl(f, qGetQuota, id, unsafe.Pointer(&d)); err != nil {
+	if err := quotactl(f, qGetQuota, id, unsafe.Pointer(&d)); errors.Is(err, unix.ENOENT) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return d.Bhardlimit == uint64(bytes/dqBlockSize) && d.Ihardlimit == uint64(inodes) &&
+		d.Bsoftlimit == 0 && d.Isoftlimit == 0, nil
+}
+
+// statUsage reads f's project use and limits from statfs: on a directory
+// with the inherit flag, ext4 (ext4_statfs_project) and XFS
+// (xfs_qm_statvfs) report its project's limit as the size and the limit
+// less its use as free. ext4 also caps free at the file system's, so on a
+// fuller disk the use reads high, never low.
+func statUsage(f *os.File) (Usage, error) {
+	var s unix.Statfs_t
+	if err := unix.Fstatfs(int(f.Fd()), &s); err != nil {
 		return Usage{}, err
 	}
+	bs := s.Frsize
+	if bs == 0 {
+		bs = s.Bsize
+	}
 	return Usage{
-		Bytes: int64(d.Curspace), Inodes: int64(d.Curinodes),
-		LimitBytes: int64(d.Bhardlimit) * dqBlockSize, LimitInodes: int64(d.Ihardlimit),
+		Bytes: int64(s.Blocks-s.Bfree) * bs, Inodes: int64(s.Files - s.Ffree),
+		LimitBytes: int64(s.Blocks) * bs, LimitInodes: int64(s.Files),
 	}, nil
 }
 

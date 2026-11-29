@@ -40,6 +40,13 @@ func eachFS(t *testing.T, mb int64, f func(t *testing.T, root string)) {
 
 func TestAProjectStopsAtItsHardLimit(t *testing.T) { eachFS(t, 64, projectStopsAtItsHardLimit) }
 
+// limit is the pre-step for one project: its pool of one, then d tagged.
+func limit(t *testing.T, q *FS, d string, id uint32, bytes, inodes int64) {
+	t.Helper()
+	must(t, q.SetPool(Pool{First: id, Size: 1, Bytes: bytes, Inodes: inodes}))
+	must(t, q.TagDir(d, id))
+}
+
 func projectStopsAtItsHardLimit(t *testing.T, root string) {
 	q, err := Open(root)
 	if err != nil {
@@ -47,7 +54,7 @@ func projectStopsAtItsHardLimit(t *testing.T, root string) {
 	}
 	d := filepath.Join(root, "m1")
 	must(t, os.Mkdir(d, 0o700))
-	must(t, q.Limit(d, 4242, 1<<20, 100))
+	limit(t, q, d, 4242, 1<<20, 100)
 	// Files and directories made later inherit the project. The test runs
 	// as root, so it writes as the broker's overlay mount does: without
 	// CAP_SYS_RESOURCE, which ext4 lets past a hard limit.
@@ -56,7 +63,7 @@ func projectStopsAtItsHardLimit(t *testing.T, root string) {
 	if !overLimit(werr) {
 		t.Fatalf("wrote 4 MiB under a 1 MiB quota: %v", werr)
 	}
-	u := atLimit(t, q, 4242, 1<<20)
+	u := atLimit(t, q, d, 4242, 1<<20)
 	if u.LimitInodes != 100 {
 		t.Fatalf("usage %+v", u)
 	}
@@ -65,7 +72,7 @@ func projectStopsAtItsHardLimit(t *testing.T, root string) {
 	// Inodes are capped too.
 	e := filepath.Join(root, "m2")
 	must(t, os.Mkdir(e, 0o700))
-	must(t, q.Limit(e, 4243, 0, 10))
+	limit(t, q, e, 4243, 1<<20, 10)
 	ierr := Enforced(func() (err error) {
 		for i := 0; i < 20 && err == nil; i++ {
 			err = os.WriteFile(filepath.Join(e, string(rune('a'+i))), nil, 0o600)
@@ -75,12 +82,9 @@ func projectStopsAtItsHardLimit(t *testing.T, root string) {
 	if !overLimit(ierr) {
 		t.Fatalf("made 20 files under a 10-inode quota: %v", ierr)
 	}
-	if u, err := q.Usage(4243); err != nil || u.LimitInodes != 10 || u.Inodes > 10 || u.Inodes < 9 {
+	if u, err := q.Usage(e, 4243); err != nil || u.LimitInodes != 10 || u.Inodes > 10 || u.Inodes < 9 {
 		t.Fatalf("project 4243 after a refused create: usage %+v (%v), want at its 10-inode limit", u, err)
 	}
-	// Cleared, the project writes freely.
-	must(t, q.Clear(4243))
-	must(t, Enforced(func() error { return os.WriteFile(filepath.Join(e, "after-clear"), nil, 0o600) }))
 }
 
 // TestTagTakesInATreeWrittenUntagged: a tree made before its directory was
@@ -95,10 +99,10 @@ func TestTagTakesInATreeWrittenUntagged(t *testing.T) {
 		must(t, os.MkdirAll(filepath.Join(d, "upper", "deep"), 0o755))
 		must(t, os.WriteFile(filepath.Join(d, "upper", "deep", "old"), make([]byte, 512<<10), 0o644))
 		must(t, os.Symlink("deep/old", filepath.Join(d, "upper", "link")))
-		must(t, q.Limit(d, 4250, 1<<20, 100))
+		limit(t, q, d, 4250, 1<<20, 100)
 		// Only d is tagged: its old subdirectory still is not.
 		if p, err := Project(filepath.Join(d, "upper", "deep")); err != nil || p != 0 {
-			t.Fatalf("existing subdirectory tagged %d (%v) by Limit alone", p, err)
+			t.Fatalf("existing subdirectory tagged %d (%v) by TagDir alone", p, err)
 		}
 		must(t, q.Tag(d, 4250))
 		for _, rel := range []string{"upper", "upper/deep", "upper/deep/old"} {
@@ -106,7 +110,7 @@ func TestTagTakesInATreeWrittenUntagged(t *testing.T) {
 				t.Fatalf("%s: project %d (%v)", rel, p, err)
 			}
 		}
-		u, err := q.Usage(4250)
+		u, err := q.Usage(d, 4250)
 		must(t, err)
 		if u.Bytes < 512<<10 {
 			t.Fatalf("tagged tree's use not counted: %+v", u)
@@ -115,7 +119,7 @@ func TestTagTakesInATreeWrittenUntagged(t *testing.T) {
 		if !overLimit(werr) {
 			t.Fatalf("wrote 2 MiB more under a 1 MiB quota holding 512 KiB: %v", werr)
 		}
-		atLimit(t, q, 4250, 1<<20)
+		atLimit(t, q, d, 4250, 1<<20)
 		if err := q.Tag(d, 0); err == nil {
 			t.Fatal("tagged a tree with project 0")
 		}
@@ -132,14 +136,15 @@ func TestAFullFileSystemIsNotAQuotaStop(t *testing.T) {
 		must(t, err)
 		d := filepath.Join(root, "m1")
 		must(t, os.Mkdir(d, 0o700))
-		must(t, q.Limit(d, 4260, 1<<40, 1000))
+		limit(t, q, d, 4260, 1<<40, 1000)
 		werr := Enforced(func() error { return fill(filepath.Join(d, "big"), 1<<30) })
 		if !errors.Is(werr, syscall.ENOSPC) {
 			t.Fatalf("filled the file system: %v", werr)
 		}
-		u, err := q.Usage(4260)
+		u, err := q.Usage(d, 4260)
 		must(t, err)
-		if u.Bytes == 0 || u.Bytes >= u.LimitBytes {
+		// A limit past the file system's size reads as its size.
+		if u.Bytes == 0 || u.Bytes >= u.LimitBytes || u.LimitBytes == 1<<40 {
 			t.Fatalf("usage %+v on a full file system", u)
 		}
 	})
@@ -156,9 +161,9 @@ func overLimit(err error) bool {
 // atLimit checks that project id's use, after a refused write, is at its
 // byte limit: within it, and short of it by less than the write refused
 // (64 KiB) plus a little allocation slack.
-func atLimit(t *testing.T, q *FS, id uint32, limit int64) Usage {
+func atLimit(t *testing.T, q *FS, dir string, id uint32, limit int64) Usage {
 	t.Helper()
-	u, err := q.Usage(id)
+	u, err := q.Usage(dir, id)
 	must(t, err)
 	if u.LimitBytes != limit || u.Bytes > limit || u.Bytes+256<<10 < limit {
 		t.Fatalf("project %d after a refused write: usage %+v, want at its %d-byte limit", id, u, limit)
@@ -189,8 +194,11 @@ func TestProjectZeroIsRefused(t *testing.T) {
 	root := quotatest.Dir(t, 64)
 	q, err := Open(root)
 	must(t, err)
-	if err := q.Limit(root, 0, 1<<20, 0); err == nil {
+	if err := q.TagDir(root, 0); err == nil {
 		t.Fatal("tagged a directory with project 0")
+	}
+	if err := q.SetPool(Pool{First: 0, Size: 1, Bytes: 1 << 20, Inodes: 1}); err == nil {
+		t.Fatal("set limits on project 0")
 	}
 }
 

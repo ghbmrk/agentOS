@@ -32,6 +32,7 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 	r := newRigOn(t, 4096, nil, state, func(c *vm.Config) {
 		c.NoQuota, c.Quota, c.MachineDiskBytes = false, q, budget
 		c.DiskReserveBytes = 16 << 20
+		setPools(t, q, *c)
 	})
 	r.create("m1", admission.Accepted)
 	r.ask("m1", "token") // serving
@@ -44,7 +45,7 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := q.Usage(mc.Project)
+	u, err := q.Usage(r.diskDir("m1"), mc.Project)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,3 +78,17 @@ func TestIntegrationGuestStopsAtItsDiskQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// setPools is the pre-step agentosd -quota-pool runs before the broker:
+// the limits of every project machines under c are given.
+func setPools(t *testing.T, q *quota.FS, c vm.Config) {
+	t.Helper()
+	for _, p := range vm.QuotaPools(c) {
+		if err := q.SetPool(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// diskDir is machine id's quota directory.
+func (r *rig) diskDir(id string) string { return filepath.Join(r.cfg.StateDir, "machines", id, "disk") }

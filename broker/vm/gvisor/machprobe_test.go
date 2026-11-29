@@ -167,12 +167,12 @@ func (r *rig) exhaustProbe(svc *services, q *quota.FS, id string, hold time.Dura
 			}
 			// The disk budget and usage as the file system holds them,
 			// not as configured.
-			u, err := q.Usage(mc.Project)
+			u, err := q.Usage(r.diskDir(id), mc.Project)
 			if err != nil {
 				return loops.PressedMachine{ID: id}, err
 			}
 			used := func() (int64, error) {
-				u, err := q.Usage(mc.Project)
+				u, err := q.Usage(r.diskDir(id), mc.Project)
 				return u.Bytes, err
 			}
 			return loops.PressedMachine{ID: id, Cgroup: cg, DiskBytes: u.LimitBytes, DiskUsed: used}, nil
@@ -236,7 +236,7 @@ func (r *rig) logRise(t *testing.T, q *quota.FS, p *loops.ExhaustProbe, name str
 			}
 		}
 		if mc, err := r.m.Get(id); err == nil {
-			u, _ := q.Usage(mc.Project)
+			u, _ := q.Usage(r.diskDir(id), mc.Project)
 			disk = u.Bytes
 		}
 		return
@@ -287,6 +287,7 @@ func TestIntegrationExhaustionProbeInAGuest(t *testing.T) {
 	r := newRigOn(t, 4096, svc, state, func(c *vm.Config) {
 		c.NoQuota, c.Quota, c.MachineDiskBytes = false, q, 64<<20
 		c.DiskReserveBytes = 16 << 20
+		setPools(t, q, *c)
 	})
 	ctx := context.Background()
 	clean := r.exhaustProbe(svc, q, "load", 3*time.Second, nil)

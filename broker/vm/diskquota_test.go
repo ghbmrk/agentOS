@@ -21,34 +21,60 @@ import (
 // write is held back from the reserve, so no guest, nor all of them
 // together, can fill the disk the journal and owner state live on.
 
-// fakeQuota records limits; a project's use is what its directory holds.
+// fakeQuota holds the limits a pre-step set and the tags the broker
+// writes; a project's use is what its directory holds. A project without
+// limits reads the file system's size, as statfs does.
 type fakeQuota struct {
-	mu      sync.Mutex
-	dirs    map[uint32]string
-	limits  map[uint32][2]int64
-	cleared map[uint32]bool
-	tagged  []string // "dir=project", every Tag
+	mu     sync.Mutex
+	dirs   map[uint32]string // the directory last tagged with each project
+	tags   map[string]uint32 // directory -> project
+	limits map[uint32][2]int64
+	tagged []string // "dir=project", every Tag
 }
+
+// fakeFSSize is what a fake project without limits reads.
+const fakeFSSize = 1 << 40
 
 func newFakeQuota() *fakeQuota {
-	return &fakeQuota{dirs: map[uint32]string{}, limits: map[uint32][2]int64{}, cleared: map[uint32]bool{}}
+	return &fakeQuota{dirs: map[uint32]string{}, tags: map[string]uint32{}, limits: map[uint32][2]int64{}}
 }
 
-func (q *fakeQuota) Limit(dir string, p uint32, bytes, inodes int64) error {
+// setPools is the pre-step: it sets every pool cfg's machines are given.
+func (q *fakeQuota) setPools(cfg Config) *fakeQuota {
+	for _, p := range QuotaPools(cfg) {
+		q.setPool(p)
+	}
+	return q
+}
+
+func (q *fakeQuota) setPool(p quota.Pool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for id := p.First; id < p.First+p.Size; id++ {
+		q.limits[id] = [2]int64{quota.LimitBytes(p.Bytes), p.Inodes}
+	}
+}
+
+func (q *fakeQuota) TagDir(dir string, p uint32) error {
 	if p == 0 {
 		return errors.New("fake: project 0")
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.dirs[p], q.limits[p] = dir, [2]int64{bytes, inodes}
-	delete(q.cleared, p)
+	q.dirs[p], q.tags[dir] = dir, p
 	return nil
 }
 
-func (q *fakeQuota) Usage(p uint32) (quota.Usage, error) {
+func (q *fakeQuota) Usage(dir string, p uint32) (quota.Usage, error) {
 	q.mu.Lock()
-	dir, l := q.dirs[p], q.limits[p]
+	tag, l, ok := q.tags[dir], q.limits[p], q.limits[p] != [2]int64{}
 	q.mu.Unlock()
+	if tag != p {
+		return quota.Usage{}, fmt.Errorf("fake: %s is tagged %d, not %d", dir, tag, p)
+	}
+	if !ok {
+		l = [2]int64{fakeFSSize, fakeFSSize}
+	}
 	u, err := overlay.Measure(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		err = nil
@@ -63,21 +89,15 @@ func (q *fakeQuota) Tag(root string, p uint32) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.tagged = append(q.tagged, fmt.Sprintf("%s=%d", root, p))
-	return nil
-}
-
-func (q *fakeQuota) Clear(p uint32) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	delete(q.limits, p)
-	q.cleared[p] = true
+	q.dirs[p], q.tags[root] = root, p
 	return nil
 }
 
 func newQuotaEnv(t *testing.T, budget int64) (*env, *fakeQuota) {
 	e := newEnv(t, 8192)
-	q := newFakeQuota()
-	e.cfg.Quota, e.cfg.MachineDiskBytes = q, budget
+	e.cfg.MachineDiskBytes = budget
+	q := newFakeQuota().setPools(e.cfg)
+	e.cfg.Quota = q
 	e.open()
 	return e, q
 }
@@ -120,8 +140,8 @@ func TestEveryMachineKindWritesUnderItsOwnQuota(t *testing.T) {
 		}
 		seen[p] = id
 		dir := filepath.Join(e.cfg.StateDir, "machines", id, "disk")
-		if q.dirs[p] != dir || q.limits[p] != [2]int64{64 << 20, 200_000} {
-			t.Fatalf("%s: quota on %q limits %v", id, q.dirs[p], q.limits[p])
+		if q.dirs[p] != dir || q.limits[p] != [2]int64{64 << 20, 200_000} || !e.m.inPool(id, p) {
+			t.Fatalf("%s: project %d on %q limits %v", id, p, q.dirs[p], q.limits[p])
 		}
 		l := e.lastLaunch(id)
 		for _, w := range []string{l.Upper, l.Work} {
@@ -145,12 +165,15 @@ func TestEveryMachineKindWritesUnderItsOwnQuota(t *testing.T) {
 	}
 }
 
-func TestDestroyClearsTheMachinesQuota(t *testing.T) {
+// A destroyed machine's project goes back to its pool, limits as the
+// pre-step set them: the broker never clears or sets one.
+func TestADestroyedMachinesProjectIsGivenOutAgain(t *testing.T) {
 	e, q := newQuotaEnv(t, 64<<20)
 	mc := e.create("m", admission.Accepted, 100)
 	must(t, e.m.Destroy(bg, "m"))
-	if !q.cleared[mc.Project] {
-		t.Fatal("destroyed machine's quota left set")
+	n := e.create("n", admission.Accepted, 100)
+	if n.Project != mc.Project || q.limits[n.Project] != [2]int64{64 << 20, 200_000} {
+		t.Fatalf("project %d after %d was freed; limits %v", n.Project, mc.Project, q.limits[n.Project])
 	}
 }
 
@@ -158,7 +181,8 @@ func TestUnusedQuotaIsHeldBackFromTheReserve(t *testing.T) {
 	const budget, reserve = int64(1 << 30), int64(2 << 30)
 	free := reserve + 2*(budget+ConsoleMaxBytes) + 1<<20
 	e := newEnv(t, 8192)
-	e.cfg.Quota, e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = newFakeQuota(), budget, reserve
+	e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = budget, reserve
+	e.cfg.Quota = newFakeQuota().setPools(e.cfg)
 	e.cfg.FreeBytes = func(string) (int64, error) { return free, nil }
 	e.open()
 	e.create("m1", admission.Accepted, 100)
@@ -223,7 +247,7 @@ func TestEveryResumeOnALayerTagsItAgain(t *testing.T) {
 	e.guestWrite("m", "f", "untracked")
 	must(t, e.m.Preempt("m"))
 	e.adm.Release("m")
-	q := newFakeQuota()
+	q := newFakeQuota().setPools(e.cfg)
 	e.cfg.NoQuota, e.cfg.Quota = false, q
 	e.open()
 	must(t, e.m.Resume(bg, "m"))
@@ -250,7 +274,8 @@ func TestEveryResumeOnALayerTagsItAgain(t *testing.T) {
 func TestAFailedCreationWhoseKillFailedStaysCounted(t *testing.T) {
 	const budget, reserve = int64(1 << 30), int64(2 << 30)
 	e := newEnv(t, 8192)
-	e.cfg.Quota, e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = newFakeQuota(), budget, reserve
+	e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = budget, reserve
+	e.cfg.Quota = newFakeQuota().setPools(e.cfg)
 	e.cfg.FreeBytes = func(string) (int64, error) { return reserve + 2*(budget+ConsoleMaxBytes) + 1<<20, nil }
 	e.open()
 	e.rt.failNext = errors.New("fake: start failed")
@@ -273,7 +298,8 @@ func TestAFailedCreationWhoseKillFailedStaysCounted(t *testing.T) {
 func TestAGuestWhoseKillFailedStaysCounted(t *testing.T) {
 	const budget, reserve = int64(1 << 30), int64(2 << 30)
 	e := newEnv(t, 8192)
-	e.cfg.Quota, e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = newFakeQuota(), budget, reserve
+	e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = budget, reserve
+	e.cfg.Quota = newFakeQuota().setPools(e.cfg)
 	e.cfg.FreeBytes = func(string) (int64, error) { return reserve + budget + ConsoleMaxBytes + 1<<20, nil }
 	e.open()
 	e.create("m1", admission.Accepted, 100)
@@ -296,7 +322,8 @@ func TestAGuestWhoseKillFailedStaysCounted(t *testing.T) {
 func TestAGuestARestartCouldNotKillStaysCounted(t *testing.T) {
 	const budget, reserve = int64(1 << 30), int64(2 << 30)
 	e := newEnv(t, 8192)
-	e.cfg.Quota, e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = newFakeQuota(), budget, reserve
+	e.cfg.MachineDiskBytes, e.cfg.DiskReserveBytes = budget, reserve
+	e.cfg.Quota = newFakeQuota().setPools(e.cfg)
 	e.cfg.FreeBytes = func(string) (int64, error) { return reserve + 2*(budget+ConsoleMaxBytes) + 1<<20, nil }
 	e.open()
 	e.create("m1", admission.Accepted, 100)
@@ -312,8 +339,9 @@ func TestAGuestARestartCouldNotKillStaysCounted(t *testing.T) {
 // A worker's quota is its layer cap when that is smaller (CAP-8b).
 func TestAWorkersQuotaIsItsLayerCap(t *testing.T) {
 	e := newEnv(t, 8192)
-	q := newFakeQuota()
-	e.cfg.Quota, e.cfg.MachineDiskBytes, e.cfg.WorkerLayerBytes = q, 64<<20, 16<<20
+	e.cfg.MachineDiskBytes, e.cfg.WorkerLayerBytes = 64<<20, 16<<20
+	q := newFakeQuota().setPools(e.cfg)
+	e.cfg.Quota = q
 	// Room for the agent's budget and the worker's cap, not two budgets:
 	// the reserve holds back what each may write, the worker's cap for it.
 	const reserve = int64(32 << 20)
@@ -326,7 +354,7 @@ func TestAWorkersQuotaIsItsLayerCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	w, _ := e.m.Get(WorkerPrefix + "1")
-	if q.limits[w.Project][0] != 16<<20 || q.limits[a.Project][0] != 64<<20 {
-		t.Fatalf("worker limit %v, agent limit %v", q.limits[w.Project], q.limits[a.Project])
+	if q.limits[w.Project][0] != 16<<20 || q.limits[a.Project][0] != 64<<20 || !e.m.inPool(w.ID, w.Project) || e.m.inPool(a.ID, w.Project) {
+		t.Fatalf("worker project %d limit %v, agent project %d limit %v", w.Project, q.limits[w.Project], a.Project, q.limits[a.Project])
 	}
 }

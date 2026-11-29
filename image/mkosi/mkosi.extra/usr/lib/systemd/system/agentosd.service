@@ -31,6 +31,12 @@ StateDirectory=agentos/modem
 StateDirectoryMode=0755
 # Only on the drive this PC booted (drive-id: no other disk carries the boot partition's GUID).
 ExecStartPre=/usr/lib/agentos/drive-id check
+# The disk quota pools' limits, set before the broker runs, with full privileges (-quota-pool, RES-4,
+# #6829): the broker only tags its machines' directories and reads their use, so it cannot raise a
+# limit. ExecStart passes none of the flags that size the pools, so both read the same defaults. A
+# failure ("-") does not stop the broker, which then keeps agent machines off and says so on STATUS
+# (tests/test_image_quota.py).
+ExecStartPre=+-/usr/lib/agentos/agentosd -quota-pool -disk-quota on
 # with-uids swaps each @uid:NAME for that user's uid (agentos-setup.conf).
 # The kernel's owner socket is called as agentos-owner, the one peer the kernel's unit admits there
 # (-owner-uid), on a thread of the broker's own; the kernel's uid is the only peer it calls (#2682).

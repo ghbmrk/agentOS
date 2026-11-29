@@ -4,14 +4,17 @@
 // fails (EDQUOT on ext4, ENOSPC on XFS). The file system must be ext4 or
 // XFS mounted with project quotas on (prjquota).
 //
+// Setting a project's limits (Q_SETQUOTA) needs CAP_SYS_ADMIN, so only a
+// step run before the broker does it (SetPool, for a fixed pool of IDs with
+// one class budget each). The broker itself only tags directories with a
+// pool ID (FS_IOC_FSSETXATTR: the owner or CAP_FOWNER, in the initial user
+// namespace) and reads a tagged directory's use and limits through statfs
+// (Usage), so a broker taken over cannot raise a machine's limit.
+//
 // ext4 lets a writer holding CAP_SYS_RESOURCE past a hard limit, and
 // agentosd runs as root with it. So whatever writes into a limited tree on
 // the broker's behalf (the overlay mount, whose writes to its upper layer
 // use the credentials it was mounted with) is set up inside Enforced.
-//
-// It uses quotactl_fd(2) on a descriptor of the directory itself, so it
-// needs no block device path, and FS_IOC_FSSETXATTR to tag the directory.
-// Both need CAP_SYS_ADMIN, which agentosd has.
 package quota
 
 import (
@@ -28,11 +31,28 @@ import (
 // without CONFIG_QUOTA).
 var ErrUnsupported = errors.New("quota: project quotas are not on for this file system (mount it with prjquota)")
 
-// Usage is a project's use and hard limits. Bytes are bytes, not blocks.
+// Usage is a project's use and hard limits as statfs reports them on a
+// directory tagged with it, in bytes and inodes. A limit the project does
+// not have reads as the file system's size.
 type Usage struct {
 	Bytes, Inodes           int64
 	LimitBytes, LimitInodes int64
 }
+
+// Pool is a run of Size project IDs from First that share one budget:
+// Bytes (rounded up to a whole MiB by LimitBytes) and Inodes, both above
+// zero.
+type Pool struct {
+	First, Size   uint32
+	Bytes, Inodes int64
+}
+
+// LimitBytes is the byte limit SetPool sets for a budget of b, as Usage
+// reads it back: b rounded up to a whole MiB, which every block size ext4
+// and XFS use divides, so neither rounds it again.
+func LimitBytes(b int64) int64 { return (b + limitUnit - 1) / limitUnit * limitUnit }
+
+const limitUnit = 1 << 20
 
 // FS is the file system holding a directory, with project quotas on.
 type FS struct {
@@ -52,10 +72,10 @@ func Open(dir string) (*FS, error) {
 	return &FS{dir: dir}, nil
 }
 
-// Limit tags the empty directory dir with project id, so everything later
-// created beneath it counts against id, and sets id's hard limits. A zero
-// limit means none for that resource. dir must be on this file system.
-func (q *FS) Limit(dir string, id uint32, bytes, inodes int64) error {
+// TagDir tags directory dir with project id, so everything later created
+// beneath it counts against id and statfs on it reads id's use and limits.
+// What dir already holds keeps its project (Tag takes it in).
+func (q *FS) TagDir(dir string, id uint32) error {
 	if id == 0 {
 		return errors.New("quota: project 0 is every untagged file")
 	}
@@ -67,8 +87,31 @@ func (q *FS) Limit(dir string, id uint32, bytes, inodes int64) error {
 	if err := setProject(f, id, true); err != nil {
 		return fmt.Errorf("quota: tag %s with project %d: %w", dir, id, err)
 	}
-	if err := setLimits(f, id, bytes, inodes); err != nil {
-		return fmt.Errorf("quota: limits for project %d: %w", id, err)
+	return nil
+}
+
+// SetPool sets the hard limits of every project in p, skipping those that
+// already have them. It needs CAP_SYS_ADMIN: only the step run before the
+// broker calls it (agentosd -quota-pool).
+func (q *FS) SetPool(p Pool) error {
+	if p.First == 0 || p.Size == 0 || p.First+p.Size < p.First || p.Bytes <= 0 || p.Inodes <= 0 {
+		return fmt.Errorf("quota: pool %+v: want IDs above 0 and both limits set", p)
+	}
+	f, err := openDir(q.dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	bytes := LimitBytes(p.Bytes)
+	for id := p.First; id < p.First+p.Size; id++ {
+		if ok, err := hasLimits(f, id, bytes, p.Inodes); err != nil {
+			return fmt.Errorf("quota: limits of project %d: %w", id, err)
+		} else if ok {
+			continue
+		}
+		if err := setLimits(f, id, bytes, p.Inodes); err != nil {
+			return fmt.Errorf("quota: limits for project %d: %w", id, err)
+		}
 	}
 	return nil
 }
@@ -115,14 +158,20 @@ func Project(path string) (uint32, error) {
 	return getProject(f)
 }
 
-// Usage reports project id's use and limits.
-func (q *FS) Usage(id uint32) (Usage, error) {
-	f, err := openDir(q.dir)
+// Usage reports, through statfs on dir, the use and limits of project id,
+// which dir must be tagged with. It needs no capability.
+func (q *FS) Usage(dir string, id uint32) (Usage, error) {
+	f, err := openDir(dir)
 	if err != nil {
 		return Usage{}, err
 	}
 	defer f.Close()
-	return getQuota(f, id)
+	if p, err := getProject(f); err != nil {
+		return Usage{}, err
+	} else if p != id {
+		return Usage{}, fmt.Errorf("quota: %s is tagged with project %d, not %d", dir, p, id)
+	}
+	return statUsage(f)
 }
 
 // Enforced runs fn on one OS thread with CAP_SYS_RESOURCE dropped from the
@@ -131,16 +180,6 @@ func (q *FS) Usage(id uint32) (Usage, error) {
 // credentials it was made with. The capability is restored afterwards. fn
 // must do its work on the calling goroutine.
 func Enforced(fn func() error) error { return enforced(fn) }
-
-// Clear removes project id's limits, for a machine destroyed.
-func (q *FS) Clear(id uint32) error {
-	f, err := openDir(q.dir)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return setLimits(f, id, 0, 0)
-}
 
 // openDir opens a directory to tag or query it, refusing a link or any
 // other kind at the path (REV-CHK-links, #3945): a FIFO planted there would

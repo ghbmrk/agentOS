@@ -241,6 +241,7 @@ func main() {
 	var agentImage, agentLaunch string
 	var diskReserveMB, machineDiskMB, agentMemMB int64
 	var diskQuota string
+	var quotaPool bool
 	var keptPath, setupRecord string
 	var keptDays, codeHours int
 	var learnDir, routingSocket string
@@ -291,6 +292,7 @@ func main() {
 	flag.StringVar(&runsc, "runsc", "", "gVisor runsc binary; empty runs no agent machines")
 	flag.Int64Var(&diskReserveMB, "disk-reserve-mb", budget.FloorDisk().ReserveBytes()>>20, "state-disk space snapshots never use (RES-4 reserve), MB")
 	flag.StringVar(&diskQuota, "disk-quota", "on", "per-machine disk quotas (RES-4): on needs -machines on a file system mounted with prjquota; off lets a guest fill the disk")
+	flag.BoolVar(&quotaPool, "quota-pool", false, "set the disk quota pools' limits for the other flags, then exit: the unit's step before the broker, with full privileges (RES-4)")
 	flag.Int64Var(&machineDiskMB, "machine-disk-mb", 8192, "each agent machine's disk budget: its hard quota and largest snapshot, MB (RES-4)")
 	flag.Var(imgs, "image", "agent-machine image, name=dir (repeatable)")
 	flag.StringVar(&planHolder, "plan-holder", "/var/lib/agentos/plan-holder.key", "the key that holds the owner's clerk-key grant and signs guests' plans (#3087): made root-only at first start, kept across reboots; empty, no guest plan is signed")
@@ -325,6 +327,12 @@ func main() {
 	flag.StringVar(&qcfg.Path, "questions", qcfg.Path, "agents' questions to the owner, kept across restarts (P3-8)")
 	flag.StringVar(&qcfg.ClockPath, "clock-state", qcfg.ClockPath, "the clock check's state (P2-9)")
 	flag.Parse()
+	if quotaPool {
+		if err := runQuotaPool(diskQuota, stateDir, machineDiskMB, workerLayerMB); err != nil {
+			log.Fatalf("-quota-pool: %v", err)
+		}
+		return
+	}
 	// Before agentosd writes anything, so none of its own temps is in flight.
 	sweepInboxTemps(inboxPath)
 	// The removed digest's queue held private text (DRB-2).

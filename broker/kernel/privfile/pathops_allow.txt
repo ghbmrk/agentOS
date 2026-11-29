@@ -78,6 +78,9 @@ allow broker/vm/vm.go Manager.startFrom os.MkdirAll the machine directory and it
 allow broker/vm/vm.go Manager.startFrom os.RemoveAll the overlay work directory in root-held disk/; only overlayfs writes in it, never the guest
 allow broker/vm/vm.go Manager.startFrom os.Mkdir the overlay work directory in root-held disk/
 allow broker/vm/vm.go Manager.limitDisk os.MkdirAll the machine's disk/ directory, root-held, outside its layer
+allow broker/vm/vm.go Manager.probePools os.RemoveAll the quota probe directory in the root-held 0700 state directory, left only by a crash; RemoveAll follows no link
+allow broker/vm/vm.go Manager.probePools os.Mkdir the empty quota probe directory in the root-held 0700 state directory
+allow broker/vm/vm.go Manager.probePools os.Remove the empty quota probe directory just made
 allow broker/vm/vm.go Manager.writeLayer os.RemoveAll a stopped machine's upper and work directories, in root-held disk/; RemoveAll follows no link the guest left in them
 allow broker/vm/vm.go Manager.writeLayer os.Mkdir a fresh upper directory in root-held disk/
 allow broker/vm/vm.go writeSeed os.MkdirAll seed directories in a fresh upper no guest has run on, so the broker made every directory on the path
@@ -210,6 +213,7 @@ allow broker/cmd/agentosd/main.go main os.ReadFile /proc/meminfo, served by the 
 allow broker/cmd/agentosd/lostcard.go bootedAt os.ReadFile /proc/uptime, served by the kernel; no uid plants a link in procfs
 allow broker/cmd/agentosd/uplink.go routeOnline os.ReadFile /proc/net/route and /proc/net/ipv6_route, served by the kernel; no uid plants a link in procfs
 allow broker/cmd/agentosd/diskquota.go machineQuota os.MkdirAll -machines, /var/lib/agentos/machines, in root-held /var/lib/agentos
+allow broker/cmd/agentosd/diskquota.go runQuotaPool os.MkdirAll -machines, as machineQuota, before the broker runs
 allow broker/cmd/agentosd/forget.go openEraseRewind os.ReadFile erase-rewound.json in -machines, which only root writes (a guest writes only inside its own layer)
 allow broker/cmd/agentosd/forgetpage.go openForgetTold os.ReadFile forget-untold.json in -machines, which only root writes (a guest writes only inside its own layer)
 allow broker/cmd/agentosd/recallheld.go openRecallHeld os.ReadFile recall-settled.json in -machines, which only root writes (a guest writes only inside its own layer)

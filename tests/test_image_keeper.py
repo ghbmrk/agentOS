@@ -2314,7 +2314,8 @@ class KeeperTreeTest(unittest.TestCase):
                          [("agentos-localui.service", "ExecStartPre"), ("agentos-localui.service", "ExecStopPost"),
                           ("agentos-link.service", "ExecStartPre"), ("agentos-link.service", "ExecStopPost"),
                           ("agentos-keeper-link-capture.service", "ExecStartPre"),
-                          ("agentos-keeper-link-capture.service", "ExecStopPost")])
+                          ("agentos-keeper-link-capture.service", "ExecStopPost"),
+                          ("agentosd.service", "ExecStartPre")])
         self.add("agentos-localui.service", "Service", "ExecStartPost=+/usr/bin/true")
         self.assertIn("agentos-localui.service: ExecStartPost=+/usr/bin/true runs with full privileges, "
                       "outside its device policy and namespace (STO-2c)", self.v())

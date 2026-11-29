@@ -1,5 +1,6 @@
 """P2-2w c4f s2 (#1386, #1302 Security S-R2): the booted image shows root mounted with project quotas,
-CI's boot test reads it, and nothing under image/ passes agentosd -disk-quota off (RES-4).
+CI's boot test reads it, and nothing under image/ passes agentosd -disk-quota off (RES-4). The quota
+pools' limits are set by a step before the broker (#6829).
 
 Kept apart from tests/test_image.py, which several open PRs edit (D-111)."""
 # REQ: RES-4, ARC-3
@@ -27,6 +28,8 @@ CANON = ("/usr/lib/agentos/with-uids /usr/lib/agentos/agentosd -owner ${AGENTOS_
          "-kernel-owner-uid @uid:agentos-owner "
          "-runsc /usr/lib/agentos/runsc -image openclaw=/usr/lib/agentos/images/openclaw "
          "-image codex=/usr/lib/agentos/images/codex -worker-image openclaw -disk-quota on")
+# The step before the broker that sets the disk quota pools' limits (#6829).
+QUOTA_POOL = "+-/usr/lib/agentos/agentosd -quota-pool -disk-quota on"
 EXEC = ("{ path=/usr/lib/agentos/with-uids ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; "
         "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
 
@@ -96,6 +99,18 @@ class NoQuotaOffTest(unittest.TestCase):
                   if sec == "Service" and k == "ExecStart"]
         self.assertEqual(len(starts), 1, starts)
         self.assertEqual(" ".join(starts[0].split()), CANON)
+
+    def test_the_quota_pools_are_set_first_for_the_brokers_budgets(self):
+        # #6829: after the drive check and before the broker, agentosd -quota-pool sets the pools' limits
+        # with full privileges ("+"), its failure not stopping the broker ("-"), which then keeps machines
+        # off. It reads the pools' sizes from the same flags as the broker: CANON passes none of them, so
+        # both read the defaults; a CANON that sets one must pass it here too.
+        pre = [v for sec, k, v in finalize.config_lines(UNIT.read_bytes())
+               if sec == "Service" and k == "ExecStartPre"]
+        self.assertEqual([" ".join(v.split()) for v in pre], ["/usr/lib/agentos/drive-id check", QUOTA_POOL])
+        for flag in ("-machines", "-machine-disk-mb", "-worker-layer-mb"):
+            self.assertNotRegex(CANON, r"(?<![\w-])--?%s(?![\w-])" % flag)
+        self.assertIn(("agentosd.service", "ExecStartPre", QUOTA_POOL), finalize.FULL_PRIVILEGE_COMMANDS)
 
     def test_canon_ends_quotas_on_and_names_it_once(self):
         self.assertTrue(CANON.endswith(" -disk-quota on"))

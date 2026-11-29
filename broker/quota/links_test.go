@@ -24,7 +24,10 @@ func TestPlantedLinksAreRefused(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&FS{dir: dir}).Limit(fifo, 1, 0, 0); !errors.Is(err, syscall.ENOTDIR) {
-		t.Fatalf("Limit on a FIFO: %v, want ENOTDIR, not a hang", err)
+	if err := (&FS{dir: dir}).TagDir(fifo, 1); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("TagDir on a FIFO: %v, want ENOTDIR, not a hang", err)
+	}
+	if _, err := (&FS{dir: dir}).Usage(fifo, 1); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("Usage on a FIFO: %v, want ENOTDIR, not a hang", err)
 	}
 }
