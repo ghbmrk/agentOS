@@ -227,14 +227,14 @@ class RenderTest(unittest.TestCase):
     def test_rows_recorded_before_the_causes_column_keep_their_frozen_cells(self):
         raw = raw_fixture()
         first = metrics.render(metrics.compute(raw), raw)
-        # Drop the last three columns, as METRICS.md looked before they existed.
-        old = "\n".join(l.rsplit(" |", 4)[0] + " |" if l.startswith("| 2026-") else l for l in first.splitlines())
+        # Drop the last four columns, as METRICS.md looked before they existed.
+        old = "\n".join(l.rsplit(" |", 5)[0] + " |" if l.startswith("| 2026-") else l for l in first.splitlines())
         raw["runs"].append({"workflow": "ci", "sha": "e", "at": "2026-10-06T10:00:00Z", "conclusions": ["failure", "success"]})
         later = metrics.render(metrics.compute(raw), raw, old)
         row = next(l for l in later.splitlines() if l.startswith("| 2026-10-04 |"))
         self.assertIn("1/3", row)
         # A frozen API column pads as recorded; defects per merged PR is recomputed from PR bodies.
-        self.assertTrue(row.endswith("| — | 0.00 (0/3) | — |"))
+        self.assertTrue(row.endswith("| — | 0.00 (0/3) | — | — |"))
 
     def test_rows_recorded_with_fewer_columns_keep_their_frozen_cells(self):
         # METRICS.md on main predates the last three columns.
@@ -850,13 +850,13 @@ class BaselineAndGuardTest(unittest.TestCase):
         raw["pulls"][2]["body"] = "Defect: A"   # 1 line over 2 merges: at baseline, not above
         md = self.render(raw)
         row = next(l for l in md.splitlines() if l.startswith("| 2026-10-11"))
-        self.assertTrue(row.endswith("| 0.50 (1/2) | n/a |"))
+        self.assertTrue(row.endswith("| 0.50 (1/2) | n/a | n/a |"))
         self.assertIn("| Defects per merged PR | 0.50 |", md)
         for n in (3, 4):
             raw["pulls"][n - 1]["body"] = "Defect: A\nDefect: B"
         row = next(l for l in self.render(raw).splitlines() if l.startswith("| 2026-10-11"))
         self.assertIn("| 4 (A, A, B, B) |", row)   # the count cell carries no mark
-        self.assertTrue(row.endswith("| 2.00 (4/2) red | n/a |"))
+        self.assertTrue(row.endswith("| 2.00 (4/2) red | n/a | n/a |"))
 
     def test_more_merges_with_a_lower_defect_rate_are_not_red(self):
         raw = conv_raw()
@@ -864,7 +864,7 @@ class BaselineAndGuardTest(unittest.TestCase):
         raw["pulls"] += [{"number": 100 + n, "merged_at": "2026-10-15T10:00:00Z", "body": "Defect: X" if n < 4 else "",
                           "verdicts": ["accept"]} for n in range(8)]
         row = next(l for l in self.render(raw).splitlines() if l.startswith("| 2026-10-11"))
-        self.assertTrue(row.endswith("| 0.40 (4/10) | n/a |"))
+        self.assertTrue(row.endswith("| 0.40 (4/10) | n/a | n/a |"))
 
     def test_a_recorded_red_on_the_frozen_defect_count_is_dropped(self):
         raw = conv_raw()
@@ -1035,6 +1035,63 @@ class CommentVerdictTest(unittest.TestCase):
         p, calls = self._collect([], com, since="2026-10-06T00:00:00Z")
         self.assertIsNone(p["verdicts"])
         self.assertFalse([c for c in calls if c.startswith("issues/")])
+
+
+class BlockerTagTest(unittest.TestCase):
+    """#6008: each blocker's evidence tag sits second in its parentheses (OPERATING §4 example,
+    `1. blocker (defect, judgment, DOC-4.2) path:line: ...`) and METRICS counts the tags per week."""
+
+    def test_tags_parse_from_blocker_lines_and_untagged_blockers_count_as_none(self):
+        body = ("Verdict: fix-list\nCause: defect\n\n"
+                "1. blocker (defect, judgment, DOC-4.2) tools/index.py:42: skips the last entry.\n"
+                "2. **blocker** (defect, Mutation, X-1) a.go:3: guard survives.\n"
+                "3. blocker (defect, DOC-4.3) b.py:9: no tag.\n"
+                "4. release (defect, ci, X-2) c.py:1: not a blocker.\n"
+                "Finding blocker: fixed\n")
+        self.assertEqual(metrics.blocker_tags([body]), ["judgment", "mutation", "none"])
+        self.assertEqual(metrics.blocker_tags([None, ""]), [])
+
+    def test_collect_counts_tags_from_trusted_verdicts_once(self):
+        fix = ("Verdict: fix-list\nCause: defect\nRecord: PR #7 · package X · head abc1234\n<!-- record: l3 -->\n\n"
+               "1. blocker (defect, ci, X-1) a.py:1: red. Repro: CI.\n2. blocker (defect, claim, X-2) a.py:2: wrong.")
+
+        def api(repo, path, token):
+            if path.startswith("pulls?"):
+                return [{"number": 7, "merged_at": "2026-10-05T01:00:00Z", "body": ""}] if "page=1&" in path + "&" else []
+            if path.startswith("pulls/7/reviews"):
+                return [{"body": fix, "submitted_at": "1", "author_association": "OWNER"},
+                        {"body": "Verdict: fix-list\n1. blocker (defect, corpus, X-3) b.py:1: x.",
+                         "submitted_at": "2", "author_association": "NONE"}]
+            if path.startswith("issues/7/comments"):
+                return [{"body": fix, "created_at": "1", "author_association": "OWNER"},
+                        {"body": "Finding blocker: fixed\n> 1. blocker (defect, ci, X-1) quoted", "created_at": "3",
+                         "author_association": "OWNER"}] if "page=1&" in path + "&" else []
+            if path.startswith("actions/runs?"):
+                return {"workflow_runs": []}
+            raise AssertionError(path)
+
+        orig = metrics._api
+        metrics._api = api
+        try:
+            pulls, _ = metrics.collect_github("o/r", None)
+        finally:
+            metrics._api = orig
+        # The duplicate comment, the stranger's review and the builder's quoting reply add nothing.
+        self.assertEqual(pulls[0]["tags"], ["ci", "claim"])
+
+    def test_weekly_column_tallies_tags_and_old_data_is_n_a(self):
+        raw = raw_fixture()
+        raw["pulls"][0]["tags"] = ["judgment", "ci", "judgment"]
+        raw["pulls"][1]["tags"] = []
+        weeks = {w["week"]: w for w in metrics.compute(raw)}
+        self.assertEqual(weeks["2026-10-04"]["tags"], ["ci", "judgment", "judgment"])
+        self.assertIsNone(weeks["2026-10-11"]["tags"])  # #4 was collected before tags were parsed
+        out = metrics.render(list(weeks.values()), raw)
+        self.assertIn("| Blocker tags |", out)
+        row = next(l for l in out.splitlines() if l.startswith("| 2026-10-04 |"))
+        self.assertTrue(row.endswith("| ci 1, judgment 2 |"), row)
+        row = next(l for l in out.splitlines() if l.startswith("| 2026-10-11 "))
+        self.assertTrue(row.endswith("| n/a |"), row)
 
 
 class OwnerOutcomesTest(unittest.TestCase):
