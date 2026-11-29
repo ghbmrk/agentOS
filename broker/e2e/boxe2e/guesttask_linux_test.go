@@ -257,6 +257,8 @@ func TestGuestTaskRunsOnTheCodexPlan(t *testing.T) {
 			}
 		}
 	}
+
+	providerTaskChecks(t)
 }
 
 // The whole-result check finds a token in any content item or field, the

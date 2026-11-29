@@ -231,6 +231,8 @@ func TestGuestTaskSignsInToThePlan(t *testing.T) {
 			t.Errorf("%s: %v does not say %q", name, err, c.says)
 		}
 	}
+
+	signInChecks(t)
 }
 
 // The sign-in output is read from the newest provider worker's upper
