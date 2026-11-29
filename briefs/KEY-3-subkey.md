@@ -9,8 +9,8 @@ Board row: issue #6778 (follow-on of #5673, option B of comment 6913362031). Tie
 The row is three packages, each one session, each landing alone and fail-closed:
 
 - **a (this PR): the key library accepts a sub-key link.** No kernel or clerk change.
-- **b: the kernel signs its narrowing.** New row, kernel serial slot after a. The owner's endorsement of the kernel's head key is a log entry, signed by an enrolled passkey; each `key.narrowed` entry carries the link the kernel signs with that key over the grant's tip, adding the kept `verbs` caveat (the fold checks the link's signature, so an audit replay with no signer folds the same); once a narrowing is logged, `Admit` takes a key under that grant only if its chain passes through the narrowing link, so the clerk's own `key.Verify` of the step's key enforces the narrowing with no change to the clerk view; until the owner has endorsed the key, #6780's log-side narrowing alone holds, as today. b also takes the task caveat off the planner host (`KRN-task`).
-- **c: wiring.** New row, `cmd/agentosd` serial chain (D-111). The setup batch's tap signs the endorsement; the planner host takes its grant from the kernel's narrowed tip.
+- **b: the kernel signs its narrowing.** #6883, kernel serial slot after a. The owner's endorsement of the kernel's head key is a log entry, signed by an enrolled passkey; each `key.narrowed` entry carries the link the kernel signs with that key over the grant's tip, adding the kept `verbs` caveat (the fold checks the link's signature, so an audit replay with no signer folds the same); once a narrowing is logged, `Admit` takes a key under that grant only if its chain passes through the narrowing link, so the clerk's own `key.Verify` of the step's key enforces the narrowing with no change to the clerk view; until the owner has endorsed the key, #6780's log-side narrowing alone holds, as today. b also takes the task caveat off the planner host (`KRN-task`).
+- **c: wiring.** #6884, `cmd/agentosd` serial chain (D-111). The setup batch's tap signs the endorsement; the planner host takes its grant from the kernel's narrowed tip.
 
 ## a: design
 
@@ -32,4 +32,4 @@ The row is three packages, each one session, each landing alone and fail-closed:
 
 **Offset (D-310):** about 40 trusted lines; main measures 58,742 against a ceiling of 59,120.
 
-**Done:** CI green, each acceptance test passing, b and c filed as `work-item` rows.
+**Done:** CI green, each acceptance test passing; b and c are filed (#6883, #6884).
