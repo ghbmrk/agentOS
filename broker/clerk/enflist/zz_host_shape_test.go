@@ -87,6 +87,7 @@ func TestProposeSignsEveryShippedHost(t *testing.T) {
 		strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61),
 		"2.debian.pool.ntp.org",
 		"a-b.c-d.example",
+		"z9.example", // the top of each LDH range: 'z' and '9' are servable
 	}
 	if len(hosts[2]) != 253 {
 		t.Fatalf("the 253-byte probe is %d bytes", len(hosts[2]))
@@ -117,7 +118,7 @@ func TestProposeSignsEveryShippedHost(t *testing.T) {
 // dns.Hostname, the shape dns.Generate serves, agree on every probe, so a
 // name Propose signs is one the enforcer's resolver can serve.
 func TestHostShapeAgreesWithTheEnforcer(t *testing.T) {
-	corpus := append([]string{"a.b", "a.b.", "0.0", "a-.b", "a.-b", "A.b", "a..b", "a.b-c", "xn--p1ai.xn--p1ai"}, hostProbes...)
+	corpus := append([]string{"a.b", "a.b.", "0.0", "a-.b", "a.-b", "A.b", "a..b", "a.b-c", "xn--p1ai.xn--p1ai", "z9.example", "{.example", ":.example"}, hostProbes...)
 	for _, h := range corpus {
 		if got, want := hostShape(h), dns.Hostname(h); got != want {
 			t.Errorf("hostShape(%q) = %v, dns.Hostname = %v", h, got, want)
