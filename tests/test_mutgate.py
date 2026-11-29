@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -5707,7 +5708,7 @@ class RecordDepsLint(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("a.go f 'if x > 1 {' cites g, declared outside its own declaration in broker/netguard/b.go, "
                       "with no dep naming it", r.stderr)
-        self.assertIn("`mutgate.py waive --dep broker/netguard/b.go:g`", r.stderr)
+        self.assertIn("`mutgate.py waive FILE --accepted '#6282' --dep broker/netguard/b.go:g`", r.stderr)
         self.write("the two branches return the same value, as g() always returns 1", [self.dep("g")])
         r = self.records()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -5789,6 +5790,92 @@ class RecordDepsLint(unittest.TestCase):
         self.assertIn("cites g, declared outside its own declaration in broker/netguard/b.go, broker/netguard/c.go",
                       r.stderr)
 
+
+class RecordDepsLintUx(unittest.TestCase):
+    """MUT-record-deps-lint-ux (#6566, UX and Potency on #6561): one problem line per entry naming every missing
+    --dep in a command that runs as printed, waive's refusal says nothing was written, and `v.m(` cites T.m."""
+    # REQ: MUT-record-deps-lint-ux-1, MUT-record-deps-lint-ux-2, MUT-record-deps-lint-ux-3
+
+    SRC, DEP = RecordDeps.SRC, RecordDeps.DEP
+    setUp, waive, records, entry = RecordDeps.setUp, RecordDeps.waive, RecordDeps.records, RecordDeps.entry
+    write, dep = RecordDepsLint.write, RecordDepsLint.dep
+    REASON = "as g() returns 1 and `probe` is g's value"
+
+    def lines(self, r):
+        return [l for l in r.stderr.strip().split("\n") if l]
+
+    def test_one_line_per_entry_names_every_missing_dep_and_runs_as_printed(self):
+        # Acceptance (#6566): an entry citing g() and `probe` with no deps prints one problem line holding both
+        # --dep values, and running it as printed passes.
+        self.write(self.REASON)
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        cited = [l for l in self.lines(r) if " cites " in l]
+        self.assertEqual(len(cited), 1, r.stderr)
+        self.assertIn("cites g, declared outside its own declaration in broker/netguard/b.go, and probe, declared "
+                      "outside its own declaration in broker/netguard/b.go, with no dep naming either", cited[0])
+        cmd = re.search(r"`mutgate\.py (waive FILE [^`]*)`", cited[0]).group(1)
+        self.assertEqual(cmd, "waive FILE --accepted '#6282' --dep broker/netguard/b.go:g --dep broker/netguard/b.go:probe")
+        w = pathlib.Path(self.d) / "w.txt"
+        w.write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {self.REASON}\n")
+        r = self.run_(*shlex.split(cmd.replace("FILE", shlex.quote(str(w)), 1)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.records().returncode, 0)
+        self.assertEqual(self.entry()["accepted"], "#6282")
+        # A dep the entry already has is kept in the printed command, so following it drops none.
+        self.write(self.REASON, [self.dep("g")])
+        (self.pkg / "c.go").write_text("package netguard\n\nfunc h() int {\n\treturn 1\n}\n")
+        e = self.entry()
+        e["reason"] += ", and h() too"
+        self.record.write_text(f"# x\n{json.dumps(e)}\n")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("--dep broker/netguard/b.go:g --dep broker/netguard/c.go:h --dep broker/netguard/b.go:probe`",
+                      r.stderr)
+        self.assertIn("with no dep naming either", r.stderr)
+        self.assertNotIn("cites g,", r.stderr)
+
+    def test_waive_refusal_says_nothing_was_written_one_prefix_per_line(self):
+        (pathlib.Path(self.d) / "w.txt").write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {self.REASON}\n"
+                                                    "Mutant-equivalent: broker/netguard/a.go:9 g() returns 1\n")
+        r = self.run_("waive", str(pathlib.Path(self.d) / "w.txt"), "--accepted", "#6282")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(self.record.exists())
+        lines = self.lines(r)
+        self.assertEqual(len(lines), 2, r.stderr)
+        for l in lines:
+            self.assertTrue(l.startswith("mutgate: "), l)
+            self.assertIn("nothing written: add `--dep broker/netguard/b.go:g", l)
+            self.assertNotIn("write it again", l)
+        self.assertIn("add `--dep broker/netguard/b.go:g --dep broker/netguard/b.go:probe` to this waive", lines[0])
+
+    def test_a_receiver_variable_method_call_cites_the_one_method_of_that_name(self):
+        # Acceptance (#6566): `r.check()`, r a T in the entry's own func, where the package declares one T.check,
+        # fails without that dep.
+        (self.pkg / "a.go").write_text(self.SRC.replace("func f(x int) int {", "func f(x int) int {\n\tvar r T\n\t_ = r"))
+        (self.pkg / "c.go").write_text("package netguard\n\ntype T struct{}\n\nfunc (*T) check() bool {\n\treturn true\n}\n")
+        self.write("both branches agree, as `r.check()` is always true")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cites T.check, declared outside its own declaration in broker/netguard/c.go", r.stderr)
+        self.record.unlink()
+        r = self.waive("broker/netguard/c.go:T.check", line=10, reason="both branches agree, as `r.check()` is always true")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.records().returncode, 0)
+        # No call, a receiver not declared as a T in the entry's own declaration (f.Close() on an *os.File), or two
+        # methods of that name cite none: the receiver's type is not resolved.
+        for src, reason in (("", "r.check is a field read here"), ("", "q.check() is true")):
+            with self.subTest(reason):
+                self.write(reason)
+                self.assertEqual(self.records().returncode, 0, reason)
+        for own in ("func (r *T) f() {", "r T", "r := T{}", "r := &T{}", "var r, s T"):
+            with self.subTest(own):
+                want = set() if "," in own else {"T.check"}  # bound: one name per declaration form
+                self.assertEqual(mutgate.cited_names("r.check() holds", {"T.check"}, own), want)
+        self.assertEqual(mutgate.cited_names("r.check() holds", {"T.check", "U.check"}, "var r T"), set())
+        self.assertEqual(mutgate.cited_names("r.check() holds", {"T.check"}, "var r Tx"), set())
+        self.assertEqual(mutgate.cited_names("x.r.check() holds", {"T.check"}, "var r T"), set())
+        self.assertEqual(mutgate.cited_names("`T.check()` holds", {"T.check", "U.check"}), {"T.check"})
 
 class MutantScope(unittest.TestCase):
     """MUT-waiver-mutant-scope (#5792, Security on #5774): a waiver waives the one mutant it proves, never

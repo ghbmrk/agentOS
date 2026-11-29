@@ -2648,10 +2648,11 @@ def file_keys(pkg, names, lister, pkg_dir=None):
     return {n: statement_keys(t, sites[n], decls[n]) for n, t in texts.items()}, None
 
 
-def list_dep_decls(paths, lister):
+def list_dep_decls(paths, lister, texts=None):
     """({path: [(names, digest)] of its top-level declarations, or None when it is no regular file}, None) for each
     dep file path (see RECORD) at the working tree, listed by lister (`-decls`, one run per directory), or (None,
-    problem). The lister is Go's own parser, so a file it cannot parse is a problem, not an empty file."""
+    problem). The lister is Go's own parser, so a file it cannot parse is a problem, not an empty file. texts, when
+    given, gets {(path, digest): the declaration's source}."""
     out, by_dir = {}, collections.defaultdict(list)
     for p in sorted(set(paths)):
         parts = pathlib.PurePosixPath(p).parts[1:]
@@ -2672,6 +2673,9 @@ def list_dep_decls(paths, lister):
         for p, f in zip(ps, files):
             lines = f.read_bytes().decode("utf-8", "replace").split("\n")
             out[p] = [(s.get("names") or [s["name"]], _digest(lines, s)) for s in rows[f.name]]
+            if texts is not None:
+                texts.update({(p, dg): "\n".join(lines[s["start"] - 1:s["end"]])
+                              for s, (_, dg) in zip(rows[f.name], out[p])})
     return out, None
 
 
@@ -2695,13 +2699,17 @@ def stale_deps(e, decls):
 # package names it in deps, so an edit there stales the proof. A citation is an identifier inside a backtick span,
 # followed by `(` or `{`, or shaped as code (an uppercase letter, digit or `_` after its first character). A dotted
 # X.Y cites the method X.Y when the package declares one, else X: Y is a member (a field, a foreign method, an
-# imported package's name). `name.go` is a file. Bound: a citation in plain prose (`read`, `pair`), one to another
+# imported package's name). A call v.m( also cites T.m when the package declares exactly one method named m, on T,
+# and the entry's own declaration declares v as a T (`v T`, `v *T`, `v := T{`, `v := &T{`; #6566: readMail's
+# `var r MailSettings` and `r.check()`). Without that, v.m( is most often a foreign method (f.Close() on an
+# *os.File, ctx.Done()), so it cites nothing. `name.go` is a file. Bound: a citation in plain prose (`read`, `pair`), one to another
 # package or to the standard library is not seen, so review still reads each reason against its deps.
 CITED = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
 
-def cited_names(reason, declared=frozenset()):
-    """The identifiers reason cites as code (see CITED); a dotted one resolves its method against declared."""
+def cited_names(reason, declared=frozenset(), own=""):
+    """The identifiers reason cites as code (see CITED); a dotted one resolves its method against declared, and a
+    call v.m( against the one method m declared when own (the entry's declaration's source) declares v as its type."""
     spans = [m.span() for m in re.finditer(r"`[^`]*`", reason)]
     out = set()
     for m in CITED.finditer(reason):
@@ -2711,6 +2719,10 @@ def cited_names(reason, declared=frozenset()):
         if len(parts) > 1 and (method := f"{parts[0]}.{parts[1]}") in declared:
             out.add(method)
             continue
+        if (len(parts) == 2 and reason[e:e + 1] == "(" and len(ms := [n for n in declared if n.count(".") == 1
+                                                                       and n.endswith(f".{parts[1]}")]) == 1
+                and re.search(rf"\b{parts[0]}(?:\s+\*?|\s*:?=\s*&?){re.escape(ms[0].split('.')[0])}\b", own)):
+            out.add(ms[0])
         x = parts[0]
         if (any(a < s and e <= b for a, b in spans) or reason[s + len(x):s + len(x) + 1] in ("(", "{")
                 or re.search(r"[A-Z0-9_]", x[1:])):
@@ -2718,12 +2730,12 @@ def cited_names(reason, declared=frozenset()):
     return out
 
 
-def package_decls(pkg, lister, pkg_dir=None):
+def package_decls(pkg, lister, pkg_dir=None, texts=None):
     """({name: [(path, digest)]} of every top-level name the non-test .go files of broker/<pkg>/ declare, None) or
-    (None, problem). The paths are dep files (see RECORD)."""
+    (None, problem). The paths are dep files (see RECORD); texts is list_dep_decls'."""
     pkg_dir = pkg_dir or BROKER / pkg
     paths = sorted(f"broker/{pkg}/{p.name}" for p in pkg_dir.glob("*.go") if not p.name.endswith("_test.go"))
-    decls, problem = list_dep_decls(paths, lister)
+    decls, problem = list_dep_decls(paths, lister, texts)
     if problem:
         return None, problem
     out = collections.defaultdict(list)
@@ -2735,19 +2747,38 @@ def package_decls(pkg, lister, pkg_dir=None):
     return out, None
 
 
-def undeclared_deps(pkg, entries, declared):
-    """[problem] for each name an entry's reason cites (cited_names) that its package declares (declared,
-    package_decls') outside the entry's own declaration while no dep of the entry names it."""
+def missing_deps(pkg, e, declared, texts):
+    """[(name, [path])] for each name entry e's reason cites (cited_names) that its package declares (declared and
+    texts, package_decls') outside e's own declaration while no dep of e names it, path each file declaring it."""
+    own, named = (f"broker/{pkg}/{e['file']}", e["decl"]), {(x["file"], x["func"]) for x in e.get("deps", ())}
+    out = []
+    for name in sorted(cited_names(e["reason"], declared, texts.get(own, ""))):
+        where = sorted({p for p, dg in declared.get(name, ()) if (p, dg) != own})
+        if where and not any((p, name) in named for p in where):
+            out.append((name, where))
+    return out
+
+
+def undeclared_deps(pkg, entries, declared, texts, waive=False):
+    """[problem], one for each entry with missing_deps, naming every one and the fix: for a written entry (waive
+    False) the one `waive` command that, with FILE holding its `Mutant-equivalent:` line, writes it again with its
+    deps and the missing ones (#6566, UX 2 on #6561); for a new one, the --deps this waive lacks (UX 1)."""
     problems = []
     for e in entries:
-        own, named = (f"broker/{pkg}/{e['file']}", e["decl"]), {(x["file"], x["func"]) for x in e.get("deps", ())}
-        for name in sorted(cited_names(e["reason"], declared)):
-            where = sorted({p for p, dg in declared.get(name, ()) if (p, dg) != own})
-            if where and not any((p, name) in named for p in where):
-                problems.append(f"broker/{pkg}/{RECORD}: the entry for {e['file']} {e['func'] or '(top level)'} "
-                                f"{e['stmt'][e['at']]!r} cites {name}, declared outside its own declaration in "
-                                f"{', '.join(where)}, with no dep naming it: read the proof again and, if it holds, "
-                                f"write it again with `mutgate.py waive --dep {where[0]}:{name}`")
+        if not (missing := missing_deps(pkg, e, declared, texts)):
+            continue
+        add = [f"--dep {where[0]}:{name}" for name, where in missing]
+        why = (f"the entry for {e['file']} {e['func'] or '(top level)'} {e['stmt'][e['at']]!r} cites "
+               + ", and ".join(f"{name}, declared outside its own declaration in {', '.join(where)}"
+                               for name, where in missing)
+               + f", with no dep naming {'it' if len(missing) == 1 else 'either' if len(missing) == 2 else 'any'}")
+        if waive:
+            problems.append(f"broker/{pkg}/{e['file']}: {why}: nothing written: add `{' '.join(add)}` to this waive")
+        else:
+            cmd = " ".join(["waive FILE --accepted", shlex.quote(e["accepted"]),
+                            *(f"--dep {x['file']}:{x['func']}" for x in e.get("deps", ())), *add])
+            problems.append(f"broker/{pkg}/{RECORD}: {why}: read the proof again and, if it holds, write it again with "
+                            f"`mutgate.py {cmd}`, FILE holding its `Mutant-equivalent:` line")
     return problems
 
 
@@ -2813,13 +2844,14 @@ def record_waivers(pkgs, lister, base=None, head="HEAD"):
         if problem:
             problems.append(problem)
             continue
-        declared, problem = package_decls(pkg, lister)
+        texts = {}
+        declared, problem = package_decls(pkg, lister, texts=texts)
         if problem:
             problems.append(problem)
             continue
         found, bad = resolve_record(pkg, entries, keys, decls)
         problems += bad + [refused_entry(pkg, e) for e in entries if NOT_EQUIVALENT.search(e["reason"])]
-        problems += undeclared_deps(pkg, entries, declared)
+        problems += undeclared_deps(pkg, entries, declared, texts)
         # An entry whose reason says not equivalent is no proof (#5909): it waives nothing and fails.
         found = {site: e for site, e in found.items() if not NOT_EQUIVALENT.search(e["reason"])}
         old = set()
@@ -2932,9 +2964,14 @@ def cmd_waive(args):
                     print(f"mutgate: {r}, then run waive again", file=sys.stderr)
                 return 1
             new = [record_entry(pkg, f, n, reason, args.accepted, keys, kind, col, deps) for f, n, reason, kind, col in sites]
-            declared, problem = package_decls(pkg, lister)
-            if problem or (problem := "\n".join(undeclared_deps(pkg, new, declared))):
+            texts = {}
+            declared, problem = package_decls(pkg, lister, texts=texts)
+            if problem:
                 print(f"mutgate: {problem}", file=sys.stderr)
+                return 1
+            if undeclared := undeclared_deps(pkg, new, declared, texts, waive=True):
+                for u in undeclared:
+                    print(f"mutgate: {u}", file=sys.stderr)
                 return 1
             # Every line of a parsed declaration has its digest; a line outside any has nothing to prove.
             if nodigest := [f"broker/{pkg}/{e['file']}: {e['stmt'][e['at']]!r}" for e in new if not e["decl"]]:
