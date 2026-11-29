@@ -2087,3 +2087,99 @@ class ExpatWideTest(unittest.TestCase):
             built(USES_EXPAT, t / "usr/bin/x", "-L" + str(lib), "-lx")
             got = sweep.run_tree(str(t))["tree"]
         self.assertEqual(got["expatw"], {"/usr/bin/x": ["/usr/lib/libexpatw.so.1"]})
+
+
+# #6759: stand-ins for libeconf0 and for libpam0g and libpam-modules as Debian builds them (no libeconf), and
+# for a pam built with USE_ECONF, whose libpam (pam_modutil_search_key) and pam_env.so link libeconf.
+ECONF_LIB = "int econf_readConfig(void) { return 1; }\n"
+USES_ECONF = "int econf_readConfig(void);\nint pam_f(void) { return econf_readConfig(); }\n"
+DLOPENS_ECONF = ('#include <dlfcn.h>\nint main(void) { return dlopen("libeconf.so.0", RTLD_NOW) != 0; }\n')
+
+
+@NEEDS_CC
+class EconfTest(unittest.TestCase):
+    """VULN-debian-pam-libeconf (#6759): the DEBIAN-CVE-2026-137898 record accepts pam on the grounds that
+    Debian builds it without libeconf, so pam_econf_readconfig() and pam_modutil_search_key's econf path are
+    not compiled in; the sweep reads that from the tree. A file whose NEEDED closure holds libeconf, or that
+    names it in a string (dlopen), fails --summary; Debian's pam linking no libeconf passes, and libeconf
+    installed but unused passes too."""
+
+    WHY = ("loads libeconf (%s), which a pam built with USE_ECONF reads config through and which "
+           "DEBIAN-CVE-2026-137898 (#6757) accepts as not compiled in; drop that user or the library, or read "
+           "its reach and amend the record")
+    LIBPAM = "/usr/lib/x86_64-linux-gnu/libpam.so.0.85.1"
+    E = "/usr/lib/x86_64-linux-gnu/libeconf.so.0.4.1"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = cls.t = pathlib.Path(cls.tmp.name)
+        lib = t / "usr/lib/x86_64-linux-gnu"
+        (lib / "security").mkdir(parents=True)
+        (t / "usr/bin").mkdir()
+        built(ECONF_LIB, lib / "libeconf.so.0.4.1", "-shared", "-fPIC", "-Wl,-soname,libeconf.so.0")
+        os.symlink("libeconf.so.0.4.1", lib / "libeconf.so.0")
+        built("int pam_f(void) { return 0; }\n", lib / "libpam.so.0.85.1", "-shared", "-fPIC",
+              "-Wl,-soname,libpam.so.0")
+        os.symlink("libpam.so.0.85.1", lib / "libpam.so.0")
+        built("int pam_f(void);\nint g(void) { return pam_f(); }\n", lib / "security/pam_env.so", "-shared",
+              "-fPIC", "-L" + str(lib), "-l:libpam.so.0")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def errs(self, got):
+        return [e for e in sweep.problems({"tree": got}) if "libeconf" in e]
+
+    def test_debian_pam_without_libeconf_passes(self):
+        got = sweep.run_tree(str(self.t))["tree"]
+        self.assertEqual(got["econf"], {})
+        self.assertEqual(self.errs(got), [])
+        self.assertFalse([line for line in sweep.summary({"tree": got}) if "econf" in line])
+
+    def test_a_libeconf_user_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d) / "t"
+            shutil.copytree(self.t, t, symlinks=True)
+            lib = t / "usr/lib/x86_64-linux-gnu"
+            # libpam rebuilt with USE_ECONF: pam_env.so reaches libeconf through it, and a dlopen by name.
+            (lib / "libpam.so.0.85.1").unlink()
+            built(USES_ECONF, lib / "libpam.so.0.85.1", "-shared", "-fPIC", "-Wl,-soname,libpam.so.0",
+                  "-L" + str(lib), "-l:libeconf.so.0")
+            built(DLOPENS_ECONF, t / "usr/bin/opener", "-ldl")
+            got = sweep.run_tree(str(t))["tree"]
+        want = {self.LIBPAM: [self.E, "libeconf.so.0"],
+                "/usr/lib/x86_64-linux-gnu/security/pam_env.so": [self.E, "libeconf.so.0"],
+                "/usr/bin/opener": ["libeconf.so.0"]}
+        self.assertEqual(got["econf"], want)
+        self.assertEqual(self.errs(got), ["tree: %s %s" % (p, self.WHY % " ".join(w)) for p, w in sorted(want.items())])
+        self.assertIn("  econf /usr/bin/opener: libeconf.so.0", sweep.summary({"tree": got}))
+
+    def test_an_initrd_user_fails(self):
+        got = {"initrd:/boot/initrd.img": {"scanned": 1, "econf": {"/usr/lib/security/pam_env.so": ["libeconf.so.0"]}}}
+        self.assertIn("initrd:/boot/initrd.img: /usr/lib/security/pam_env.so " + self.WHY % "libeconf.so.0",
+                      sweep.problems(got))
+
+    def test_a_library_is_read_by_soname(self):
+        # pam_env.so's NEEDED libfoo.so now names a file that is libeconf, told apart only by its SONAME.
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d)
+            lib = t / "usr/lib"
+            lib.mkdir(parents=True)
+            built(ECONF_LIB, lib / "libfoo.so", "-shared", "-fPIC")
+            built(USES_ECONF, lib / "pam_env.so", "-shared", "-fPIC", "-L" + str(lib), "-lfoo")
+            (lib / "libfoo.so").unlink()
+            built(ECONF_LIB, lib / "libfoo-real.so", "-shared", "-fPIC", "-Wl,-soname,libeconf.so.0")
+            os.symlink("libfoo-real.so", lib / "libfoo.so")
+            got = sweep.run_tree(str(t))["tree"]
+        self.assertEqual(got["econf"], {"/usr/lib/pam_env.so": ["/usr/lib/libfoo-real.so"]})
+
+    def test_the_pam_record_cites_the_check(self):
+        doc = __import__("json").loads((ROOT / "assurance/vulncheck.json").read_text())
+        recs = {r["where"]: r["why"] for r in doc["accepted"] if r["id"] == "DEBIAN-CVE-2026-137898"}
+        self.assertEqual(set(recs), {"image", "image/initrd"})
+        for why in recs.values():
+            self.assertIn("image/import_sweep.py", why)
+            self.assertIn("#6759", why)
+        self.assertIn("pam_modutil_search_key", recs["image"])
