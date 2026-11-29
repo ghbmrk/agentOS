@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ghbmrk/agentos/broker/admission"
+	"github.com/ghbmrk/agentos/broker/machineuid"
 	"github.com/ghbmrk/agentos/broker/sockets"
 	"github.com/ghbmrk/agentos/broker/vm"
 )
@@ -209,7 +210,7 @@ func prepareSignInRoutes(dir string) error {
 }
 
 // Route makes guest's route afresh, a directory in h.Routes owned by
-// h.UID and 0700, and returns its path; the clerk serves guest's endpoint
+// h.UID and 0700 with the machine uid's Read, and returns its path; the clerk serves guest's endpoint
 // in it before signinstart. A guest whose sign-in runs keeps its route.
 func (h *signInHost) Route(guest string) (string, error) {
 	if !signInGuestName.MatchString(guest) {
@@ -232,7 +233,9 @@ func (h *signInHost) Route(guest string) (string, error) {
 	if err := os.Mkdir(route, 0o700); err != nil {
 		return "", errSignInNoRoute
 	}
-	if err := os.Lchown(route, h.UID, h.GID); err != nil {
+	// The sign-in machine's gofer reaches the clerk's endpoint as the
+	// machine uid; the clerk's peer check names who it serves (#6835).
+	if err := errors.Join(machineuid.Chmod(route, 0o700, machineuid.Read), os.Lchown(route, h.UID, h.GID)); err != nil {
 		os.Remove(route)
 		return "", errSignInNoRoute
 	}

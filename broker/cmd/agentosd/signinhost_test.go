@@ -29,6 +29,7 @@ import (
 	"github.com/ghbmrk/agentos/broker/clerk/plan"
 	"github.com/ghbmrk/agentos/broker/clerk/run"
 	"github.com/ghbmrk/agentos/broker/kernel/proc"
+	"github.com/ghbmrk/agentos/broker/machineuid"
 	"github.com/ghbmrk/agentos/broker/netguard"
 	"github.com/ghbmrk/agentos/broker/vm"
 )
@@ -216,9 +217,10 @@ func TestSignInWorkerRunsTheCLIOnTheGuestsRoute(t *testing.T) {
 	fall := &fallRoutes{}
 	h := newSignInHost(t, box, fall)
 	route := signInRoute(t, h, "signin-0011223344556677")
-	if fi, err := os.Lstat(route); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 || filepath.Dir(route) != h.Routes {
+	if fi, err := os.Lstat(route); err != nil || !fi.IsDir() || filepath.Dir(route) != h.Routes {
 		t.Fatalf("route %q: %v %v", route, fi, err)
 	}
+	wantACL(t, route, 0o700, machineuid.Read)
 	if err := h.Start(context.Background(), "signin-0011223344556677"); err != nil {
 		t.Fatal(err)
 	}

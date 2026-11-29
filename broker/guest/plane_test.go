@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ghbmrk/agentos/broker/kernel/key"
+	"github.com/ghbmrk/agentos/broker/machineuid"
 )
 
 // REQ: REV-1, REV-5, OP-1, ADP-10, CRED-1, ARC-3, ARC-6, ARC-7, OP-8, PLN-5
@@ -386,13 +387,7 @@ func TestPlaneMutNewTightensDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Shutdown()
-	fi, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o700 {
-		t.Fatalf("an existing Dir kept mode %v; want 0700", fi.Mode().Perm())
-	}
+	wantACL(t, dir, 0o700, machineuid.Traverse)
 }
 
 func TestPlaneMutNewRefusesABadInbox(t *testing.T) {
