@@ -531,3 +531,19 @@ func TestDeleteBelowTheLabelIsRefusedDuringCreate(t *testing.T) {
 		t.Fatalf("a Public deletion during the create: %v, want ErrLabel before the lock", err)
 	}
 }
+
+// A deletion of up to MaxDeletePaths paths reaches the worker lookup, one
+// of more does not, and an unknown worker is refused as unknown.
+func TestDeleteFilesPathCapAndUnknownWorker(t *testing.T) {
+	e := newEnv(t, 4096)
+	paths := make([]string, MaxDeletePaths+1)
+	for i := range paths {
+		paths[i] = "/f" + strconv.Itoa(i)
+	}
+	if _, err := e.m.DeleteFiles(bg, WorkerPrefix+"none", Deletion{Paths: paths[:MaxDeletePaths], As: Private}); !errors.Is(err, ErrUnknown) {
+		t.Errorf("%d paths on an unknown worker: %v, want ErrUnknown", MaxDeletePaths, err)
+	}
+	if _, err := e.m.DeleteFiles(bg, WorkerPrefix+"none", Deletion{Paths: paths, As: Private}); err == nil || errors.Is(err, ErrUnknown) {
+		t.Errorf("%d paths: %v, want the path cap's refusal", len(paths), err)
+	}
+}
