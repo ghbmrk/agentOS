@@ -1,6 +1,6 @@
 package localui
 
-// REQ: OSS-10, CH-7
+// REQ: CH-7
 //
 // MUT-kill-localui-7 (#6771): tests that fail when a statement of
 // setuphooks.go or follow.go that mutgate saw survive is deleted.
