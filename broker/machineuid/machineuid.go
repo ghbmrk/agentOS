@@ -13,6 +13,7 @@ package machineuid
 import (
 	"encoding/binary"
 	"os"
+	"strconv"
 	"syscall"
 )
 
@@ -42,19 +43,37 @@ const (
 
 // Chmod sets path's mode bits to mode and grants UID perm on it, in one
 // access ACL that replaces any path had. The ACL's mask is the group bits
-// with perm, so the owning group keeps exactly mode's group bits. Like
-// os.Chmod it follows a link: callers grant paths they just made, in
-// directories no other uid writes. In a user namespace that does not map
-// UID no machine can run as it, so Chmod sets the mode alone.
+// with perm, so the owning group keeps exactly mode's group bits. Chmod
+// follows no link at path: it holds path's own inode and sets both through
+// that handle, and the kernel refuses an ACL and a mode on a link. In a
+// user namespace that does not map UID no machine can run as it, so Chmod
+// sets the mode alone.
 func Chmod(path string, mode os.FileMode, perm uint16) error {
-	err := syscall.Setxattr(path, "system.posix_acl_access", ACL(mode, perm), 0)
+	fd, err := syscall.Open(path, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer syscall.Close(fd)
+	inode := "/proc/self/fd/" + strconv.Itoa(fd)
+	err = setxattr(inode, "system.posix_acl_access", ACL(mode, perm), 0)
 	if err == syscall.EINVAL {
 		// The ACL is valid by construction: the kernel refuses only UID,
 		// which this namespace does not map (posix_acl_from_xattr).
-		return os.Chmod(path, mode)
+		err = syscall.Chmod(inode, uint32(mode.Perm()))
 	}
-	return err
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: path, Err: err}
+	}
+	return nil
 }
+
+// setxattr is syscall.Setxattr; a test refuses the ACL as a namespace that
+// does not map UID does.
+var setxattr = syscall.Setxattr
+
+// oPath is O_PATH, which syscall does not name: a handle to the inode
+// alone, which a socket and a directory both give (open(2)).
+const oPath = 0x200000
 
 // ACL is the access ACL Chmod sets, as the xattr holds it.
 func ACL(mode os.FileMode, perm uint16) []byte {

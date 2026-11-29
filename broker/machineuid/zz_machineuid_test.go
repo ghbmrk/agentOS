@@ -203,3 +203,52 @@ func TestChmodWhereTheMachineUIDIsUnmappedSetsTheModeAlone(t *testing.T) {
 		t.Fatal("an ACL was set for an unmapped uid")
 	}
 }
+
+// Chmod follows no link at the path: it refuses a link and leaves the
+// link's target as it was, refuses a path that is not there, and keeps no
+// handle open after it returns.
+func TestChmodFollowsNoLinkAndKeepsNoHandle(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	open := func() int {
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(fds)
+	}
+	before := open()
+	if err := machineuid.Chmod(link, 0o640, machineuid.Connect); err == nil {
+		t.Fatal("Chmod through a link succeeded")
+	}
+	var pe *os.PathError
+	if err := machineuid.Chmod(filepath.Join(dir, "absent"), 0o640, machineuid.Connect); !errors.As(err, &pe) || pe.Op != "open" || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Chmod of an absent path: %v, want its open refused", err)
+	}
+	if err := machineuid.Chmod(target, 0o640, machineuid.Connect); err != nil {
+		t.Fatal(err)
+	}
+	if after := open(); after != before {
+		t.Fatalf("%d handles open after Chmod, %d before", after, before)
+	}
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := machineuid.Chmod(link, 0o640, machineuid.Connect); err == nil {
+		t.Fatal("Chmod through a link succeeded")
+	}
+	fi, err := os.Lstat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the link's target is %#o, want 0600 untouched", fi.Mode().Perm())
+	}
+}

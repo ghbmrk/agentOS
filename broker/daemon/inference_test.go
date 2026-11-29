@@ -160,9 +160,10 @@ var netOK = map[string]allowance{
 	"loops": {"O_NOFOLLOW and O_NONBLOCK to open a guest-writable file safely; no network client",
 		[]string{"syscall.O_NOFOLLOW", "syscall.O_NONBLOCK"}},
 	// The machine uid's grant on a guest service directory or socket
-	// (#6835): one setxattr of a POSIX access ACL.
-	"machineuid": {"setxattr for the machine uid's access ACL; no network client",
-		[]string{"syscall.EINVAL", "syscall.Setxattr"}},
+	// (#6835): one setxattr of a POSIX access ACL, through an O_PATH handle
+	// that follows no link.
+	"machineuid": {"setxattr and chmod of the machine uid's access ACL through a no-follow handle; no network client",
+		[]string{"syscall.Chmod", "syscall.Close", "syscall.EINVAL", "syscall.O_CLOEXEC", "syscall.O_NOFOLLOW", "syscall.Open", "syscall.Setxattr"}},
 	// The atomic replace of the owner state, the setup record and the
 	// question book (#2778): a temporary opened without following a link,
 	// and the owner-only check's file owner. SyncDir opens its directory

@@ -24,7 +24,6 @@ allow broker/cgroup/cgroup.go Group.event os.ReadFile the group's cgroup.events,
 allow broker/cgroup/component.go Group.Component os.Mkdir a component's group in agentosd's cgroup2 group; mkdir(2) follows no link and cgroup2 holds none
 allow broker/cgroup/component.go Group.OOMKills os.ReadFile the group's memory.events, in cgroup2, where no uid can make a link
 allow broker/guest/plane.go New os.MkdirAll the guest plane's directory, -sockets/guests: /run/agentos/guests, inside agentosd's 0700 (later 0711) root-owned socket directory, which no other uid can write
-allow broker/guest/plane.go New os.Chmod that directory, just made or found by MkdirAll in the root-owned socket directory
 allow broker/guest/plane.go Plane.Open os.RemoveAll a machine's services directory in the root-held guests directory; RemoveAll follows no link a guest left inside it
 allow broker/guest/plane.go Plane.Open os.Mkdir a machine's services directory in the root-held guests directory
 allow broker/guest/plane.go Plane.close os.RemoveAll a machine's services directory in the root-held guests directory, as Plane.Open

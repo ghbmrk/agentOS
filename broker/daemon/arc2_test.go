@@ -430,7 +430,7 @@ var stdExceptions = map[string][]string{
 	"kernel/privfile": {"syscall"},        // O_NOFOLLOW and Stat_t for the owner-only check
 	"pageca":          {"net", "syscall"}, // x509's excluded IP ranges are net.IPNet; O_NOFOLLOW and Stat_t for the sealed file
 	"loops":           {"syscall"},        // O_NOFOLLOW, O_NONBLOCK for the tamper digest (P3-4b-4c-nofollow)
-	"machineuid":      {"syscall"},        // setxattr for the machine uid's ACL (#6835)
+	"machineuid":      {"syscall"},        // O_PATH handle, setxattr and chmod for the machine uid's ACL (#6835)
 }
 
 // Never anywhere in the control path's transitive dependencies.
