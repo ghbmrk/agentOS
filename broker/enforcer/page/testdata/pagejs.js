@@ -166,7 +166,7 @@ const cases = {
     await submit(el, "enrol");
     await el.handover.listeners.click();
     await el["finish-enrol"].listeners.click();
-    assert.equal(el.result.textContent, "Not enrolled: Disk full. Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and enrol with the same code.");
+    assert.equal(el.result.textContent, "Finish enrolling was refused: Disk full. Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi. If it asks for the code inside the case, enrol with it. If it asks for a recovery code instead, you are already enrolled: open the home page and tap Make a new recovery code with your passkey.");
     assert.equal(el["recovery-box"].hidden, true);
   },
   // Finish sent while the switch still pushes (#6821 L3 point 1): the
@@ -219,7 +219,7 @@ const cases = {
     await submit(el, "enrol");
     el.last4.listeners.input({ target: { value: "efgh" } });
     await el.handover.listeners.click();
-    assert.equal(el.result.textContent, "Not switched: this enrolment expired. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
+    assert.equal(el.result.textContent, "Not switched: this enrolment has ended. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
     assert.equal(el.handover.disabled, true);
     shownOnly(el, ["net-join"]);
   },

@@ -135,7 +135,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (err.status === 410) {
         // The kept tap expired or a restart dropped it: no retry can work.
         document.getElementById("rejoin").hidden = true;
-        say("Not switched: this enrolment expired. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
+        say("Not switched: this enrolment has ended. Open this page again on the setup Wi-Fi and enrol again with the code inside the case. It shows the same Owner Wi-Fi.");
         return;
       }
       if (err.body && !err.body.switching) { say("Not switched: " + err.message + ". The setup Wi-Fi is still on; try again in a minute."); hb.disabled = false; return; }
@@ -163,7 +163,10 @@ document.addEventListener("DOMContentLoaded", () => {
       } else { pending = null; shown(r); say(""); }
     } catch (err) {
       if (err.body && err.body.switching) say("The switch to your Owner Wi-Fi is still running. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
-      else say(err.body ? "Not enrolled: " + err.message + ". Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and enrol with the same code."
+      // A refusal here has more than one cause (an enrolment that ended,
+      // or one that took effect with its answer lost), so the words
+      // claim neither: the reopened page shows which.
+      else say(err.body ? "Finish enrolling was refused: " + err.message + ". Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi. If it asks for the code inside the case, enrol with it. If it asks for a recovery code instead, you are already enrolled: open the home page and tap Make a new recovery code with your passkey."
         : "This page cannot be reached yet. Join the Owner Wi-Fi shown above, then tap Finish enrolling again.");
     }
     fb.disabled = false;

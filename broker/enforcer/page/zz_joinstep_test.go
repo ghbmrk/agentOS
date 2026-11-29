@@ -77,3 +77,24 @@ func TestEnrolSwitchingMarked(t *testing.T) {
 		t.Errorf("gone: %d %v", w.Code, out)
 	}
 }
+
+// TestEnrolFallbackKeyedToScreen (HW-10; #6821 UX round 3): the "page
+// closed" fallback on the enrol screen keys the owner's next step to what
+// the reopened screen asks for (the case code, or a recovery code once a
+// passkey is in force), never to a refused code, which a typo also
+// causes. Catches an instruction that infers enrolment from a refusal.
+func TestEnrolFallbackKeyedToScreen(t *testing.T) {
+	b, err := files.ReadFile("templates/enrol.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, want := range []string{"If it asks for the code inside the case, enrol with it.", "If it asks for a recovery code instead, you are already enrolled", `<label>Recovery code<br>`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("enrol screen lacks %q", want)
+		}
+	}
+	if strings.Contains(s, "is refused, you are already enrolled") {
+		t.Error("enrol screen infers enrolment from a refused code")
+	}
+}
