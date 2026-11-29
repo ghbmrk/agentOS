@@ -17,6 +17,7 @@ tools/word_budget_reasons.txt text eol=lf
 tools/old_core.txt text eol=lf
 tools/assumptions_legacy_ids.txt text eol=lf
 tools/brief_acceptance_baseline.txt text eol=lf
+tools/wrapper_reads.txt text eol=lf
 tools/hostcheck_hw8.json text eol=lf
 ASSUMPTIONS.md merge=union text eol=lf
 MUTANTS-EQUIVALENT merge=union text eol=lf

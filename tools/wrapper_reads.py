@@ -63,6 +63,7 @@ import bisect
 import collections
 import fnmatch
 import hashlib
+import importlib.util
 import pathlib
 import re
 import subprocess
@@ -71,6 +72,11 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "image"))
 import import_sweep as sweep  # noqa: E402
+
+# By path, as premerge loads its imports: a run with `python3 -I` keeps tools/ off sys.path.
+_rm = importlib.util.spec_from_file_location("record_merge", HERE / "record_merge.py")
+record_merge = importlib.util.module_from_spec(_rm)
+_rm.loader.exec_module(record_merge)
 
 LISTING = HERE / "wrapper_reads.txt"
 HAND_FORMAT = "hand FUNCTION forwards EXPORT ... (#ISSUE), or forwards none"
@@ -652,18 +658,28 @@ def read(root, allow, kept=""):
     return out, found
 
 
-def blocks(text):
-    """{(glob, sha256): [lines]} of a listing, or exits naming a malformed line."""
+def read_listing(path):
+    """The text of the listing at PATH, a declared list (record_merge.read_list), its lines checked (blocks)."""
+    text = record_merge.read_list(path, "tools/wrapper_reads.txt")
+    blocks(text, path)
+    return text
+
+
+def blocks(text, path="listing"):
+    """{(glob, sha256): [lines]} of a listing, or exits naming a malformed line. Lines end at "\n" only, and a
+    character outside printable ASCII is refused, so no line holds a break an editor or a diff hides."""
     out, cur = {}, None
-    for n, l in enumerate(text.splitlines(), 1):
+    for n, l in enumerate(text.split("\n"), 1):
+        if any(not 0x20 <= ord(c) < 0x7f for c in l):
+            fail("%s:%d: holds a character outside printable ASCII" % (path, n))
         m = re.match(r"^\[(\S+) sha256=([0-9a-f]{64})\]$", l)
         if m:
             if m.groups() in out:
-                fail("listing line %d: %s is given twice" % (n, l))
+                fail("%s:%d: %s is given twice" % (path, n, l))
             cur = out[m.groups()] = []
         elif l.strip():
             if cur is None:
-                fail("listing line %d: %s is outside a block" % (n, l))
+                fail("%s:%d: %s is outside a block" % (path, n, l))
             cur.append(l)
     return out
 
@@ -726,10 +742,10 @@ def main(argv=None):
     c.add_argument("--listing", default=str(LISTING))
     a = ap.parse_args(argv)
     if a.cmd == "read":
-        lines, _ = read(a.root, a.allow, LISTING.read_text() if LISTING.is_file() else "")
+        lines, _ = read(a.root, a.allow, read_listing(LISTING) if LISTING.is_file() else "")
         sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
         return 0
-    errs = check(a.allow, pathlib.Path(a.listing).read_text())
+    errs = check(a.allow, read_listing(a.listing))
     for e in errs:
         print("wrapper reads: " + e, file=sys.stderr)
     return 1 if errs else 0

@@ -231,9 +231,9 @@ class CheckTest(unittest.TestCase):
 
 class CommittedTest(unittest.TestCase):
     def test_the_committed_listing_holds_the_allow_files_pins(self):
-        self.assertEqual(wr.check(sweep.ALLOW, wr.LISTING.read_text()), [])
+        self.assertEqual(wr.check(sweep.ALLOW, wr.read_listing(wr.LISTING)), [])
         pins = {(e.glob, h) for e in sweep.read_allow(sweep.ALLOW)[3] for h in e.sha256}
-        self.assertEqual(set(wr.blocks(wr.LISTING.read_text())), pins)
+        self.assertEqual(set(wr.blocks(wr.read_listing(wr.LISTING))), pins)
         self.assertEqual(len(pins), 5)
 
 

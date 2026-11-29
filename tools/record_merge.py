@@ -54,7 +54,7 @@ CLASSES = {"broker/core/core.txt": "list", "tools/trusted_core.txt": "list", "to
            "tools/trusted_base_parsers.txt": "list", "tools/trusted_base_reasons.txt": "list",
            "tools/word_budget_reasons.txt": "list",
            "tools/old_core.txt": "list", "tools/assumptions_legacy_ids.txt": "list",
-           "tools/brief_acceptance_baseline.txt": "list", "tools/hostcheck_hw8.json": "list",
+           "tools/brief_acceptance_baseline.txt": "list", "tools/wrapper_reads.txt": "list", "tools/hostcheck_hw8.json": "list",
            "ASSUMPTIONS.md": "row", RECORD: "entry", "*_allow.txt": "line", "*.allow": "line", "allow*.txt": "line"}
 DRIVEN = ("row", "entry", "line")  # the classes the driver merges; --install points only these at it
 

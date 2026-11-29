@@ -24,6 +24,7 @@ import doclint  # noqa: E402
 import netguardcheck  # noqa: E402
 import risk_tier  # noqa: E402
 import srclint  # noqa: E402
+import wrapper_reads  # noqa: E402
 import trace  # noqa: E402
 import trusted_base  # noqa: E402
 import word_budget  # noqa: E402
@@ -69,6 +70,7 @@ CASES = {
     },
     "tools/netguard_allow.txt": {"netguardcheck.load_allow": lambda t: netguardcheck.load_allow(t / "tools/netguard_allow.txt")},
     "tools/srclint_allow.txt": {"srclint.load_allow": lambda t: srclint.load_allow(t / "tools/srclint_allow.txt")},
+    "tools/wrapper_reads.txt": {"wrapper_reads.read_listing": lambda t: wrapper_reads.read_listing(t / "tools/wrapper_reads.txt")},
 }
 
 # Each is a line end to some reader (read_text, splitlines or str.split) or a character a
