@@ -30,7 +30,7 @@
 /usr/bin/grep sha256=bd6686bf7a650a9717fd7e73fdb07dc63b70547a1da41bce093c56df937a66eb pkg=grep ver=3.11-4 syms=re_compile_pattern,re_match,re_search,re_set_syntax,regcomp,regexec
 /usr/bin/hardlink sha256=86a868c9029abdf3ae3a53534c390415f7f4ddc42a4759c187f8715f3791d8da pkg=util-linux ver=2.41.5-0+deb13u1 syms=regcomp,regexec
 /usr/bin/kmod sha256=a775c12b9d71d9548654ff98ecc0e5e3378bdaccd52ccb62fa80a5f41e849caf pkg=kmod ver=34.2-2 syms=regcomp,regexec
-/usr/bin/less sha256=27dccb9e14cb983e7738289b71884c9776a4425a424c703dadffe5639d82d7f7 pkg=- ver=- syms=re_compile_pattern,re_search,re_set_syntax
+/usr/bin/less sha256=27dccb9e14cb983e7738289b71884c9776a4425a424c703dadffe5639d82d7f7 pkg=less ver=668-1 syms=re_compile_pattern,re_search,re_set_syntax
 /usr/bin/localedef sha256=4a7f91a8aec9ed05fd5b8f7e4e7d4eea733795dba6dc964d1aa3969878aaa823 pkg=libc-bin ver=2.41-12+deb13u5 syms=regcomp
 /usr/bin/more sha256=cac3eb3b2db220c2ab0d7c648c1e0d751f5402e35a948384e2d92f69b9c61f7a pkg=util-linux ver=2.41.5-0+deb13u1 syms=regcomp,regexec
 /usr/bin/nl sha256=65b5cf1b0e28c06585b03d00db8d2732d0ec86bd42a59c0da6dfc7180817d20d pkg=coreutils ver=9.7-3 syms=re_compile_pattern,re_search
