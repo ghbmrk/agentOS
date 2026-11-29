@@ -5,7 +5,8 @@ it links: a Go binary with cgo off links none; a "linked" file's link inputs wer
 against its SHA-256 (image/guest-shipped.sh SHIPPED_FOR) and each is in the status the scan reads; a
 "package" file is a Debian package's (whose Built-Using sources the scan also queries); a "bundled" file
 is a pinned download a vulncheck.json record names."""
-# REQ: EVL-5, SGE-1, SGE-2, SGE-3
+# REQ: EVL-5
+# Brief VULN-static-elf-go-entry: SGE-1, SGE-2, SGE-3 (package IDs, not SPEC IDs; the brief names each test).
 import hashlib
 import importlib.util
 import os
