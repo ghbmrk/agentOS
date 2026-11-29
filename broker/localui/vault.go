@@ -293,14 +293,18 @@ func (s *Server) vaultTry(r *http.Request) string {
 // 48 MP camera photo just works. Without it (an old browser, script off,
 // a decode error) the form sends the photo unchanged and the box's own
 // bounds apply (scan.go). The button is disabled while the photo is
-// redrawn, so the form cannot post the original meanwhile.
+// redrawn, so the form cannot post the original meanwhile. Each pick
+// counts a generation: only the latest pick's run replaces the file or
+// turns the button back on (#4402 finding 15), so an older photo still
+// redrawing when the owner picks again cannot replace the newer one, and
+// clearing the pick turns the button on at once.
 const shrinkJS = `(function () {
-  var f = document.getElementById("photo");
+  var f = document.getElementById("photo"), gen = 0;
   if (!f || !window.createImageBitmap || !window.DataTransfer) return;
   f.addEventListener("change", async function () {
-    var file = f.files[0], btn = f.form.querySelector("button");
+    var file = f.files[0], btn = f.form.querySelector("button"), mine = ++gen;
+    btn.disabled = !!file;
     if (!file) return;
-    btn.disabled = true;
     try {
       var b = await createImageBitmap(file), px = b.width * b.height, max = 12e6;
       if (px > max) {
@@ -309,7 +313,7 @@ const shrinkJS = `(function () {
         c.height = Math.floor(b.height * k);
         c.getContext("2d").drawImage(b, 0, 0, c.width, c.height);
         var blob = await new Promise(function (ok) { c.toBlob(ok, "image/jpeg", 0.92); });
-        if (blob) {
+        if (blob && mine === gen) {
           var d = new DataTransfer();
           d.items.add(new File([blob], "card.jpg", { type: "image/jpeg" }));
           f.files = d.files;
@@ -318,7 +322,7 @@ const shrinkJS = `(function () {
       b.close();
     } catch (e) {
     } finally {
-      btn.disabled = false;
+      if (mine === gen) btn.disabled = false;
     }
   });
 })();`

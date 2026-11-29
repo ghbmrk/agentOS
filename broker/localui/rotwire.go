@@ -168,8 +168,11 @@ func (r *Rotation) Display() *card.Display {
 	return r.d
 }
 
-// Start discards any waiting rotation (cancelling it in the vault
-// process), begins a new one there and makes its display.
+// Start begins a new rotation in the vault process and, once it has
+// begun, discards any waiting one (cancelling it there) and makes the new
+// one's display. A begin that is refused or unanswered leaves the waiting
+// rotation, its starter and its result as they were (#4402 finding 5):
+// only an authorized start replaces another session's card.
 func (r *Rotation) Start(ctx context.Context, b RotationBegin) error {
 	// No authority, no sheet: refused before anything is generated, sent
 	// to the vault process or discarded.
@@ -182,16 +185,6 @@ func (r *Rotation) Start(ctx context.Context, b RotationBegin) error {
 	}
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
-	r.mu.Lock()
-	old := r.d
-	r.d, r.starter = nil, ""
-	r.voidLocked()
-	r.mu.Unlock()
-	if old != nil {
-		// A card in effect cannot be cancelled; the vault process has
-		// already dropped its rotation then.
-		_ = old.Discard()
-	}
 	id, err := newRotationID()
 	if err != nil {
 		return err
@@ -202,13 +195,26 @@ func (r *Rotation) Start(ctx context.Context, b RotationBegin) error {
 	switch {
 	case err == nil:
 	case errors.As(err, &ve) && ve.Status < http.StatusInternalServerError:
-		return err // refused: the vault process holds nothing for id
+		return err // refused: the vault process holds nothing for id and kept its waiting rotation
 	default:
 		// No answer, or a failure in the vault process: it may hold a
 		// rotation for id, or begin it later. Cancel it by its ID; the
 		// vault process refuses a begin it already saw cancelled (S-R1).
+		// The waiting display stays: had the vault replaced its rotation,
+		// its commit answers 410 and the display says start again.
 		r.cancel(id)
 		return err
+	}
+	r.mu.Lock()
+	old := r.d
+	r.d, r.starter = nil, ""
+	r.voidLocked()
+	r.mu.Unlock()
+	if old != nil {
+		// A card in effect cannot be cancelled; the vault process has
+		// already dropped its rotation then. Its cancel names its own ID,
+		// so the one just begun stays (S-R1).
+		_ = old.Discard()
 	}
 	until := st.Expires
 	if max := r.now().Add(resultTTL); until.IsZero() || until.After(max) {

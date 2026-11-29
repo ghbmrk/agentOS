@@ -1072,6 +1072,15 @@ func (u *setup) name(r *http.Request, key string) error {
 	if !u.st.Codes {
 		return errors.New("Add approval codes first; then you can name me.")
 	}
+	// A finish commits the names it read when it began (maybeFinish), so a
+	// name saved meanwhile, or after, would be stored but never used
+	// (#4402 finding 14): refused, and nothing saved.
+	if u.st.Done {
+		return errSetupDone
+	}
+	if u.finishing {
+		return errors.New("Setup is finishing. Reload the page.")
+	}
 	return u.save(func(s *SetupState) { s.Name, s.OwnerName = n, owner })
 }
 
