@@ -70,7 +70,7 @@ func TestTheForgetTapErasesTheListShown(t *testing.T) {
 	r := newForgetPageRig(t)
 	f := r.find("sess-a", "alice smith")
 	want, _ := newForgetFlow(r.k, r.b.rw).find(context.Background(), "alice smith")
-	if f.Text != want.Text() || !strings.HasPrefix(f.Text, "Found 3 items named alice smith (message 3).") {
+	if f.Text != want.Text() || !strings.HasPrefix(f.Text, "Found 3 items named alice smith (3 messages).") {
 		t.Fatalf("readback %q, b's %q", f.Text, want.Text())
 	}
 	c := key.Challenge(forgetMsg("sess-a", f.Handle, []string{"s1"}))
@@ -283,7 +283,7 @@ func TestTheForgetNoticeCountsOnlyThisErase(t *testing.T) {
 	r.k.add("s4", "Carol", 1, nil)
 	r.k.items["s4"] = append(r.k.items["s4"], kernelsock.Item{Store: "photos", Class: "photo"}, kernelsock.Item{Store: "photos", Class: "photo"})
 	f := r.find("sess-a", "Carol")
-	if !strings.HasPrefix(f.Text, "Found 5 items named Carol (message 3, photo 2).") {
+	if !strings.HasPrefix(f.Text, "Found 5 items named Carol (3 messages, 2 photos).") {
 		t.Fatalf("readback %q", f.Text)
 	}
 	r.k.erased["s3"] = true // erased meanwhile
@@ -327,7 +327,7 @@ func TestForgetFindsBothApostrophes(t *testing.T) {
 	r.k.add("s3", "O'Brien", 1, nil)
 	r.k.add("s4", "O\u2019Brien", 2, nil)
 	for _, n := range []string{"O'Brien", "O\u2019Brien"} {
-		if f := r.find("sess-a", n); !strings.HasPrefix(f.Text, "Found 3 items named "+n+" (message 3).") {
+		if f := r.find("sess-a", n); !strings.HasPrefix(f.Text, "Found 3 items named "+n+" (3 messages).") {
 			t.Fatalf("%s: %q", n, f.Text)
 		}
 	}
