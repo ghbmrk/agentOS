@@ -86,6 +86,16 @@ func (q *fakeQuota) Usage(dir string, p uint32) (quota.Usage, error) {
 	return quota.Usage{Bytes: u.Bytes, Inodes: u.Inodes, LimitBytes: l[0], LimitInodes: l[1]}, err
 }
 
+// Project reads the tag of path, which must exist, as the file system's does.
+func (q *fakeQuota) Project(path string) (uint32, error) {
+	if _, err := os.Lstat(path); err != nil {
+		return 0, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tags[path], nil
+}
+
 func (q *fakeQuota) Tag(root string, p uint32) error {
 	if p == 0 {
 		return errors.New("fake: project 0")

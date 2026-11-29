@@ -101,12 +101,12 @@ func TestTagTakesInATreeWrittenUntagged(t *testing.T) {
 		must(t, os.Symlink("deep/old", filepath.Join(d, "upper", "link")))
 		limit(t, q, d, 4250, 1<<20, 100)
 		// Only d is tagged: its old subdirectory still is not.
-		if p, err := Project(filepath.Join(d, "upper", "deep")); err != nil || p != 0 {
+		if p, err := q.Project(filepath.Join(d, "upper", "deep")); err != nil || p != 0 {
 			t.Fatalf("existing subdirectory tagged %d (%v) by TagDir alone", p, err)
 		}
 		must(t, q.Tag(d, 4250))
 		for _, rel := range []string{"upper", "upper/deep", "upper/deep/old"} {
-			if p, err := Project(filepath.Join(d, rel)); err != nil || p != 4250 {
+			if p, err := q.Project(filepath.Join(d, rel)); err != nil || p != 4250 {
 				t.Fatalf("%s: project %d (%v)", rel, p, err)
 			}
 		}

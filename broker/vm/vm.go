@@ -222,11 +222,12 @@ const ConsoleMaxBytes = 8 << 20
 // tags directory dir with project, so all later created beneath it counts
 // against the project. Tag tags every directory and file already in the
 // tree at root with project. Usage reads the use and limits of project,
-// which dir is tagged with.
+// which dir is tagged with. Project reads the project path is tagged with.
 type Quota interface {
 	TagDir(dir string, project uint32) error
 	Tag(root string, project uint32) error
 	Usage(dir string, project uint32) (quota.Usage, error)
+	Project(path string) (uint32, error)
 }
 
 // ServicesMount is where a machine sees its Launch.Services directory.
@@ -1170,15 +1171,6 @@ func (m *Manager) limitDisk(mc *machine, keep bool) error {
 	}
 	_, err := m.diskUse(dir, mc.Project, m.pool(mc.ID))
 	return err
-}
-
-// diskBudget is machine id's disk quota: MachineDiskBytes, or a worker's
-// smaller layer cap.
-func (m *Manager) diskBudget(id string) int64 {
-	if strings.HasPrefix(id, WorkerPrefix) && m.cfg.WorkerLayerBytes > 0 {
-		return min(m.cfg.MachineDiskBytes, m.cfg.WorkerLayerBytes)
-	}
-	return m.cfg.MachineDiskBytes
 }
 
 // commitDisk admits mc's guest to write: the disk above the reserve and
@@ -2653,8 +2645,10 @@ func (m *Manager) load(ctx context.Context) error {
 		// a creation cut short, still holds files of its project: no new
 		// machine is given that project.
 		stray := func() {
-			if p, err := quota.Project(m.diskDir(e.Name())); err == nil && p != 0 && m.cfg.Quota != nil {
-				m.stray[p] = true
+			if q := m.cfg.Quota; q != nil {
+				if p, err := q.Project(m.diskDir(e.Name())); err == nil && p != 0 {
+					m.stray[p] = true
+				}
 			}
 		}
 		if strings.HasPrefix(e.Name(), retiredPrefix) {

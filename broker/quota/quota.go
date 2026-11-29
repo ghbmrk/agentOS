@@ -188,7 +188,7 @@ func (q *FS) Tag(root string, id uint32) error {
 
 // Project reports the project path is tagged with, without following a
 // final symlink.
-func Project(path string) (uint32, error) {
+func (q *FS) Project(path string) (uint32, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return 0, err

@@ -250,3 +250,37 @@ func TestTheBrokerReadsThePreStepsLimits(t *testing.T) {
 		t.Fatal("read a directory as another project's")
 	}
 }
+
+// A reopened broker reads the projects of directories no record covers (a
+// retired one its sweep could not remove, a creation cut short) and gives
+// no new machine either.
+func TestAReopenedBrokerHoldsTheProjectsOfStrayDirectories(t *testing.T) {
+	e, q := newQuotaEnv(t, 64<<20)
+	a := e.create("a", admission.Accepted, 100)
+	removeAll = func(string) error { return errors.New("fake: busy") }
+	t.Cleanup(func() { removeAll = os.RemoveAll })
+	must(t, e.m.Destroy(bg, "a"))
+	ents, err := os.ReadDir(filepath.Join(e.cfg.StateDir, "machines"))
+	must(t, err)
+	retired := ""
+	for _, en := range ents {
+		if strings.HasPrefix(en.Name(), retiredPrefix) {
+			retired = en.Name()
+		}
+	}
+	if retired == "" {
+		t.Fatal("no retired directory left by a destroy whose removal failed")
+	}
+	// The file system keeps a directory's tag through the rename.
+	q.TagDir(e.m.diskDir(retired), a.Project)
+	// A directory without a record, its project tagged before it was cut short.
+	cut := uint32(projectBase + 2)
+	must(t, os.MkdirAll(e.m.diskDir("cut"), 0o700))
+	q.TagDir(e.m.diskDir("cut"), cut)
+	e.open()
+	for _, id := range []string{"b", "c"} {
+		if p := e.create(id, admission.Accepted, 100).Project; p == a.Project || p == cut {
+			t.Fatalf("%s given project %d, which a stray directory holds", id, p)
+		}
+	}
+}
