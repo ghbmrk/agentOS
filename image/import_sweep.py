@@ -139,8 +139,12 @@ DYNAMIC = re.compile(r"^\s+(NEEDED|SONAME)\s+(\S+)$")
 # [wrapper] entry can hold that library to its own names and a caller of the export is still read: OpenSSL
 # 3.5's libcrypto exports DSO_bind_func and DSO_global_lookup, which pass the name they are given to dlsym
 # (crypto/dso/dso_dlfcn.c), and DSO_METHOD_openssl, the table that holds both. Its other dlsym calls take
-# fixed names (provider_core.c, eng_dyn.c, conf_mod.c, the comp/ and rand_unix.c loaders).
-LOOKUP_FUNCS = ("dlsym", "dlvsym", "DSO_bind_func", "DSO_global_lookup", "DSO_METHOD_openssl")
+# fixed names (provider_core.c, eng_dyn.c, conf_mod.c, the comp/ and rand_unix.c loaders). systemd 257's
+# libsystemd-shared exports every symbol (src/shared/libshared.sym) and so dlsym_many_or_warn_sentinel and
+# dlopen_many_sym_or_warn_sentinel, which pass each name their caller gives to dlsym (src/basic/dlfcn-util.c;
+# #6484); its other dlsym calls take fixed names (userdb.c, tpm2-util.c).
+LOOKUP_FUNCS = ("dlsym", "dlvsym", "DSO_bind_func", "DSO_global_lookup", "DSO_METHOD_openssl",
+                "dlsym_many_or_warn_sentinel", "dlopen_many_sym_or_warn_sentinel")
 # glibc exports these only under a hidden compat version (misc/regexp.c, compat_symbol since 2.23), and
 # dlsym never returns a hidden version (elf/dl-lookup.c check_match), so only dlvsym can reach them.
 COMPAT_ONLY = ("step", "advance")
