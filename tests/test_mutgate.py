@@ -5790,6 +5790,160 @@ class RecordDepsLint(unittest.TestCase):
                       r.stderr)
 
 
+class RecordDepsExternal(unittest.TestCase):
+    """MUT-dep-external (#6846, Lens on #6352): a dep can name standard library or vendored code with the version
+    its proof was read against, and a toolchain or vendor bump re-opens the entry."""
+    # REQ: MUT-dep-external
+
+    SRC = RecordDeps.SRC
+    EXT = "package p\n\n// Hash is what a proof cites.\nfunc Hash(s string) int {\n\treturn len(s)\n}\n"
+    OTHER = "package q\n\nfunc Other() int {\n\treturn 1\n}\n"
+    records, entry = RecordDeps.records, RecordDeps.entry
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.run_ = Record().repo(self.d, self.SRC, self.SRC)
+        self.broker = pathlib.Path(self.d) / "broker"
+        self.record = self.broker / "netguard" / mutgate.RECORD
+        self.vendor("v1.0.0")
+
+    def vendor(self, version, ext=EXT):
+        """broker/go.mod requiring example.invalid/ext at version (and example.invalid/other), vendored."""
+        (self.broker / "go.mod").write_text(GO_MOD + f"\nrequire (\n\texample.invalid/ext {version}\n"
+                                            "\texample.invalid/other v1.0.0\n)\n")
+        v = self.broker / "vendor"
+        for path, text in (("example.invalid/ext/p/p.go", ext), ("example.invalid/other/q/q.go", self.OTHER)):
+            (v / path).parent.mkdir(parents=True, exist_ok=True)
+            (v / path).write_text(text)
+        (v / "modules.txt").write_text(f"# example.invalid/ext {version}\n## explicit\nexample.invalid/ext/p\n"
+                                       "# example.invalid/other v1.0.0\n## explicit\nexample.invalid/other/q\n")
+
+    def waive(self, *deps, reason="the two branches return the same value, as `url.Parse` refuses x first"):
+        (pathlib.Path(self.d) / "w.txt").write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {reason}\n")
+        return self.run_("waive", str(pathlib.Path(self.d) / "w.txt"), "--accepted", "#6846",
+                         *(a for dep in deps for a in ("--dep", dep)))
+
+    def stale(self, why):
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("a.go f 'if x > 1 {' rests on " + why, r.stderr)
+        self.assertEqual(r.stdout, "")
+
+    def test_waive_writes_a_standard_library_dep_with_the_pinned_toolchain(self):
+        r = self.waive("net/url:Parse", "net/url:URL.String", "broker/netguard/a.go:f")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        deps = self.entry()["deps"]
+        self.assertEqual([x.get("pkg") or x["file"] for x in deps], ["broker/netguard/a.go", "net/url", "net/url"])
+        self.assertEqual(deps[1], {"pkg": "net/url", "name": "Parse", "version": f"{TOOLCHAIN} go=1.22"})
+        self.assertEqual(deps[2]["name"], "URL.String")
+        r = self.records()
+        self.assertEqual((r.returncode, r.stdout.split(" ")[0]), (0, "broker/netguard/a.go:8"), r.stderr)
+
+    def test_a_toolchain_go_or_godebug_bump_reopens_the_entry(self):
+        self.assertEqual(self.waive("net/url:Parse").returncode, 0)
+        mod, rec = (self.broker / "go.mod").read_text(), self.record.read_text()
+        self.assertEqual(self.records().returncode, 0)
+        for change, why in ((lambda: (self.broker / "go.mod").write_text(mod.replace("go 1.22", "go 1.23")),
+                             f"Parse in net/url, which is at {TOOLCHAIN} go=1.23 now, not {TOOLCHAIN} go=1.22"),
+                            (lambda: (self.broker / "go.mod").write_text(mod + "\ngodebug urlstrictcolons=0\n"),
+                             f"Parse in net/url, which is at {TOOLCHAIN} go=1.22 godebug=urlstrictcolons=0 now"),
+                            # A record read against an older toolchain is the same bump, seen from the other side.
+                            (lambda: self.record.write_text(rec.replace(f'"{TOOLCHAIN} go=1.22"', '"go1.20.1 go=1.22"')),
+                             f"Parse in net/url, which is at {TOOLCHAIN} go=1.22 now, not go1.20.1 go=1.22")):
+            with self.subTest(why):
+                (self.broker / "go.mod").write_text(mod)
+                self.record.write_text(rec)
+                self.assertEqual(self.records().returncode, 0)
+                change()
+                self.stale(why)
+        # A pin the running Go is not fails closed: no standard library dep is checked against another library.
+        self.record.write_text(rec)
+        (self.broker / "go.mod").write_text(mod.replace(f"toolchain {TOOLCHAIN}", "toolchain go1.26.99"))
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"not broker/go.mod's toolchain go1.26.99", r.stderr)
+        # A vendor bump leaves a standard library dep alone, and an entry without deps ignores both.
+        (self.broker / "go.mod").write_text(mod)
+        self.vendor("v1.0.1")
+        self.assertEqual(self.records().returncode, 0, self.records().stderr)
+
+    def test_a_vendored_dep_reopens_when_its_module_changes_and_not_for_another_module(self):
+        r = self.waive("example.invalid/ext/p:Hash")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        dep = self.entry()["deps"][0]
+        self.assertEqual((dep["pkg"], dep["name"]), ("example.invalid/ext/p", "Hash"))
+        self.assertRegex(dep["version"], r"^example\.invalid/ext v1\.0\.0 sha256:[0-9a-f]{64}$")
+        self.assertEqual(self.records().returncode, 0)
+        other = self.broker / "vendor" / "example.invalid" / "other" / "q" / "q.go"
+        other.write_text(self.OTHER.replace("1", "2"))
+        self.assertEqual(self.records().returncode, 0, self.records().stderr)
+        for change in (lambda: self.vendor("v1.0.0", self.EXT.replace("len(s)", "len(s) + 1")),  # content alone
+                       lambda: self.vendor("v1.0.0", self.EXT.replace("// Hash is", "// Hash, now, is")),
+                       lambda: (self.broker / "vendor" / "example.invalid" / "ext" / "p" / "LICENSE").write_text("x"),
+                       lambda: self.vendor("v1.0.1")):  # the version line alone
+            with self.subTest():
+                self.vendor("v1.0.0")
+                (self.broker / "vendor" / "example.invalid" / "ext" / "p" / "LICENSE").unlink(missing_ok=True)
+                self.assertEqual(self.records().returncode, 0)
+                change()
+                self.stale("Hash in example.invalid/ext/p, which is at example.invalid/ext v1.0")
+        # A module gone from vendor/ (and go.mod) no longer resolves: the entry is stale, not passed.
+        self.vendor("v1.0.0")
+        (self.broker / "go.mod").write_text(GO_MOD + "\nrequire example.invalid/other v1.0.0\n")
+        (self.broker / "vendor" / "modules.txt").write_text("# example.invalid/other v1.0.0\n## explicit\n"
+                                                            "example.invalid/other/q\n")
+        self.stale("Hash in example.invalid/ext/p, which is neither the standard library nor a module vendored")
+
+    def test_waive_refuses_an_external_name_it_cannot_resolve(self):
+        for dep, code, said in (("net/url:NoSuch", 1, "net/url declares NoSuch 0 times, not once"),
+                                ("no/such/pkg:X", 1, "no/such/pkg does not resolve"),
+                                ("example.invalid/broker/netguard:f", 1, "is the repository's own"),
+                                ("std:X", 1, "std names no single package"),
+                                ("net/url:", 2, "nor <import path>:<name>"),
+                                ("../x:X", 2, "nor <import path>:<name>"),
+                                ("net/url:Parse()", 2, "nor <import path>:<name>"),
+                                ("broker/netguard:f", 2, "nor <import path>:<name>")):
+            with self.subTest(dep):
+                r = self.waive(dep)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn(said, r.stderr)
+                self.assertFalse(self.record.exists())
+
+    def test_a_mutant_that_ignores_external_deps_fails_the_bump_check(self):
+        # The row's mutant: stale_deps skipping every dep outside the repository passes a bumped entry, which
+        # test_a_toolchain_go_or_godebug_bump_reopens_the_entry refuses.
+        self.assertEqual(self.waive("net/url:Parse", "example.invalid/ext/p:Hash").returncode, 0)
+        tool = pathlib.Path(self.d) / "tools" / "mutgate.py"
+        src = tool.read_text()
+        mutant = src.replace('        if "pkg" in x:\n            have = (ext or {})', '        if "pkg" in x:\n'
+                             '            continue\n            have = (ext or {})')
+        self.assertNotEqual(mutant, src)
+        self.vendor("v1.0.1")
+        self.stale("Hash in example.invalid/ext/p")
+        tool.write_text(mutant)
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_record_s_external_deps_are_checked_for_shape(self):
+        good = {"file": "a.go", "mutant": "STATEMENT_DELETION", "func": "b", "decl": "0" * 64, "stmt": ["b()"], "at": 0,
+                "after": "", "occurrence": [1, 1], "reason": "b does nothing", "accepted": "#6846"}
+        ext = {"pkg": "golang.org/x/net/idna", "name": "ToASCII", "version": "golang.org/x/net v0.62.0 sha256:" + "a" * 64}
+        repo = {"file": "broker/kernel/edge.go", "func": "orderProbe", "decl": "1" * 64}
+        for ok in ([ext], [ext, repo], [ext, {**ext, "name": "Profile.ToASCII"}], [{**ext, "pkg": "net/url"}]):
+            self.assertIsNotNone(mutgate.record_entries(json.dumps({**good, "deps": ok}))[0], ok)
+        for bad in ([ext, ext], [{**ext, "decl": "1" * 64}], [{**ext, **repo}], [{k: v for k, v in ext.items() if k != "version"}],
+                    [{**ext, "version": ""}], [{**ext, "version": "v1\nv2"}], [{**ext, "version": " v1"}], [{**ext, "version": 1}],
+                    [{**ext, "pkg": "/net/url"}], [{**ext, "pkg": "net/../url"}], [{**ext, "pkg": "net/url/"}],
+                    [{**ext, "pkg": ".x"}], [{**ext, "pkg": ""}], [{**ext, "name": "a.b.c"}], [{**ext, "name": ""}]):
+            with self.subTest(bad):
+                self.assertIsNone(mutgate.record_entries(json.dumps({**good, "deps": bad}))[0])
+        # Not resolved (as when nothing listed the package), the entry is stale (fail closed).
+        keys = {"a.go": {4: mutgate._entry_key(good)}}
+        found, problems = mutgate.resolve_record("k", [{**good, "deps": [ext]}], keys)
+        self.assertEqual(found, {})
+        self.assertIn("rests on ToASCII in golang.org/x/net/idna, which is not resolved", problems[0])
+
+
 class MutantScope(unittest.TestCase):
     """MUT-waiver-mutant-scope (#5792, Security on #5774): a waiver waives the one mutant it proves, never
     every mutant of its kind on its line."""

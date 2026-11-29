@@ -2517,10 +2517,21 @@ def covering(waived, mutants):
 # as decl)}. An entry is stale, as when its own decl changed, while a dep's file is gone, declares no
 # such name or declares it twice, or holds it with another digest; so an edit to code a proof cites,
 # in any file, needs the proof read again. An entry without deps reads as before. `waive --dep` writes them.
+# A dep can instead name code outside the repository (MUT-dep-external, #6846): {pkg (an import path of the
+# standard library or of a module vendored under broker/vendor, as `go list` resolves it from broker/), name (a
+# name the package's built files declare once, as for func), version (what the code was proved against, as
+# external_version gives it: the Go toolchain broker/go.mod pins with its go and godebug lines, for the standard
+# library; the module's broker/vendor/modules.txt block and a digest of its vendored packages' files, for a
+# vendored one)}. Such an entry is stale while the version differs, the package no longer resolves or the name is
+# not declared once; so a toolchain or vendor bump re-opens every proof resting on what it changed. The version
+# covers the whole standard library, or the whole vendored module, as the name's code calls into the rest of it.
 RECORD = "MUTANTS-EQUIVALENT"
 RECORD_KEYS = {"file", "mutant", "func", "decl", "stmt", "at", "after", "occurrence", "reason", "accepted"}
 RECORD_OPTIONAL = {"col", "deps"}
 DEP_KEYS = {"file", "func", "decl"}
+EXT_KEYS = {"pkg", "name", "version"}
+EXT_PKG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.~+-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.~+-]*)*")
+EXT_VERSION = re.compile(r"[!-~](?:[ -~]{0,510}[!-~])?")
 DEP_FILE = re.compile(r"broker(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+\.go")  # no `.`, `..` or hidden segment
 DEP_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -2550,13 +2561,43 @@ def dep_file_ok(path):
     return isinstance(path, str) and bool(DEP_FILE.fullmatch(path)) and not path.endswith("_test.go")
 
 
+def _repo_dep_ok(x):
+    return (set(x) == DEP_KEYS and dep_file_ok(x["file"])
+            and isinstance(x["func"], str) and DEP_NAME.fullmatch(x["func"]) is not None
+            and isinstance(x["decl"], str) and DIGEST.fullmatch(x["decl"]) is not None)
+
+
+def _ext_dep_ok(x):
+    return (set(x) == EXT_KEYS and isinstance(x["pkg"], str) and EXT_PKG.fullmatch(x["pkg"]) is not None
+            and isinstance(x["name"], str) and DEP_NAME.fullmatch(x["name"]) is not None
+            and isinstance(x["version"], str) and EXT_VERSION.fullmatch(x["version"]) is not None)
+
+
+def dep_id(x):
+    """A dep's identity: ("file", file, func) for one in the repository, ("pkg", pkg, name) for one outside it."""
+    return ("file", x["file"], x["func"]) if "file" in x else ("pkg", x["pkg"], x["name"])
+
+
+def dep_text(x):
+    return f"{x['func']} in {x['file']}" if "file" in x else f"{x['name']} in {x['pkg']}"
+
+
 def deps_ok(deps):
-    """Whether a record entry's deps has RECORD's shape: a non-empty list of distinct {file, func, decl}."""
+    """Whether a record entry's deps has RECORD's shape: a non-empty list of distinct {file, func, decl} and
+    {pkg, name, version}."""
     return (isinstance(deps, list) and len(deps) > 0
-            and all(isinstance(x, dict) and set(x) == DEP_KEYS and dep_file_ok(x["file"])
-                    and isinstance(x["func"], str) and DEP_NAME.fullmatch(x["func"]) is not None
-                    and isinstance(x["decl"], str) and DIGEST.fullmatch(x["decl"]) is not None for x in deps)
-            and len({(x["file"], x["func"]) for x in deps}) == len(deps))
+            and all(isinstance(x, dict) and (_repo_dep_ok(x) or _ext_dep_ok(x)) for x in deps)
+            and len({dep_id(x) for x in deps}) == len(deps))
+
+
+def dep_files(entries):
+    """The repository files entries' deps name."""
+    return [x["file"] for e in entries for x in e.get("deps", ()) if "file" in x]
+
+
+def dep_pkgs(entries):
+    """The packages outside the repository entries' deps name."""
+    return [x["pkg"] for e in entries for x in e.get("deps", ()) if "pkg" in x]
 
 
 def statement_keys(src, sites, decls=()):
@@ -2675,10 +2716,134 @@ def list_dep_decls(paths, lister):
     return out, None
 
 
-def stale_deps(e, decls):
-    """[(dep, why)] for each of entry e's deps that no longer holds at decls (list_dep_decls')."""
+def _go(*args):
+    """go run in broker/ as a reader of the tree only: no workspace, no network (vendored modules only), the
+    environment's GOFLAGS replaced, so the PR's go.mod and vendor/ decide what resolves and nothing is fetched
+    (a toolchain switch included: GOPROXY=off; CI runs GOTOOLCHAIN=local)."""
+    vendored = (BROKER / "vendor" / "modules.txt").is_file()
+    env = {**os.environ, "GOWORK": "off", "GOPROXY": "off", "GOFLAGS": "-mod=vendor" if vendored else "-mod=readonly"}
+    try:
+        return subprocess.run(["go", *args], cwd=BROKER, capture_output=True, text=True, env=env)
+    except OSError as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def stdlib_version():
+    """(version, None) of the standard library at the working tree, or (None, problem): broker/go.mod's toolchain
+    pin with its go and godebug lines (which set the library's behaviour), once the Go that runs is that pin."""
+    r = _go("mod", "edit", "-json")
+    try:
+        mod = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        mod = None
+    if not isinstance(mod, dict) or not isinstance(mod.get("Toolchain"), str):
+        return None, f"broker/go.mod names no toolchain, so no standard library is pinned: {r.stderr.strip()[:300]}"
+    run = _go("env", "GOVERSION")
+    if run.returncode or run.stdout.strip() != mod["Toolchain"]:
+        return None, (f"the Go that runs is {run.stdout.strip() or run.stderr.strip()[:300]!r}, not broker/go.mod's "
+                      f"toolchain {mod['Toolchain']}, so a dep on the standard library cannot be checked")
+    debug = ",".join(f"{d['Key']}={d['Value']}" for d in mod.get("GoDebug") or ())
+    return f"{mod['Toolchain']} go={mod.get('Go')}" + (f" godebug={debug}" if debug else ""), None
+
+
+def vendor_version(module):
+    """(version, None) of vendored module `module` (a {Path, ...} from `go list`), or (None, why): its block of
+    broker/vendor/modules.txt and a sha256 of its listed packages' files (name, size, bytes), each a regular file."""
+    vendor = BROKER / "vendor"
+    if vendor.is_symlink() or (vendor / "modules.txt").is_symlink() or not (vendor / "modules.txt").is_file():
+        return None, "broker/vendor/modules.txt is no regular file in a directory, which mutgate reads without links"
+    blocks, cur = {}, None
+    for line in (vendor / "modules.txt").read_text(encoding="utf-8", errors="replace").split("\n"):
+        if line.startswith("# "):
+            cur = blocks.setdefault(line[2:].split(" ")[0], [])
+        if cur is not None and line:
+            cur.append(line)
+    block = blocks.get(module.get("Path"))
+    if not block:
+        return None, f"its module {module.get('Path')} has no block in broker/vendor/modules.txt"
+    h = hashlib.sha256("\n".join(block).encode())
+    for pkg in sorted(l for l in block if not l.startswith("#")):
+        d = vendor / pkg
+        if any(vendor.joinpath(*pathlib.PurePosixPath(pkg).parts[:i + 1]).is_symlink()
+               for i in range(len(pathlib.PurePosixPath(pkg).parts))):
+            return None, f"broker/vendor/{pkg} is or is under a symbolic link, which mutgate does not follow"
+        for f in sorted(d.iterdir()) if d.is_dir() else ():
+            if f.is_dir() and not f.is_symlink():
+                continue  # a nested package is its own line
+            if f.is_symlink() or not f.is_file():
+                return None, f"broker/vendor/{pkg}/{f.name} is not a regular file"
+            data = f.read_bytes()
+            h.update(f"\0{pkg}/{f.name}\0{len(data)}\0".encode() + data)
+    return f"{block[0][2:]} sha256:{h.hexdigest()}", None
+
+
+def external_version(pkg, lister):
+    """((version, [names]) or why, None) for import path pkg resolved from broker/ by `go list`: its version (see
+    RECORD) and every name its built .go files declare (`-decls`, once per declaration); why says how it does not
+    resolve to the standard library or a vendored module. (None, problem) when go or the lister cannot run."""
+    r = _go("list", "-e", "-json=ImportPath,Standard,Module,Dir,GoFiles,CgoFiles,Error", pkg)
+    rows, dec, text, i = [], json.JSONDecoder(), r.stdout, 0
+    try:
+        while (i := len(text) - len(text[i:].lstrip())) < len(text):
+            obj, i = dec.raw_decode(text, i)
+            rows.append(obj)
+    except ValueError:
+        return None, f"go list {pkg} printed no JSON: {r.stderr.strip()[:300]}"
+    if r.returncode and not rows:
+        return None, f"cannot run go list {pkg}: {r.stderr.strip()[:300]}"
+    if len(rows) != 1 or rows[0].get("ImportPath") != pkg:
+        return "names no single package", None
+    row = rows[0]
+    if row.get("Error"):
+        return f"does not resolve: {str(row['Error'].get('Err', row['Error'])).strip()[:300]}", None
+    d = pathlib.Path(row.get("Dir") or "")
+    if row.get("Standard"):
+        version, problem = stdlib_version()
+        if problem:
+            return None, problem
+    elif (row.get("Module") or {}).get("Main"):
+        return "is the repository's own: name it as broker/<pkg>/<file>.go:<name>", None
+    elif row.get("Module") and d.is_absolute() and d.resolve().is_relative_to((BROKER / "vendor").resolve()):
+        version, why = vendor_version(row["Module"])
+        if why:
+            return why, None
+    else:
+        return "is neither the standard library nor a module vendored under broker/vendor", None
+    files = [d / f for f in (row.get("GoFiles") or []) + (row.get("CgoFiles") or [])]
+    names = []
+    if files:
+        out = subprocess.run([str(lister), "-decls", *map(str, files)], capture_output=True)
+        if out.returncode != 0:
+            return None, f"cannot list the declarations of {pkg}: {out.stderr.decode(errors='replace')[:300]}"
+        names = [n for s in json.loads(out.stdout) for n in (s.get("names") or [s["name"]])]
+    return (version, names), None
+
+
+def list_external(pkgs, lister):
+    """({pkg: external_version's (version, names) or why}, None) for each named package, or (None, problem)."""
+    out = {}
+    for pkg in sorted(set(pkgs)):
+        got, problem = external_version(pkg, lister)
+        if problem:
+            return None, problem
+        out[pkg] = got
+    return out, None
+
+
+def stale_deps(e, decls, ext=None):
+    """[(dep, why)] for each of entry e's deps that no longer holds at decls (list_dep_decls') and, for a dep
+    outside the repository, ext (list_external's)."""
     out = []
     for x in e.get("deps", ()):
+        if "pkg" in x:
+            have = (ext or {}).get(x["pkg"], "is not resolved")
+            if isinstance(have, str):
+                out.append((x, have))
+            elif (n := have[1].count(x["name"])) != 1:
+                out.append((x, f"declares {x['name']} {n} times now, not once"))
+            elif have[0] != x["version"]:
+                out.append((x, f"is at {have[0]} now, not {x['version']}, which the proof was read against"))
+            continue
         have = decls.get(x["file"])
         named = [dg for names, dg in have or () if x["func"] in names]
         if have is None:
@@ -2740,7 +2905,7 @@ def undeclared_deps(pkg, entries, declared):
     package_decls') outside the entry's own declaration while no dep of the entry names it."""
     problems = []
     for e in entries:
-        own, named = (f"broker/{pkg}/{e['file']}", e["decl"]), {(x["file"], x["func"]) for x in e.get("deps", ())}
+        own, named = (f"broker/{pkg}/{e['file']}", e["decl"]), {(x["file"], x["func"]) for x in e.get("deps", ()) if "file" in x}
         for name in sorted(cited_names(e["reason"], declared)):
             where = sorted({p for p, dg in declared.get(name, ()) if (p, dg) != own})
             if where and not any((p, name) in named for p in where):
@@ -2763,16 +2928,16 @@ def read_record(pkg, pkg_dir=None):
     return path.read_bytes().decode("utf-8", "replace"), None
 
 
-def resolve_record(pkg, entries, keys, decls=None):
+def resolve_record(pkg, entries, keys, decls=None, ext=None):
     """({(path, line, mutant, col): entry}, [problem]): each entry's line at the head, or why it names none; decls
-    is list_dep_decls' for the entries' deps (an entry whose dep file it lacks is stale)."""
+    is list_dep_decls' for the entries' deps (an entry whose dep file it lacks is stale), ext list_external's."""
     found, problems = {}, []
     for e in entries:
         lines = sorted(n for n, k in keys.get(e["file"], {}).items() if k == _entry_key(e))
         i, n = e["occurrence"]
         where = f"broker/{pkg}/{RECORD}: the entry for {e['file']} {e['func'] or '(top level)'} {e['stmt'][e['at']]!r}"
-        if stale := stale_deps(e, decls or {}):
-            problems.append(f"{where} rests on " + "; ".join(f"{x['func']} in {x['file']}, which {why}" for x, why in stale)
+        if stale := stale_deps(e, decls or {}, ext):
+            problems.append(f"{where} rests on " + "; ".join(f"{dep_text(x)}, which {why}" for x, why in stale)
                             + ": delete its line from the record, read the proof again, and if it holds add it back with "
                             "`mutgate.py waive --dep` naming what it rests on now")
         elif not lines:
@@ -2809,7 +2974,9 @@ def record_waivers(pkgs, lister, base=None, head="HEAD"):
             continue
         keys, problem = file_keys(pkg, [e["file"] for e in entries], lister)
         if not problem:
-            decls, problem = list_dep_decls([x["file"] for e in entries for x in e.get("deps", ())], lister)
+            decls, problem = list_dep_decls(dep_files(entries), lister)
+        if not problem:
+            ext, problem = list_external(dep_pkgs(entries), lister)
         if problem:
             problems.append(problem)
             continue
@@ -2817,7 +2984,7 @@ def record_waivers(pkgs, lister, base=None, head="HEAD"):
         if problem:
             problems.append(problem)
             continue
-        found, bad = resolve_record(pkg, entries, keys, decls)
+        found, bad = resolve_record(pkg, entries, keys, decls, ext)
         problems += bad + [refused_entry(pkg, e) for e in entries if NOT_EQUIVALENT.search(e["reason"])]
         problems += undeclared_deps(pkg, entries, declared)
         # An entry whose reason says not equivalent is no proof (#5909): it waives nothing and fails.
@@ -2899,17 +3066,26 @@ def cmd_waive(args):
         if (lister := build_lister(tmp)) is None:
             return 1
         named, deps = sorted(set(args.dep or ())), []
-        decls, problem = list_dep_decls([f for f, _ in named], lister)
+        decls, problem = list_dep_decls([f for kind, f, _ in named if kind == "file"], lister)
+        if not problem:
+            ext, problem = list_external([f for kind, f, _ in named if kind == "pkg"], lister)
         if problem:
             print(f"mutgate: {problem}", file=sys.stderr)
             return 1
-        for f, name in named:
+        for kind, f, name in named:
             # A dep is one declaration the proof cites, so a name declared twice (or not at all) names none.
-            if len(got := [dg for names, dg in decls[f] or () if name in names]) != 1:
+            if kind == "pkg":
+                if isinstance(ext[f], str) or ext[f][1].count(name) != 1:
+                    print(f"mutgate: --dep {f}:{name}: {f} " + (ext[f] if isinstance(ext[f], str) else
+                          f"declares {name} {ext[f][1].count(name)} times, not once"), file=sys.stderr)
+                    return 1
+                deps.append({"pkg": f, "name": name, "version": ext[f][0]})
+            elif len(got := [dg for names, dg in decls[f] or () if name in names]) != 1:
                 print(f"mutgate: --dep {f}:{name}: {f} " + ("is no file" if decls[f] is None else
                       f"declares {name} {len(got)} times, not once"), file=sys.stderr)
                 return 1
-            deps.append({"file": f, "func": name, "decl": got[0]})
+            else:
+                deps.append({"file": f, "func": name, "decl": got[0]})
         for pkg, sites in sorted(by_pkg.items()):
             keys, problem = file_keys(pkg, [f for f, *_ in sites], lister)
             missing = [f"broker/{pkg}/{f}:{n}" for f, n, *_ in sites if n not in (keys or {}).get(f, {})]
@@ -2922,7 +3098,9 @@ def cmd_waive(args):
             text, problem = read_record(pkg)
             entries, bad = record_entries(text or "")
             if not problem and not bad:
-                decls, problem = list_dep_decls([x["file"] for e in entries for x in e.get("deps", ())], lister)
+                decls, problem = list_dep_decls(dep_files(entries), lister)
+            if not problem and not bad:
+                ext, problem = list_external(dep_pkgs(entries), lister)
             if problem or bad:
                 print(f"mutgate: {problem or bad}", file=sys.stderr)
                 return 1
@@ -2943,7 +3121,7 @@ def cmd_waive(args):
                 return 1
             # waive never guesses which stale entry a new one rewrites (L3 and UX on #5780): while a file it
             # writes holds one, it writes nothing and names each, for the builder to delete by hand.
-            if stale := [e for e in entries if e["file"] in keys and resolve_record(pkg, [e], keys, decls)[1]]:
+            if stale := [e for e in entries if e["file"] in keys and resolve_record(pkg, [e], keys, decls, ext)[1]]:
                 for e in stale:
                     print(f"mutgate: broker/{pkg}/{RECORD} holds a stale entry for {e['file']} {e['func'] or '(top level)'} "
                           f"{e['stmt'][e['at']]!r} ({e['mutant']}, occurrence {e['occurrence'][0]} of "
@@ -5224,12 +5402,16 @@ def commit_sha(v):
 
 
 def dep_ref(v):
-    """argparse type of --dep: (file, name), file a dep file (see RECORD) and name one its declaration declares."""
+    """argparse type of --dep: ("file", file, name), file a dep file (see RECORD) and name one its declaration
+    declares, or ("pkg", pkg, name), pkg an import path outside the repository (see RECORD)."""
     f, _, name = v.rpartition(":")
-    if not dep_file_ok(f) or not DEP_NAME.fullmatch(name):
-        raise argparse.ArgumentTypeError(f"{v!r} is not broker/<pkg>/<file>.go:<name>, a non-test .go file and a "
-                                         "name its top-level declaration declares (`Recv.Name` for a method)")
-    return f, name
+    if DEP_NAME.fullmatch(name) and dep_file_ok(f):
+        return "file", f, name
+    if DEP_NAME.fullmatch(name) and EXT_PKG.fullmatch(f) and not f.startswith("broker/") and not f.endswith(".go"):
+        return "pkg", f, name
+    raise argparse.ArgumentTypeError(f"{v!r} is not broker/<pkg>/<file>.go:<name>, a non-test .go file and a name its "
+                                     "top-level declaration declares (`Recv.Name` for a method), nor <import path>:<name>, "
+                                     "a standard library or vendored package and a name it declares")
 
 
 def pr_ref(v):
@@ -5277,9 +5459,10 @@ def main(argv=None):
     p.add_argument("--mutant", type=mutant_kind,
                    help=f"the one mutant kind the proofs are for, where a line names none (default {DELETION}; "
                         "or a gremlins type)")
-    p.add_argument("--dep", action="append", type=dep_ref, metavar="broker/PKG/FILE.go:NAME",
+    p.add_argument("--dep", action="append", type=dep_ref, metavar="broker/PKG/FILE.go:NAME|IMPORT/PATH:NAME",
                    help="a top-level declaration every one of these proofs rests on, outside its own (repeatable): "
-                        "the entries go stale when it changes (see RECORD's deps)")
+                        "the entries go stale when it changes, or, for a standard library or vendored package, when "
+                        "the toolchain or the vendored module does (see RECORD's deps)")
     p = sub.add_parser("records")
     p.add_argument("pkg", nargs="*")
     for name in ("gate", "verify"):
