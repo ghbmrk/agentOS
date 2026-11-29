@@ -33,9 +33,17 @@ class BpfTest(unittest.TestCase):
     def sysctl_refusal(self, v):
         return "99-agentos-bpf.conf: kernel.unprivileged_bpf_disabled is %s; %s" % (v, SYSCTL_WHY)
 
-    def unit_refusal(self, name, why, typ="service"):
-        return ("%s: %s; every %s denies bpf() (%s ships SystemCallFilter=~bpf:EPERM for every service), or is "
-                "listed in BPF_ALLOWED with why (#6836)" % (name, why, typ, check.BPF_DROPIN))
+    def unit_refusal(self, name, why):
+        return "%s: %s; or list the unit in BPF_ALLOWED with why (#6836)" % (name, why)
+
+    def none(self):
+        return "no SystemCallFilter=; %s must reach it" % check.BPF_DROPIN
+
+    def after(self, rel):
+        return ("%s assigns SystemCallFilter= after the image's bpf drop-in, or hides it; its "
+                "SystemCallFilter=~bpf:EPERM must be the unit's last assignment, so it only narrows the unit's own "
+                "filter (move the line into a drop-in that sorts before 99-agentos-bpf.conf, or into the unit's "
+                "file)" % rel)
 
     def outside(self, name, line):
         return ("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the \"+\" or "
@@ -77,70 +85,69 @@ class BpfTest(unittest.TestCase):
         # An earlier file is overridden by the image's, as systemd-sysctl applies it.
         self.assertEqual(self.got(("usr/lib/sysctl.d/10-early.conf", "kernel.unprivileged_bpf_disabled=0\n")), [])
 
-    def test_without_the_drop_in_every_service_without_a_filter_of_its_own_is_refused(self):
+    def test_without_the_drop_in_every_service_is_refused(self):
         names = check.bpf_unit_names(self.root, check.unit_dirs(str(self.root))[0])
+        services = [n for n in names if n.endswith(".service")]
         self.assertIn("agentosd.service", names)
+        self.assertIn("agentos-egress.service", names)
         (self.root / check.BPF_DROPIN).unlink()
         got = check.bpf_violations(self.root)
-        for name in ("agentosd.service", "agentos-kernel-reboot.service", "systemd-journal-flush.service"):
-            self.assertIn(self.unit_refusal(name, "no SystemCallFilter="), got)
-        # The vault process's own allow list (@system-service) lacks bpf, so it is denied without the drop-in.
-        self.assertIn("agentos-egress.service", names)
-        self.assertFalse([v for v in got if v.startswith("agentos-egress.service:")])
-        self.assertIn(self.unit_refusal("agentosd.service", "no SystemCallFilter="), check.violations(self.root))
+        self.assertIn(self.unit_refusal("agentosd.service", self.none()), got)
+        # A unit with a filter of its own is refused too: only the drop-in, read last, is held as narrowing it.
+        self.assertIn(self.unit_refusal("agentos-egress.service", self.after(UNITS + "agentos-egress.service")), got)
+        self.assertEqual(sorted(v.split(":", 1)[0] for v in got), services)
+        self.assertIn(self.unit_refusal("agentosd.service", self.none()), check.violations(self.root))
 
-    def test_a_drop_in_or_file_that_lets_a_service_call_bpf_is_refused(self):
+    def test_a_filter_assignment_after_the_drop_in_is_refused(self):
         unit = UNITS + "x-y.service"
         plain = "[Service]\nExecStart=/usr/bin/true\n"
-        for files, why in (
-                # A later drop-in resets the filter, or turns it into an allow list holding bpf.
-                (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\n"),), "no SystemCallFilter="),
-                (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\nSystemCallFilter=bpf\n"),),
-                 "SystemCallFilter= lets bpf() through"),
-                (((UNITS + "x-.service.d/zz.conf", "[Service]\nSystemCallFilter=\nSystemCallFilter=~@mount\n"),),
-                 "SystemCallFilter= lets bpf() through"),
-                # On the deny list, a later plain bpf takes it off again.
-                (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=@privileged\n"),),
-                 "SystemCallFilter= lets bpf() through"),
-                # What the check does not read is refused, never passed.
-                (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=@new-group\n"),),
-                 "SystemCallFilter=@new-group names @new-group, not one of systemd 257's groups"),
-                (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=~bpf:EINVAL\n"),),
-                 "SystemCallFilter=~bpf:EINVAL gives bpf an errno this check does not read"),
-                (((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=b\\pf\n"),),
-                 "SystemCallFilter=b\\pf holds a byte this check does not read")):
-            with self.subTest(files=files):
-                self.assertEqual(self.got((unit, plain), *files), [self.unit_refusal("x-y.service", why)])
+        for rel, text in (
+                # A reset, an allow list holding bpf, or a deny list after a reset.
+                (UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\n"),
+                (UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\nSystemCallFilter=bpf\n"),
+                (UNITS + "x-.service.d/zz.conf", "[Service]\nSystemCallFilter=\nSystemCallFilter=~@mount\n"),
+                # L3 on #6896: an allow list read after the drop-in, which made the filter a deny list, so
+                # the allow list is lost, though bpf stays denied.
+                ("etc/systemd/system/x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=@system-service\n"),
+                (UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=~@mount\n")):
+            with self.subTest(rel=rel, text=text):
+                got = self.got((unit, plain), (rel, text))
+                self.assertIn(self.unit_refusal("x-y.service", self.after(rel)), got)
+                # A prefix directory is also read as a unit no file holds would see it (x-bpf0.service).
+                self.assertEqual(got, [self.unit_refusal(n, self.after(rel)) for n in
+                                       (["x-bpf0.service"] if "/x-.service.d/" in rel else []) + ["x-y.service"]])
+        # The same lines before the drop-in are the unit's own filter, which it narrows.
+        for text in ("[Service]\nSystemCallFilter=@system-service bpf\nSystemCallErrorNumber=EPERM\n",
+                     "[Service]\nSystemCallFilter=\n", "[Service]\nSystemCallFilter=~@mount\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.got((unit, plain), (UNITS + "x-y.service.d/10-own.conf", text)), [])
+                self.assertEqual(self.got((unit, plain + text.split("\n", 1)[1])), [])
         # A higher directory's file of the same name hides the image's drop-in, from every service.
-        got = self.got((unit, plain), ("etc/systemd/system/service.d/99-agentos-bpf.conf", "[Service]\n"))
-        self.assertIn(self.unit_refusal("x-y.service", "no SystemCallFilter="), got)
-        self.assertIn(self.unit_refusal("agentosd.service", "no SystemCallFilter="), got)
+        hide = "etc/systemd/system/service.d/99-agentos-bpf.conf"
+        got = self.got((unit, plain), (hide, "[Service]\nSystemCallFilter=~bpf:EPERM @mount\n"))
+        self.assertIn(self.unit_refusal("x-y.service", self.after(hide)), got)
+        self.assertIn(self.unit_refusal("agentosd.service", self.after(hide)), got)
+        self.assertIn(self.unit_refusal("x-y.service", self.none()), self.got((unit, plain), (hide, "[Service]\n")))
         # A drop-in that names a unit no file holds (a transient one) is held the same way.
         self.assertEqual(self.got((UNITS + "t.service.d/zz.conf", "[Service]\nSystemCallFilter=\n")),
-                         [self.unit_refusal("t.service", "no SystemCallFilter=")])
+                         [self.unit_refusal("t.service", self.after(UNITS + "t.service.d/zz.conf"))])
+
+    def test_every_drop_in_directory_is_read_even_one_no_shipped_unit_reaches(self):
+        # Security 2 on #6896: run-.service.d reaches every systemd-run unit, none of which the tree ships.
+        for rel, name in ((UNITS + "run-.service.d/zz-reset.conf", "run-bpf0.service"),
+                          ("etc/systemd/system/service.d/zz-reset.conf", "bpf0.service"),
+                          (UNITS + "a-b-.service.d/zz-reset.conf", "a-b-bpf0.service")):
+            with self.subTest(rel=rel):
+                got = self.got((rel, "[Service]\nSystemCallFilter=\n"))
+                self.assertIn(self.unit_refusal(name, self.after(rel)), got)
+        self.assertEqual(self.got((UNITS + "run-.service.d/10-own.conf", "[Service]\nNice=1\n")), [])
 
     def test_an_instance_drop_in_is_held_for_that_instance(self):
         self.assertEqual(self.got((UNITS + "a@.service", "[Service]\nExecStart=/usr/bin/true %i\n"),
                                   (UNITS + "a@b-c.service.d/zz.conf", "[Service]\nSystemCallFilter=\n")),
-                         [self.unit_refusal("a@b-c.service", "no SystemCallFilter=")])
+                         [self.unit_refusal("a@b-c.service", self.after(UNITS + "a@b-c.service.d/zz.conf"))])
         self.assertEqual(self.got((UNITS + "a@.service", "[Service]\nExecStart=/usr/bin/true %i\n"),
-                                  (UNITS + "a@b-c.service.d/zz.conf", "[Service]\nSystemCallFilter=~@mount\n")), [])
-
-    def test_filters_that_keep_bpf_denied_pass(self):
-        # A package's allow list naming bpf (networkd's), an allow list without it, a deny list, a later deny
-        # list after a reset that names bpf with an errno, and a group holding bpf all end with it denied.
-        for text in ("[Service]\nSystemCallFilter=@system-service bpf\nSystemCallErrorNumber=EPERM\n",
-                     "[Service]\nSystemCallFilter=@system-service\n",
-                     "[Service]\nSystemCallFilter=~@mount @privileged\n",
-                     "[Service]\nSystemCallFilter=bpf:EPERM\n"):
-            with self.subTest(text=text):
-                self.assertEqual(self.got((UNITS + "x-y.service", text)), [])
-        for text in ("[Service]\nSystemCallFilter=\nSystemCallFilter=~@swap bpf:EACCES\n",
-                     "[Service]\nSystemCallFilter=\nSystemCallFilter=@system-service\n",
-                     "[Service]\nSystemCallFilter=\nSystemCallFilter=~@known\n"):
-            with self.subTest(text=text):
-                self.assertEqual(self.got((UNITS + "x-y.service", "[Service]\n"),
-                                          ("etc/systemd/system/x-y.service.d/zz.conf", text)), [])
+                                  (UNITS + "a@b-c.service.d/10.conf", "[Service]\nSystemCallFilter=~@mount\n")), [])
 
     def test_the_filter_reads_as_systemd_builds_it(self):
         class F:
@@ -193,7 +200,7 @@ class BpfTest(unittest.TestCase):
     def test_a_listed_unit_passes_without_a_filter(self):
         files = ((UNITS + "x-y.service", "[Service]\nExecStart=/usr/bin/true\n"),
                  (UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\n"))
-        self.assertEqual(self.got(*files), [self.unit_refusal("x-y.service", "no SystemCallFilter=")])
+        self.assertEqual(self.got(*files), [self.unit_refusal("x-y.service", self.after(UNITS + "x-y.service.d/zz.conf"))])
         with mock.patch.dict(check.BPF_ALLOWED, {"x-y.service": "a test's reason"}):
             self.assertEqual(self.got(*files), [])
 
@@ -203,13 +210,22 @@ class BpfTest(unittest.TestCase):
         link.symlink_to("/dev/null")
         self.assertEqual(self.got((UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\n")), [])
 
-    def test_a_socket_with_a_command_denies_bpf_itself(self):
+    def test_a_socket_with_a_command_denies_bpf_itself_and_runs_none_outside_it(self):
         sock = UNITS + "x-y.socket"
+        why = "; a socket's commands run under its own filter, so it denies bpf() in [Socket]"
         self.assertEqual(self.got((sock, "[Socket]\nListenStream=/run/x\n")), [])
         self.assertEqual(self.got((sock, "[Socket]\nListenStream=/run/x\nExecStartPre=/usr/bin/true\n")),
-                         [self.unit_refusal("x-y.socket", "no SystemCallFilter=", "socket")])
+                         [self.unit_refusal("x-y.socket", "no SystemCallFilter=" + why)])
         self.assertEqual(self.got((sock, "[Socket]\nListenStream=/run/x\nExecStartPre=/usr/bin/true\n"
                                          "SystemCallFilter=~bpf\n")), [])
+        self.assertEqual(self.got((sock, "[Socket]\nListenStream=/run/x\nExecStartPre=/usr/bin/true\n"
+                                         "SystemCallFilter=b\\pf\n")),
+                         [self.unit_refusal("x-y.socket", "SystemCallFilter=b\\pf holds a byte this check does not "
+                                                          "read" + why)])
+        # Security 3 on #6896: a "+" command skips the socket's filter as a service's does.
+        self.assertEqual(self.got((UNITS + "zz-probe.socket", "[Socket]\nListenStream=/run/zz.sock\n"
+                                                              "SystemCallFilter=~bpf:EPERM\nExecStartPre=+/usr/bin/true\n")),
+                         [self.outside("zz-probe.socket", "ExecStartPre=+/usr/bin/true")])
 
     def test_the_journal_flush_unit_takes_the_bpf_drop_in_and_no_other(self):
         self.assertEqual(check.journal_flush_violations(self.root), [])

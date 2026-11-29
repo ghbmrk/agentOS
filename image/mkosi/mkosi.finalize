@@ -3240,12 +3240,14 @@ def kexec_sysctl_violations(root):
 # networkd, every root oneshot) are refused bpf() by seccomp, for every service at once: BPF_DROPIN, a
 # type-wide drop-in systemd 257 applies to every service, transient and generated ones included, after the
 # unit's own file. Every service the tree holds (each file, template, alias or drop-in directory name of a
-# unit directory), with every drop-in systemd applies to it, must still deny bpf() as config_parse_syscall_filter
-# and seccomp_parse_syscall_filter build its filter (bpf_filter_why), and may run no command outside it: a "+"
-# command and, with PermissionsStartOnly=, every command but ExecStart= skip the unit's sandbox, seccomp
-# included (exec-invoke.c needs_sandboxing). A socket's commands run in the socket's own context, so a socket
-# with any Exec line must deny bpf() in [Socket] itself. A service or command named in BPF_ALLOWED, with its
-# reason, is not held.
+# unit directory, and a stand-in for each "-" prefix and type-wide directory), with every drop-in systemd
+# applies to it, must take BPF_DROPIN's line as its last SystemCallFilter= assignment, which proves it only
+# narrows the unit's own filter (bpf_last_why), and may run no command outside it: a "+" command and, with
+# PermissionsStartOnly=, every command but ExecStart= skip the unit's sandbox, seccomp included (exec-invoke.c
+# needs_sandboxing). A socket's commands run in the socket's own context, so a socket with any Exec line must
+# deny bpf() in [Socket] itself, as config_parse_syscall_filter and seccomp_parse_syscall_filter build the
+# filter (bpf_filter_why), and run no "+" command. A unit or command named in BPF_ALLOWED, with its reason,
+# is not held.
 BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
 BPF_DROPIN = "usr/lib/systemd/system/service.d/99-agentos-bpf.conf"
 BPF_LINES = (("Service", "SystemCallFilter", "~bpf:EPERM"),)
@@ -3333,6 +3335,8 @@ def bpf_filter_why(files, section="Service"):
                 continue
             if colon and err not in BPF_ERRNOS:
                 return "SystemCallFilter=%s gives %s an errno this check does not read" % (v, name)
+            # As seccomp_parse_syscall_filter: an inverted word with an errno is put on an allow list too (on an
+            # allow list, held with an errno and not held both deny; the C code's two cases are kept apart).
             if invert == (mode == "deny") or colon:
                 held, errno_held = True, bool(colon)
             else:
@@ -3344,27 +3348,55 @@ def bpf_filter_why(files, section="Service"):
     return "SystemCallFilter= lets bpf() through"
 
 
-def bpf_unprivileged_why(files):
-    """The first Exec line of FILES' [Service] that runs outside its filter, as "Key=value" (a "+" command, or
-    any command but ExecStart= under PermissionsStartOnly=), and whether PermissionsStartOnly= is on."""
+def bpf_last_why(files):
+    """Why FILES' [Service] filter is not the unit's own with bpf() denied, or None: the unit's last
+    SystemCallFilter= assignment must be BPF_DROPIN's one line (#6836 L3 1). systemd parses assignments in
+    order and the first after a reset sets the mode, so the drop-in only narrows when nothing follows it:
+    after the unit's allow list it puts bpf on it with EPERM, after a deny list it adds bpf, and with no
+    filter it makes one denying bpf alone. Read before a later allow list, it would turn that into a deny
+    list and lose it."""
+    last = None
+    for f in files:
+        for s, k, _ in config_lines(f.content()):
+            if (s, k) == ("Service", "SystemCallFilter"):
+                last = f
+    if last is None:
+        return "no SystemCallFilter=; %s must reach it" % BPF_DROPIN
+    if last.name != BPF_DROPIN.rsplit("/", 1)[1] or not bpf_only(last):
+        return ("%s assigns SystemCallFilter= after the image's bpf drop-in, or hides it; its SystemCallFilter=~bpf:EPERM "
+                "must be the unit's last assignment, so it only narrows the unit's own filter (move the line into "
+                "a drop-in that sorts before %s, or into the unit's file)" % (last.rel, BPF_DROPIN.rsplit("/", 1)[1]))
+    return None
+
+
+def bpf_unprivileged_why(files, section="Service"):
+    """Every command line of FILES' SECTION that runs outside the unit's filter, as "Key=value": a "+" command
+    (a socket's too: socket.c runs them with EXEC_APPLY_SANDBOXING, which "+" clears), or, in a service, any
+    command but ExecStart= under PermissionsStartOnly=."""
     on = False
-    for v in ini_assignments(files, "Service", "PermissionsStartOnly"):
+    for v in ini_assignments(files, section, "PermissionsStartOnly") if section == "Service" else ():
         on = v.strip().lower() not in FALSE_WORDS
     out = []
     for f in files:
         for s, k, v in config_lines(f.content()):
-            if s != "Service" or not k.startswith("Exec") or k in ("ExecPaths", "ExecSearchPath") or not v:
+            if s != section or not k.startswith("Exec") or k in ("ExecPaths", "ExecSearchPath") or not v:
                 continue
             words = v.split()
             starts = [words[0]] + [words[i + 1] for i, w in enumerate(words[:-1]) if w == ";"]
             if any(EXEC_PRIVILEGED.match(w) for w in starts) or on and k != "ExecStart":
                 out.append("%s=%s" % (k, v))
-    return out, on
+    return out
+
+
+# The name a unit no file holds is read under, for each "-" prefix and type-wide drop-in directory (#6836
+# Security 2): any transient or generated unit it reaches, such as systemd-run's run-u1.service, sees it so.
+BPF_STANDIN = "bpf0"
 
 
 def bpf_unit_names(root, dirs):
-    """Every service and socket name the unit directories DIRS hold, as a file, link or drop-in directory, but
-    a type-wide or "-" prefix directory (which name no unit)."""
+    """Every service and socket name the unit directories DIRS hold, as a file, link or drop-in directory; for
+    a type-wide or "-" prefix directory, which names no unit, a name it reaches (BPF_STANDIN after the prefix),
+    so every drop-in directory of either type is read."""
     names = set()
     for d in dirs:
         try:
@@ -3374,8 +3406,10 @@ def bpf_unit_names(root, dirs):
         for n in listed:
             n = n[:-2] if n.endswith(".d") else n
             stem, _, typ = n.rpartition(".")
-            if typ in ("service", "socket") and stem and not stem.split("@", 1)[0].endswith("-"):
-                names.add(n)
+            if n in ("service", "socket"):
+                names.add(BPF_STANDIN + "." + n)
+            elif typ in ("service", "socket") and stem:
+                names.add(stem + BPF_STANDIN + "." + typ if stem.split("@", 1)[0].endswith("-") else n)
     return sorted(names)
 
 
@@ -3421,24 +3455,23 @@ def bpf_violations(root):
             continue
         files = ([] if unit is None else [unit]) + bpf_dropins(root, name)
         try:
+            section = "Socket" if typ == "socket" else "Service"
+            for line in bpf_unprivileged_why(files, section):
+                if "%s %s" % (name, line) not in BPF_ALLOWED:
+                    out.append("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the \"+\" "
+                               "or PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)" % (name, line))
             if typ == "socket":
                 if not any(k.startswith("Exec") for f in files for s, k, _ in config_lines(f.content())
                            if s == "Socket"):
                     continue
                 why = bpf_filter_why(files, "Socket")
+                why = why and why + "; a socket's commands run under its own filter, so it denies bpf() in [Socket]"
             else:
-                why = bpf_filter_why(files)
-                lines, _ = bpf_unprivileged_why(files)
-                for line in lines:
-                    if "%s %s" % (name, line) not in BPF_ALLOWED:
-                        out.append("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the "
-                                   "\"+\" or PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)"
-                                   % (name, line))
+                why = bpf_last_why(files)
         except (OSError, Unparsable, ValueError) as e:
             why = "unreadable (%s)" % (e.strerror if isinstance(e, OSError) else e)
         if why and name not in BPF_ALLOWED:
-            out.append("%s: %s; every %s denies bpf() (%s ships SystemCallFilter=~bpf:EPERM for every service), "
-                       "or is listed in BPF_ALLOWED with why (#6836)" % (name, why, typ, BPF_DROPIN))
+            out.append("%s: %s; or list the unit in BPF_ALLOWED with why (#6836)" % (name, why))
     return out
 
 
