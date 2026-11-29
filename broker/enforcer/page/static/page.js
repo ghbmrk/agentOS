@@ -14,6 +14,11 @@ const say = t => { document.getElementById("result").textContent = t; };
 const ENROLLED = "Status: your passkey is enrolled.", NONE = "Status: no passkey is enrolled.",
   UNKNOWN = "Status: not known on this page.";
 const state = t => { document.getElementById("state").textContent = t; };
+const LOST_RECOVERY = "The enforcer's answer did not reach this phone. Open this page again. " +
+  "If it says a new passkey is already waiting, it replaces yours at the time it shows, but its new recovery code did not reach this phone: " +
+  "after that time, open the home page, tap Make a new recovery code with your passkey and write the new code down. " +
+  "If nothing is waiting, try that same tap on the home page: if it shows a new code, the new passkey is already in force, so write the code down; " +
+  "if it is refused, nothing changed, so type the recovery code here again.";
 const REOPEN = "Open this page again, on the Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and read its Status line. " +
   "If it says your passkey is enrolled, open the home page and tap Make a new recovery code with your passkey. " +
   "If it says no passkey is enrolled, enrol with the code inside the case.";
@@ -146,7 +151,9 @@ document.addEventListener("DOMContentLoaded", () => {
       // A lost Finish answer may follow a commit (#6821 L3/UX at 45d9bbfc).
       // A recovery leaves the current passkey in force either way, and
       // only a waiting replacement shows that line on the reopened page.
-      if (recovering) { say("The enforcer's answer did not reach this phone. Open this page again. If it says a new passkey is already waiting, it replaces yours at the time it shows. Otherwise type the recovery code again."); return; }
+      // A committed recovery spent the typed code, and its replacement code
+      // went out only in the lost answer (#6821 UX at 690b07f5).
+      if (recovering) { say(LOST_RECOVERY); return; }
       state(UNKNOWN);
       say("The enforcer's answer did not reach this phone, so this page cannot tell whether it enrolled your passkey. " + REOPEN);
     }
@@ -213,7 +220,13 @@ document.addEventListener("DOMContentLoaded", () => {
     e.preventDefault();
     if (!confirm("Reset? Your current passkey and recovery code stop working.")) return;
     try { await post("/enrol/reset", { code: rf.elements.code.value }); location.reload(); }
-    catch (err) { say("Not reset: " + err.message); }
+    catch (err) {
+      if (err.body) { say("Not reset: " + err.message); return; }
+      // The reset commits before it answers, so a lost answer may follow it.
+      state(UNKNOWN);
+      say("The enforcer's answer did not reach this phone, so this page cannot tell whether it reset. Open this page again and read its Status line. " +
+        "If it says no passkey is enrolled, the reset went through: enrol a new passkey with the code inside the case. If it says your passkey is enrolled, nothing changed.");
+    }
   });
   const a = document.getElementById("approve");
   if (a) a.addEventListener("click", async () => {

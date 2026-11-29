@@ -349,12 +349,24 @@ const cases = {
     const { el } = run(enrolledHTML, { "/enrol/begin": begin, "/enrol/finish": [0, null] });
     await submit(el, "enrol");
     assert.equal(el.state.textContent, ENROLLED);
-    assert.equal(el.result.textContent, "The enforcer's answer did not reach this phone. Open this page again. If it says a new passkey is already waiting, it replaces yours at the time it shows. Otherwise type the recovery code again.");
+    assert.equal(el.result.textContent, "The enforcer's answer did not reach this phone. Open this page again. If it says a new passkey is already waiting, it replaces yours at the time it shows, but its new recovery code did not reach this phone: after that time, open the home page, tap Make a new recovery code with your passkey and write the new code down. If nothing is waiting, try that same tap on the home page: if it shows a new code, the new passkey is already in force, so write the code down; if it is refused, nothing changed, so type the recovery code here again.");
+    assert.equal(el.recovery.textContent, "");
   },
   async resetRefused() {
     const { el, ctx } = run(enrolledHTML, { "/enrol/reset": [403, { error: "wrong code" }] });
     await submit(el, "reset");
     assert.equal(el.result.textContent, "Not reset: wrong code");
+    assert.equal(el.state.textContent, ENROLLED);
+    assert.equal(ctx.reloaded, undefined);
+  },
+  // A reset whose answer is lost may have gone through (#6821 sweep at
+  // 690b07f5): the line claims neither, and the reopened page's line tells.
+  async resetAnswerLost() {
+    const { el, ctx } = run(enrolledHTML, { "/enrol/reset": [0, null] });
+    await submit(el, "reset");
+    assert.equal(el.state.textContent, UNKNOWN);
+    assert.equal(el.result.textContent, "The enforcer's answer did not reach this phone, so this page cannot tell whether it reset. Open this page again and read its Status line. If it says no passkey is enrolled, the reset went through: enrol a new passkey with the code inside the case. If it says your passkey is enrolled, nothing changed.");
+    assert.doesNotMatch(el.result.textContent, /Not reset/);
     assert.equal(ctx.reloaded, undefined);
   },
   async resetDone() {

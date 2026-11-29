@@ -4,11 +4,13 @@ package page
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ghbmrk/agentos/broker/enforcer/enrol"
 )
@@ -133,4 +135,45 @@ func TestEnrolScreenStatesItsStatus(t *testing.T) {
 	check("reset", none)
 	g.enrol(caseCode)
 	check("re-enrolled", enrolled)
+}
+
+// TestLostRecoveryAnswerSteps (HW-10; #6821 UX at 690b07f5): the steps the
+// page gives after a recovery's Finish answer is lost hold in each state
+// the enforcer can be in. Committed: the reopened screen shows the waiting
+// line, a new code cannot be made until the replacement is in force, and
+// then it can, while the typed code is spent (so "type it again" would
+// fail). Not committed: nothing waits and the typed code still works.
+// Catches guidance that leaves the owner with no working recovery code.
+func TestLostRecoveryAnswerSteps(t *testing.T) {
+	const waitLine = "A new passkey is already waiting"
+	g := newEnrolScreens(t)
+	dir := t.TempDir()
+	code := g.enrol(caseCode)
+	if _, s := g.screen(dir, "enrolled"); strings.Contains(s, waitLine) {
+		t.Fatal("waiting line before any recovery")
+	}
+	// Not committed: the typed code still starts a recovery.
+	if _, _, err := g.book.Begin(code, newAuthenticator(t).Public()); err != nil {
+		t.Fatalf("typed code after an uncommitted recovery: %v", err)
+	}
+	g.enrol(code) // committed, its answer (the new code) lost
+	if _, s := g.screen(dir, "waiting"); !strings.Contains(s, waitLine) {
+		t.Fatal("no waiting line after a committed recovery")
+	}
+	if _, err := g.book.Rotate(); !errors.Is(err, enrol.ErrPhase) {
+		t.Fatalf("new code while the replacement waits: %v", err)
+	}
+	g.now = g.now.Add(enrol.Wait + time.Second)
+	if ok, err := g.book.Tick(); !ok || err != nil {
+		t.Fatalf("tick: %v %v", ok, err)
+	}
+	if _, s := g.screen(dir, "replaced"); strings.Contains(s, waitLine) {
+		t.Fatal("waiting line after the replacement took effect")
+	}
+	if _, _, err := g.book.Begin(code, newAuthenticator(t).Public()); err == nil {
+		t.Fatal("the spent recovery code still works")
+	}
+	if c, err := g.book.Rotate(); err != nil || c == "" {
+		t.Fatalf("new code once the replacement is in force: %q %v", c, err)
+	}
 }
