@@ -1369,6 +1369,24 @@ MERGED_LOOKUP = ('#include <stdio.h>\n#include <dlfcn.h>\n'
                  'int main(void) { puts("safe_glob"); return dlsym(RTLD_DEFAULT, "glob") != 0; }\n')
 MERGED_WRAPPED = 'int f(const char *);\nint puts(const char *);\nint main(void) { puts("safe_glob"); return f("glob"); }\n'
 LIB_WRAPS = '#include <dlfcn.h>\nint f(const char *n) { return dlsym(RTLD_DEFAULT, n) != 0; }\n'
+# #6484 R5: a wrapper's own lookup of a group name.
+WRAPPER_OWN = 'int own(void) { return dlsym(RTLD_DEFAULT, "glob") != 0; }\n'
+# #6484 R6: systemd 257's src/basic/dlfcn-util.c forwarders, cut to their dlsym calls, and their callers
+# spelling a name as DLSYM_ARG does.
+SD_FORWARDS = ('#include <dlfcn.h>\n#include <stdarg.h>\n'
+               'static int many(void *dl, va_list ap) { void (**fn)(void);\n'
+               '  while ((fn = va_arg(ap, void (**)(void)))) { const char *s = va_arg(ap, const char *);\n'
+               '    if (!(*fn = (void (*)(void))dlsym(dl, s))) return -1; } return 0; }\n'
+               'int dlsym_many_or_warn_sentinel(void *dl, int l, ...) { va_list ap; va_start(ap, l);\n'
+               '  int r = many(dl, ap); va_end(ap); return r; }\n'
+               'int dlopen_many_sym_or_warn_sentinel(void **dlp, const char *f, int l, ...) {\n'
+               '  void *dl = dlopen(f, RTLD_NOW); va_list ap; va_start(ap, l); int r = many(dl, ap); va_end(ap);\n'
+               '  *dlp = dl; return r; }\n')
+SD_SYM_CALLER = ('int dlsym_many_or_warn_sentinel(void *, int, ...);\nvoid (*sym_glob)(void);\n'
+                 'int main(void) { return dlsym_many_or_warn_sentinel(0, 7, &sym_glob, "glob", (void *)0); }\n')
+SD_OPEN_CALLER = ('int dlopen_many_sym_or_warn_sentinel(void **, const char *, int, ...);\nvoid (*sym_glob)(void);\n'
+                  'void *dl;\nint main(void) { return dlopen_many_sym_or_warn_sentinel(&dl, "libc.so.6", 7, &sym_glob, '
+                  '"glob", (void *)0); }\n')
 MERGED_MARK = ('int puts(const char *);\n'
                'int main(void) { puts("my_glob_in_dir"); return puts("glob_in_dir"); }\n')
 
@@ -1640,6 +1658,18 @@ class WrapperTest(unittest.TestCase):
         built(WRAPPED_V.replace('"advance"', '"glob"'), t / "usr/bin/wv", "-L" + str(lib), "-l:libvlook.so.1")
         built(MERGED_LOOKUP, t / "usr/bin/own", "-O2", "-L" + str(lib), "-l:libwraps.so.1", "-ldl",
               "-Wl,--no-as-needed")
+        # #6484 R5: a wrapper that itself looks up a group name, and a file needing it.
+        built(LIB_WRAPS + WRAPPER_OWN, lib / "libownwrap.so.1", "-shared", "-fPIC", "-Wl,-soname,libownwrap.so.1",
+              "-ldl")
+        built(MERGED_WRAPPED, t / "usr/bin/wo", "-L" + str(lib), "-l:libownwrap.so.1")
+        # #6484 R6: a stand-in libsystemd-shared exporting, under SD_SHARED, the two dlfcn-util.c exports that
+        # pass their caller's names to dlsym, and a file calling each with a group name.
+        (t / "sd.map").write_text("SD_SHARED { global: *; };\n")
+        built(SD_FORWARDS, lib / "libsystemd-shared-257.so", "-shared", "-fPIC", "-ldl",
+              "-Wl,--version-script=" + str(t / "sd.map"))
+        (t / "sd.map").unlink()
+        for name, src in (("sdsym", SD_SYM_CALLER), ("sdopen", SD_OPEN_CALLER)):
+            built(src, t / "usr/bin" / name, "-L" + str(lib), "-l:libsystemd-shared-257.so")
         cls.got = sweep.run_tree(str(t))
         cls.sha = cls.got["tree"]["sha256"]
 
@@ -1657,9 +1687,33 @@ class WrapperTest(unittest.TestCase):
         got, errs = sweep.unwrapped(self.got, self.wrap("/usr/lib/libwraps.so.1", "/usr/lib/libvlook.so.1"))
         self.assertEqual(errs, [])
         # w looked up only through libwraps; own imports dlsym itself; wv's names go with libvlook's dlvsym.
-        self.assertEqual({p: n for p, n in got["tree"]["lookups"].items() if p.startswith("/usr/bin/")},
+        self.assertEqual({p: n for p, n in got["tree"]["lookups"].items() if p in ("/usr/bin/w", "/usr/bin/own",
+                                                                                 "/usr/bin/wv")},
                          {"/usr/bin/own": ["glob"]})
         self.assertEqual(self.got["tree"]["lookups"]["/usr/bin/w"], ["glob"])
+
+    def test_a_wrappers_own_names_still_count(self):
+        # #6484 R5: the entry drops its library as a source for the files needing it, never for itself.
+        lib = "/usr/lib/libownwrap.so.1"
+        self.assertEqual(self.got["tree"]["through"][lib], {lib: ["dlsym"]})
+        got, errs = sweep.unwrapped(self.got, self.wrap(lib))
+        self.assertEqual(errs, [])
+        self.assertEqual(got["tree"]["lookups"][lib], ["glob"])
+        self.assertNotIn("/usr/bin/wo", got["tree"]["lookups"])
+
+    def test_an_export_forwarding_its_callers_names_stays_a_lookup(self):
+        # #6484 R6: systemd 257's dlsym_many_or_warn_sentinel and dlopen_many_sym_or_warn_sentinel pass the
+        # names their caller spells to dlsym, and libsystemd-shared exports every symbol (libshared.sym), so
+        # a file importing one is a lookup source of its own, whatever [wrapper] says of the library.
+        sd = "/usr/lib/libsystemd-shared-257.so"
+        for name, func in (("sdsym", "dlsym_many_or_warn_sentinel"), ("sdopen", "dlopen_many_sym_or_warn_sentinel")):
+            p = "/usr/bin/" + name
+            with self.subTest(func=func):
+                self.assertIn(func, sweep.LOOKUP_FUNCS)
+                self.assertEqual(self.got["tree"]["through"][p], {p: [func], sd: ["dlsym"]})
+                got, errs = sweep.unwrapped(self.got, self.wrap(sd))
+                self.assertEqual(errs, [])
+                self.assertEqual(got["tree"]["lookups"][p], ["glob"])
 
     def test_a_wrapper_holding_other_bytes_accepts_nothing(self):
         stale = [sweep.Entry("/usr/lib/libwraps.so.1", False, ("cd" * 32,))]
@@ -1730,9 +1784,23 @@ QUIC_LOOKUP = ('#include <dlfcn.h>\n'
 # The name as the tail of a longer string, as GNU ld may store it: fail-closed, it counts.
 QUIC_TAIL = ('#include <dlfcn.h>\nconst char *n = "my_SSL_new_listener";\n'
              'int main(void) { return dlsym(RTLD_DEFAULT, n + 3) != 0; }\n')
-# The name held with no lookup function: nothing can resolve it by that string.
+# The name held with no lookup function of its own (#6673): a static copy holds the names so, and a
+# library the file loads could still be handed the string. Fail-closed, it counts.
 QUIC_HELD_ONLY = 'const char *n = "OSSL_QUIC_server_method";\nint main(void) { return n[0]; }\n'
+# Security 7157885119 item 1 (#6673): a file importing no dlsym hands a QUIC name to a loaded library's
+# lookup helper (a wrapper), which calls dlsym for it.
+HELPER = '#include <dlfcn.h>\nvoid *find(const char *n) { return dlsym(RTLD_DEFAULT, n); }\n'
+QUIC_WRAP = ('void *find(const char *);\n'
+             'int main(void) { return find("OSSL_QUIC_client_method") != 0; }\n')
+# L3 7157966663 item 4 (#6673): a shim defining a QUIC entry point and forwarding it through
+# dlsym(RTLD_NEXT, ...) defines the name it looks up, and still counts.
+QUIC_SHIM = ('#define _GNU_SOURCE\n#include <dlfcn.h>\nvoid *OSSL_QUIC_client_method(void) {\n'
+             '  void *(*f)(void) = (void *(*)(void))dlsym(RTLD_NEXT, "OSSL_QUIC_client_method");\n'
+             '  return f ? f() : 0; }\n')
+# A library calling itself libssl.so.3 off the path Debian installs libssl at is not the definer (#6673).
+SPOOF_SSL = "void *SSL_new_listener(void *c, unsigned long f) { return c; }\n"
 QUIC_ID_RE = re.compile(r"DEBIAN-CVE-2026-(\d+)")
+LIB = "/usr/lib/x86_64-linux-gnu"
 
 
 @NEEDS_CC
@@ -1745,8 +1813,8 @@ class QuicImportTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         t = pathlib.Path(cls.tmp.name)
         src, cls.tree = t / "src", t / "tree"
-        lib = cls.tree / "usr/lib"
-        for d in (src, lib, cls.tree / "usr/bin"):
+        lib, opt = cls.tree / "usr/lib/x86_64-linux-gnu", cls.tree / "opt/x"
+        for d in (src, lib, opt, cls.tree / "usr/bin"):
             d.mkdir(parents=True, exist_ok=True)
 
         def cc(name, code, out, *args):
@@ -1771,6 +1839,10 @@ class QuicImportTest(unittest.TestCase):
         cc("dgramlook.c", DGRAM_LOOKUP, cls.tree / "usr/bin/dgramlook", "-ldl")
         cc("conn.c", CONN_USER, cls.tree / "usr/bin/connd", "-L" + str(lib), "-l:libcrypto.so.3")
         cc("sslconn.c", SSL_CONN_USER, cls.tree / "usr/bin/sslconn", *ssl)
+        cc("helper.c", HELPER, lib / "libhelper.so.1", "-shared", "-fPIC", "-Wl,-soname,libhelper.so.1", "-ldl")
+        cc("wrap.c", QUIC_WRAP, cls.tree / "usr/bin/quicwrap", "-L" + str(lib), "-l:libhelper.so.1")
+        cc("shim.c", QUIC_SHIM, lib / "libshim.so.1", "-shared", "-fPIC", "-Wl,-soname,libshim.so.1", "-ldl")
+        cc("spoof.c", SPOOF_SSL, opt / "libssl.so.3", "-shared", "-fPIC", "-Wl,-soname,libssl.so.3")
         cls.got = sweep.run_tree(str(cls.tree))
 
     @classmethod
@@ -1779,12 +1851,49 @@ class QuicImportTest(unittest.TestCase):
 
     def test_importers_and_lookups_counted_definers_not(self):
         got = self.got["tree"]
-        self.assertEqual(got["quic"], {"/usr/bin/openssl": ["OSSL_QUIC_client_method"],
+        self.assertEqual(got["quic"], {"/opt/x/libssl.so.3": ["SSL_new_listener"],
+                                       "/usr/bin/openssl": ["OSSL_QUIC_client_method"],
                                        "/usr/bin/quicd": ["OSSL_QUIC_server_method", "SSL_new_listener"],
+                                       "/usr/bin/quicheld": ["OSSL_QUIC_server_method"],
                                        "/usr/bin/quiclookup": ["OSSL_QUIC_client_method"],
                                        "/usr/bin/quictail": ["SSL_new_listener"],
-                                       "/usr/bin/thread": ["OSSL_QUIC_client_thread_method"]})
+                                       "/usr/bin/quicwrap": ["OSSL_QUIC_client_method"],
+                                       "/usr/bin/thread": ["OSSL_QUIC_client_thread_method"],
+                                       LIB + "/liboldssl.so.1": ["OSSL_QUIC_client_thread_method"],
+                                       LIB + "/libshim.so.1": ["OSSL_QUIC_client_method"]})
         self.assertEqual(got["unread"], [])
+
+    def test_wrapper_holder_and_rtld_next_shim_counted(self):
+        # #6673: Security 7157885119 item 1 (a holder importing no dlsym) and L3 7157966663 item 4 (a
+        # definer that is not libssl).
+        got = self.got["tree"]["quic"]
+        self.assertEqual(got.get("/usr/bin/quicwrap"), ["OSSL_QUIC_client_method"])
+        self.assertEqual(got.get(LIB + "/libshim.so.1"), ["OSSL_QUIC_client_method"])
+        errs = sweep.openssl_refusals({"tree": {"quic": got}}, {"quic": ["/usr/bin/openssl", "/usr/bin/quic[dlt]*", "/usr/bin/thread",
+                                                          "/opt/*", LIB + "/liboldssl*"]})
+        self.assertEqual([e.split(": ", 2)[1].split()[0] for e in errs],
+                         ["/usr/bin/quicheld", "/usr/bin/quicwrap", LIB + "/libshim.so.1"])
+
+    def test_definer_exempt_only_by_soname_at_its_path(self):
+        # #6673: libssl.so.3 for [quic] and libcrypto.so.3 for [dgram], each by SONAME at the path Debian
+        # installs it, in the main tree or a guest root; nothing else is exempt.
+        quic = b"\0OSSL_QUIC_client_method\0BIO_new_dgram\0"
+        both = {"quic": ["OSSL_QUIC_client_method"], "dgram": ["BIO_new_dgram"]}
+        for shown, soname, want in ((LIB + "/libssl.so.3", "libssl.so.3", {"dgram": ["BIO_new_dgram"]}),
+                                    (LIB + "/libcrypto.so.3", "libcrypto.so.3", {"quic": ["OSSL_QUIC_client_method"]}),
+                                    ("/usr/lib/agentos/images/g" + LIB + "/libssl.so.3", "libssl.so.3",
+                                     {"dgram": ["BIO_new_dgram"]}),
+                                    (LIB + "/libssl.so.3", None, both),
+                                    (LIB + "/libssl.so.3", "libcrypto.so.3", both),
+                                    (LIB + "/libcrypto.so.3", "libssl.so.3", both),
+                                    ("/opt/x/libssl.so.3", "libssl.so.3", both),
+                                    (LIB + "/libssl.so.3.bak", "libssl.so.3", both),
+                                    ("/usr/bin/openssl", None, both)):
+            with self.subTest(shown=shown, soname=soname):
+                self.assertEqual(sweep.openssl_uses(quic, shown, soname), want)
+        self.assertEqual(sweep.openssl_uses(b"\0OSSL_QUIC_client_methodx\0TLS_method\0", "/a", None), {})
+        self.assertNotIn(LIB + "/libssl.so.3", self.got["tree"]["quic"])
+        self.assertNotIn(LIB + "/libcrypto.so.3", self.got["tree"]["dgram"])
 
     def test_datagram_bio_makers_counted_libcrypto_not(self):
         # L3 7157966663: -88822 is reached through any datagram BIO, QUIC or not.
@@ -1793,13 +1902,14 @@ class QuicImportTest(unittest.TestCase):
                                                      "/usr/bin/dgramlook": ["BIO_s_dgram_pair"],
                                                      "/usr/bin/openssl": ["BIO_new_dgram"],
                                                      "/usr/bin/sslconn": ["BIO_new_ssl_connect"],
-                                                     "/usr/lib/libssl.so.3": ["BIO_s_connect", "BIO_s_datagram"]})
-        listed = {"quic": ["/usr/bin/openssl", "/usr/bin/quic*", "/usr/bin/thread"],
-                  "dgram": ["/usr/bin/openssl", "/usr/lib/libssl.so.3"]}
+                                                     LIB + "/libssl.so.3": ["BIO_new_ssl_connect", "BIO_s_connect",
+                                                                            "BIO_s_datagram"]})
+        listed = {"quic": ["/usr/bin/openssl", "/usr/bin/quic*", "/usr/bin/thread", "/opt/*", LIB + "/lib*"],
+                  "dgram": ["/usr/bin/openssl", LIB + "/libssl.so.3"]}
         errs = sweep.openssl_refusals(self.got, listed)
         self.assertEqual([e.split(": ", 2)[1].split()[0] for e in errs],
                          ["/usr/bin/connd", "/usr/bin/dgramd", "/usr/bin/dgramlook", "/usr/bin/sslconn"])
-        self.assertEqual(errs[1], "tree: /usr/bin/dgramd imports or looks up OpenSSL's datagram or connect BIO "
+        self.assertEqual(errs[1], "tree: /usr/bin/dgramd holds the name of OpenSSL's datagram or connect BIO "
                          "constructors (BIO_new_dgram) and is not in import_sweep.allow [dgram]; the DEBIAN-CVE-2026-88822 "
                          "records rest on no other file doing so: review what it does with them, update those "
                          "records, then add the entry: /usr/bin/dgramd")
@@ -1807,17 +1917,19 @@ class QuicImportTest(unittest.TestCase):
                          [])
 
     def test_only_listed_files_pass_and_unused_entries_fail(self):
-        listed = ["/usr/bin/openssl", "/usr/bin/quic*", "/usr/bin/thread"]
+        listed = ["/usr/bin/openssl", "/usr/bin/quic*", "/usr/bin/thread", "/opt/*", LIB + "/lib*"]
         quic = {"tree": {"quic": self.got["tree"]["quic"]}}
         self.assertEqual(sweep.openssl_refusals(quic, {"quic": listed}), [])
         errs = sweep.openssl_refusals(quic, {"quic": ["/usr/bin/openssl", "/usr/bin/gone"]})
         self.assertEqual([e.split(": ", 2)[1].split()[0] for e in errs[:-1]],
-                         ["/usr/bin/quicd", "/usr/bin/quiclookup", "/usr/bin/quictail", "/usr/bin/thread"])
-        self.assertEqual(errs[0], "tree: /usr/bin/quicd imports or looks up OpenSSL's QUIC entry points "
+                         ["/opt/x/libssl.so.3", "/usr/bin/quicd", "/usr/bin/quicheld", "/usr/bin/quiclookup",
+                          "/usr/bin/quictail", "/usr/bin/quicwrap", "/usr/bin/thread", LIB + "/liboldssl.so.1",
+                          LIB + "/libshim.so.1"])
+        self.assertEqual(errs[1], "tree: /usr/bin/quicd holds the name of OpenSSL's QUIC entry points "
                          "(OSSL_QUIC_server_method SSL_new_listener) and is not in import_sweep.allow [quic]; the "
                          "openssl QUIC records (%s) rest on no other file doing so: review what it does with them, "
                          "update those records, then add the entry: /usr/bin/quicd" % sweep.QUIC_RECORDS)
-        unused = ("import_sweep.allow: [quic] %s matches no file importing or looking up OpenSSL's QUIC entry points; "
+        unused = ("import_sweep.allow: [quic] %s matches no file holding the name of OpenSSL's QUIC entry points; "
                   "each entry is also the control that this scan still reads them, so remove it only once that file "
                   "has left the image or stopped using them, and otherwise treat the scan as broken")
         self.assertEqual(errs[-1], unused % "/usr/bin/gone")
@@ -1830,22 +1942,22 @@ class QuicImportTest(unittest.TestCase):
                   "initrd:main": {"quic": {"/usr/bin/x": ["SSL_new_listener"]}}}
         errs = sweep.openssl_refusals(places, {"quic": ["/usr/bin/openssl"]})
         self.assertEqual(len(errs), 1)
-        self.assertTrue(errs[0].startswith("initrd:main: /usr/bin/x imports or looks up"), errs)
+        self.assertTrue(errs[0].startswith("initrd:main: /usr/bin/x holds the name of"), errs)
 
-    def test_objdump_failure_on_a_holder_is_unread(self):
+    def test_a_holder_objdump_fails_on_is_counted_and_unread(self):
+        # #6673: the holder count reads bytes only; read_elf still marks the file unread.
         with tempfile.TemporaryDirectory() as d:
             bad = pathlib.Path(d) / "bad"
             bad.write_bytes(b"\x7fELF" + b"\xff" * 60 + b"\0OSSL_QUIC_client_method\0")
-            self.assertEqual(sweep.openssl_uses(bad)[1], False)
-            plain = pathlib.Path(d) / "plain"
-            plain.write_bytes(b"\x7fELF" + b"\xff" * 60)
-            self.assertEqual(sweep.openssl_uses(plain), ({}, True))
+            got = sweep.sweep({"/usr/bin/bad": str(bad)})
+            self.assertEqual(got["quic"], {"/usr/bin/bad": ["OSSL_QUIC_client_method"]})
+            self.assertEqual(got["unread"], ["/usr/bin/bad"])
 
     def test_summary_and_exit(self):
         lines = sweep.summary(self.got)
-        self.assertIn("tree quic: 5 files import or look up OpenSSL's QUIC entry points", lines)
+        self.assertIn("tree quic: 10 files hold the name of OpenSSL's QUIC entry points", lines)
         self.assertIn("  quic /usr/bin/quicd: OSSL_QUIC_server_method SSL_new_listener", lines)
-        self.assertIn("tree dgram: 6 files import or look up OpenSSL's datagram or connect BIO constructors", lines)
+        self.assertIn("tree dgram: 6 files hold the name of OpenSSL's datagram or connect BIO constructors", lines)
         base = dict(imports={"/usr/bin/bash": ["regcomp"]}, via={}, scanned=3, cipher={"/l": {"EVP_CIPHER_fetch": 1}},
                     sha256={"/l": "0f" * 32, "/usr/bin/bash": D, "/usr/sbin/ldconfig": D},
                     carries={"/usr/sbin/ldconfig": ["glob"]},
@@ -1889,9 +2001,10 @@ class QuicAllowTest(unittest.TestCase):
                 self.assertIn(want, str(cm.exception))
 
     def test_shipped_entries(self):
-        self.assertEqual(sweep.read_allow(sweep.ALLOW)[5], {"quic": ["/usr/bin/openssl"],
+        node = "/usr/lib/agentos/images/openclaw/usr/local/bin/node"  # #6673: its static OpenSSL holds the names
+        self.assertEqual(sweep.read_allow(sweep.ALLOW)[5], {"quic": ["/usr/bin/openssl", node],
                                                             "dgram": ["/usr/bin/openssl",
-                                                                      "/usr/lib/x86_64-linux-gnu/libssl.so.3"]})
+                                                                      "/usr/lib/x86_64-linux-gnu/libssl.so.3", node]})
 
     def test_quic_records_cite_the_sweep(self):
         """Every openssl record of the image or its initrd whose advisory is in OpenSSL's QUIC stack names this
@@ -2028,3 +2141,99 @@ class ExpatWideTest(unittest.TestCase):
             built(USES_EXPAT, t / "usr/bin/x", "-L" + str(lib), "-lx")
             got = sweep.run_tree(str(t))["tree"]
         self.assertEqual(got["expatw"], {"/usr/bin/x": ["/usr/lib/libexpatw.so.1"]})
+
+
+# #6759: stand-ins for libeconf0 and for libpam0g and libpam-modules as Debian builds them (no libeconf), and
+# for a pam built with USE_ECONF, whose libpam (pam_modutil_search_key) and pam_env.so link libeconf.
+ECONF_LIB = "int econf_readConfig(void) { return 1; }\n"
+USES_ECONF = "int econf_readConfig(void);\nint pam_f(void) { return econf_readConfig(); }\n"
+DLOPENS_ECONF = ('#include <dlfcn.h>\nint main(void) { return dlopen("libeconf.so.0", RTLD_NOW) != 0; }\n')
+
+
+@NEEDS_CC
+class EconfTest(unittest.TestCase):
+    """VULN-debian-pam-libeconf (#6759): the DEBIAN-CVE-2026-137898 record accepts pam on the grounds that
+    Debian builds it without libeconf, so pam_econf_readconfig() and pam_modutil_search_key's econf path are
+    not compiled in; the sweep reads that from the tree. A file whose NEEDED closure holds libeconf, or that
+    names it in a string (dlopen), fails --summary; Debian's pam linking no libeconf passes, and libeconf
+    installed but unused passes too."""
+
+    WHY = ("loads libeconf (%s), which a pam built with USE_ECONF reads config through and which "
+           "DEBIAN-CVE-2026-137898 (#6757) accepts as not compiled in; drop that user or the library, or read "
+           "its reach and amend the record")
+    LIBPAM = "/usr/lib/x86_64-linux-gnu/libpam.so.0.85.1"
+    E = "/usr/lib/x86_64-linux-gnu/libeconf.so.0.4.1"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = cls.t = pathlib.Path(cls.tmp.name)
+        lib = t / "usr/lib/x86_64-linux-gnu"
+        (lib / "security").mkdir(parents=True)
+        (t / "usr/bin").mkdir()
+        built(ECONF_LIB, lib / "libeconf.so.0.4.1", "-shared", "-fPIC", "-Wl,-soname,libeconf.so.0")
+        os.symlink("libeconf.so.0.4.1", lib / "libeconf.so.0")
+        built("int pam_f(void) { return 0; }\n", lib / "libpam.so.0.85.1", "-shared", "-fPIC",
+              "-Wl,-soname,libpam.so.0")
+        os.symlink("libpam.so.0.85.1", lib / "libpam.so.0")
+        built("int pam_f(void);\nint g(void) { return pam_f(); }\n", lib / "security/pam_env.so", "-shared",
+              "-fPIC", "-L" + str(lib), "-l:libpam.so.0")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def errs(self, got):
+        return [e for e in sweep.problems({"tree": got}) if "libeconf" in e]
+
+    def test_debian_pam_without_libeconf_passes(self):
+        got = sweep.run_tree(str(self.t))["tree"]
+        self.assertEqual(got["econf"], {})
+        self.assertEqual(self.errs(got), [])
+        self.assertFalse([line for line in sweep.summary({"tree": got}) if "econf" in line])
+
+    def test_a_libeconf_user_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d) / "t"
+            shutil.copytree(self.t, t, symlinks=True)
+            lib = t / "usr/lib/x86_64-linux-gnu"
+            # libpam rebuilt with USE_ECONF: pam_env.so reaches libeconf through it, and a dlopen by name.
+            (lib / "libpam.so.0.85.1").unlink()
+            built(USES_ECONF, lib / "libpam.so.0.85.1", "-shared", "-fPIC", "-Wl,-soname,libpam.so.0",
+                  "-L" + str(lib), "-l:libeconf.so.0")
+            built(DLOPENS_ECONF, t / "usr/bin/opener", "-ldl")
+            got = sweep.run_tree(str(t))["tree"]
+        want = {self.LIBPAM: [self.E, "libeconf.so.0"],
+                "/usr/lib/x86_64-linux-gnu/security/pam_env.so": [self.E, "libeconf.so.0"],
+                "/usr/bin/opener": ["libeconf.so.0"]}
+        self.assertEqual(got["econf"], want)
+        self.assertEqual(self.errs(got), ["tree: %s %s" % (p, self.WHY % " ".join(w)) for p, w in sorted(want.items())])
+        self.assertIn("  econf /usr/bin/opener: libeconf.so.0", sweep.summary({"tree": got}))
+
+    def test_an_initrd_user_fails(self):
+        got = {"initrd:/boot/initrd.img": {"scanned": 1, "econf": {"/usr/lib/security/pam_env.so": ["libeconf.so.0"]}}}
+        self.assertIn("initrd:/boot/initrd.img: /usr/lib/security/pam_env.so " + self.WHY % "libeconf.so.0",
+                      sweep.problems(got))
+
+    def test_a_library_is_read_by_soname(self):
+        # pam_env.so's NEEDED libfoo.so now names a file that is libeconf, told apart only by its SONAME.
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d)
+            lib = t / "usr/lib"
+            lib.mkdir(parents=True)
+            built(ECONF_LIB, lib / "libfoo.so", "-shared", "-fPIC")
+            built(USES_ECONF, lib / "pam_env.so", "-shared", "-fPIC", "-L" + str(lib), "-lfoo")
+            (lib / "libfoo.so").unlink()
+            built(ECONF_LIB, lib / "libfoo-real.so", "-shared", "-fPIC", "-Wl,-soname,libeconf.so.0")
+            os.symlink("libfoo-real.so", lib / "libfoo.so")
+            got = sweep.run_tree(str(t))["tree"]
+        self.assertEqual(got["econf"], {"/usr/lib/pam_env.so": ["/usr/lib/libfoo-real.so"]})
+
+    def test_the_pam_record_cites_the_check(self):
+        doc = __import__("json").loads((ROOT / "assurance/vulncheck.json").read_text())
+        recs = {r["where"]: r["why"] for r in doc["accepted"] if r["id"] == "DEBIAN-CVE-2026-137898"}
+        self.assertEqual(set(recs), {"image", "image/initrd"})
+        for why in recs.values():
+            self.assertIn("image/import_sweep.py", why)
+            self.assertIn("#6759", why)
+        self.assertIn("pam_modutil_search_key", recs["image"])
