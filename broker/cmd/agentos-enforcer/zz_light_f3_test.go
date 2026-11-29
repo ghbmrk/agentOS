@@ -2,10 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -313,5 +318,300 @@ func TestSlowBulbDoesNotHoldStage(t *testing.T) {
 			light.open()
 			<-done
 		})
+	}
+}
+
+// failJournal is a memJournal whose appends fail while fail is set.
+type failJournal struct {
+	memJournal
+	fail atomic.Bool
+}
+
+func (j *failJournal) Append(b []byte) error {
+	if j.fail.Load() {
+		return errors.New("disk: no space left")
+	}
+	return j.memJournal.Append(b)
+}
+
+// logBook is a daemon log for the unit tests.
+type logBook struct {
+	mu  sync.Mutex
+	got []string
+}
+
+func (l *logBook) logf(s string) { l.mu.Lock(); l.got = append(l.got, s); l.mu.Unlock() }
+
+func (l *logBook) has(prefix string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.ContainsFunc(l.got, func(s string) bool { return strings.HasPrefix(s, prefix) })
+}
+
+// faultStore is a fileStore whose Save fails while fail is set.
+func faultStore(t *testing.T, name, record string, fail *atomic.Bool) fileStore {
+	t.Helper()
+	s := fileStore{path: filepath.Join(t.TempDir(), name)}
+	if err := s.Save([]byte(record)); err != nil {
+		t.Fatal(err)
+	}
+	s.fault = func(string) error {
+		if fail.Load() {
+			return errors.New("disk: no space left")
+		}
+		return nil
+	}
+	return s
+}
+
+// TestLateCoverSealed (KRN-12 Response, #6015 item 2): a lift that races
+// a trip's Raise covers the late alert and seals it, even when its close
+// is refused (logged, retried). A trip after that, whose own cut write is
+// refused, opens a new alert rather than counting on the covered one, so
+// a restart cuts the box again for it instead of closing it with the old
+// cover. Catches a late cover that is not sealed, and a dropped log line.
+func TestLateCoverSealed(t *testing.T) {
+	for _, b := range []struct {
+		name, file, record, device string
+		open                       func(fileStore, *alert.Alerts, func(string)) (trip func(n uint32), lift func() error, cut func() bool)
+	}{
+		{"core", fileCut, `{"tripped":false}`, coreDevice, func(s fileStore, a *alert.Alerts, logf func(string)) (func(uint32), func() error, func() bool) {
+			c, err := openCut(s, a, logf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func(uint32) { c.Trip("test trip") }, c.Resume, func() bool { return c.Stage() == channel.Tripped }
+		}},
+		{"edge", fileEdgeCut, `{"cut":false}`, edgeDevice, func(s fileStore, a *alert.Alerts, logf func(string)) (func(uint32), func() error, func() bool) {
+			c, err := openEdgeCut(s, a, logf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			day := uint32(3)
+			return func(n uint32) { c.Trip(n, "test trip") }, func() error { return c.Lift(day, false) }, func() bool { cut, _ := c.Cut(); return cut }
+		}},
+	} {
+		t.Run(b.name, func(t *testing.T) {
+			var storeFail atomic.Bool
+			store := faultStore(t, b.file, b.record, &storeFail)
+			j, light, log := &failJournal{}, &fakeLight{}, &logBook{}
+			var hook func()
+			a := racingAlerts(t, j, light, &hook)
+			trip, lift, cut := b.open(store, a, log.logf)
+			var lifted error
+			hook = func() { lifted = lift(); j.fail.Store(true) }
+			trip(3)
+			if hook != nil || lifted != nil || cut() {
+				t.Fatalf("the lift did not run in the gap: %v", lifted)
+			}
+			want := map[string]string{coreDevice: "cut: the core is not cut but its alerts did not close", edgeDevice: "edge cut: the edge is not cut but its alerts did not close"}[b.device]
+			if !log.has(want) {
+				t.Fatalf("the refused close of the late cover was not logged: %q", log.got)
+			}
+			j.fail.Store(false)
+			storeFail.Store(true)
+			trip(4) // its cut write is refused
+			storeFail.Store(false)
+			a2 := racingAlerts(t, j, light, &hook)
+			_, _, cut2 := b.open(store, a2, log.logf)
+			if !cut2() || !a2.Uncovered(b.device) {
+				t.Fatalf("the trip after the late cover closed at the restart: cut %v", cut2())
+			}
+		})
+	}
+}
+
+// TestLateCoverSaveRetried (KRN-12 Response, #6015 item 2): a late
+// cover whose record write is refused is logged and left unsaved, and
+// Persist writes it, so a restart finds the cover. Catches a dropped log
+// line and a cover kept only in memory.
+func TestLateCoverSaveRetried(t *testing.T) {
+	for _, b := range []struct{ name, file, record, want string }{
+		{"core", fileCut, `{"tripped":false}`, "cut: a late trip's cover not saved, retried each tick"},
+		{"edge", fileEdgeCut, `{"cut":false}`, "edge cut: a late trip's cover not saved, retried each tick"},
+	} {
+		t.Run(b.name, func(t *testing.T) {
+			var storeFail atomic.Bool
+			store := faultStore(t, b.file, b.record, &storeFail)
+			log := &logBook{}
+			var hook func()
+			a := racingAlerts(t, &memJournal{}, &fakeLight{}, &hook)
+			var persist func() error
+			if b.name == "core" {
+				c, err := openCut(store, a, log.logf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hook = func() { _ = c.Resume(); storeFail.Store(true) }
+				c.Trip("test trip")
+				persist = c.Persist
+			} else {
+				c, err := openEdgeCut(store, a, log.logf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hook = func() { _ = c.Lift(3, false); storeFail.Store(true) }
+				c.Trip(3, "test trip")
+				persist = c.Persist
+			}
+			if !log.has(b.want) {
+				t.Fatalf("the refused cover save was not logged: %q", log.got)
+			}
+			var st struct{ Covers []uint64 }
+			raw, _ := store.Load()
+			if json.Unmarshal(raw, &st) != nil || len(st.Covers) != 0 {
+				t.Fatalf("the refused save landed: %s", raw)
+			}
+			storeFail.Store(false)
+			if err := persist(); err != nil {
+				t.Fatal(err)
+			}
+			raw, _ = store.Load()
+			if json.Unmarshal(raw, &st) != nil || len(st.Covers) != 1 {
+				t.Fatalf("Persist did not save the late cover: %s", raw)
+			}
+		})
+	}
+}
+
+// TestBulbShownAfterUnlock (KRN-12 Response, #6015 item 3): the closes
+// the cuts run under their lock show nothing, so each path that closes
+// shows the bulb after it: start-up on an open record whose lift's close
+// was owed, and Persist's retry. The bulb, not only the alert log, goes
+// off. Catches a path that closes and leaves the bulb red.
+func TestBulbShownAfterUnlock(t *testing.T) {
+	for _, b := range []struct{ name, file, device string }{
+		{"core", fileCut, coreDevice},
+		{"edge", fileEdgeCut, edgeDevice},
+	} {
+		t.Run(b.name+" start-up", func(t *testing.T) {
+			j, light, log := &memJournal{}, &fakeLight{}, &logBook{}
+			var hook func()
+			a := racingAlerts(t, j, light, &hook)
+			if _, err := a.Raise(alert.Trip, b.device); err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(map[string][]uint64{"covers": a.Cover(b.device)})
+			var never atomic.Bool
+			store := faultStore(t, b.file, string(raw), &never)
+			a2 := racingAlerts(t, j, light, &hook)
+			if light.c != alert.Red {
+				t.Fatal("the restart's bulb did not start red")
+			}
+			var err error
+			if b.device == coreDevice {
+				_, err = openCut(store, a2, log.logf)
+			} else {
+				_, err = openEdgeCut(store, a2, log.logf)
+			}
+			if err != nil || light.c != alert.Off || a2.Status().Colour != alert.Off {
+				t.Fatalf("start-up closed the owed lift: %v, bulb %v, log %v", err, light.c, a2.Status().Colour)
+			}
+		})
+		t.Run(b.name+" persist", func(t *testing.T) {
+			var never atomic.Bool
+			record := `{"tripped":false}`
+			if b.device == edgeDevice {
+				record = `{"cut":false}`
+			}
+			store := faultStore(t, b.file, record, &never)
+			j, light, log := &failJournal{}, &fakeLight{}, &logBook{}
+			var hook func()
+			a := racingAlerts(t, j, light, &hook)
+			var trip func()
+			var lift, persist func() error
+			if b.device == coreDevice {
+				c, err := openCut(store, a, log.logf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				trip, lift, persist = func() { c.Trip("test trip") }, c.Resume, c.Persist
+			} else {
+				c, err := openEdgeCut(store, a, log.logf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				trip, lift, persist = func() { c.Trip(3, "test trip") }, func() error { return c.Lift(3, false) }, c.Persist
+			}
+			trip()
+			j.fail.Store(true)
+			if err := lift(); err == nil || light.c != alert.Red {
+				t.Fatalf("a refused close: %v, bulb %v", err, light.c)
+			}
+			j.fail.Store(false)
+			if err := persist(); err != nil || light.c != alert.Off {
+				t.Fatalf("Persist's retry: %v, bulb %v", err, light.c)
+			}
+		})
+	}
+}
+
+// TestStartUpRepairLogged (KRN-12 Response, #6015 items 1 and 2): each
+// start-up repair is logged and lands on disk. A cut record whose trip is
+// raised again while the journal still refuses logs the refusal; a trip
+// cut again at start-up is logged, saved to the record, and, when that
+// write is refused, logged and retried on the tick. Catches a dropped log
+// line, and a cut again that lives only in memory.
+func TestStartUpRepairLogged(t *testing.T) {
+	fail := failAlertSync(t)
+	x, _ := enrolled(t, true)
+	prefix := map[string]string{coreDevice: "cut: ", edgeDevice: "edge cut: "}
+	recut := map[string]string{coreDevice: "cut: a trip of the core was open with no cut saved", edgeDevice: "edge cut: a trip of the edge was open with no cut saved"}
+	refused := map[string]string{coreDevice: "cut: trip not saved, retried each tick", edgeDevice: "edge cut: trip not saved, retried each tick"}
+	cutOnDisk := func(file string) bool {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(x.dir, file))
+		var st struct{ Tripped, Cut bool }
+		if err != nil || json.Unmarshal(raw, &st) != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		return st.Tripped || st.Cut
+	}
+	for _, b := range liftBoxes(x) {
+		// A cut record, the journal refusing at the restart too.
+		raise := fmt.Sprintf("%s%v alert for %s: ", prefix[b.device], alert.Trip, b.device)
+		fail.Store(true)
+		b.trip()
+		x.d.Close()
+		before := x.logs(raise)
+		x.start()
+		if x.logs(raise) <= before {
+			t.Fatalf("%s: the refused re-raise was not logged", b.name)
+		}
+		fail.Store(false)
+		if err := b.lift(); err != nil {
+			t.Fatal(err)
+		}
+
+		// A trip whose cut write was refused: cut again and saved.
+		x.fail(b.file, true)
+		b.trip()
+		x.d.Close()
+		x.fail(b.file, false)
+		x.start()
+		if x.logs(recut[b.device]) == 0 || !cutOnDisk(b.file) {
+			t.Fatalf("%s: the start-up cut: logged %d, on disk %v", b.name, x.logs(recut[b.device]), cutOnDisk(b.file))
+		}
+		if err := b.lift(); err != nil {
+			t.Fatal(err)
+		}
+
+		// The same with that save refused: logged, then saved on a tick.
+		x.fail(b.file, true)
+		b.trip()
+		x.d.Close()
+		before = x.logs(refused[b.device])
+		x.start()
+		if x.logs(refused[b.device]) <= before || !boxCut(x, b.device) || cutOnDisk(b.file) {
+			t.Fatalf("%s: the refused start-up cut: logged %v, cut %v", b.name, x.logs(refused[b.device]) > before, boxCut(x, b.device))
+		}
+		x.fail(b.file, false)
+		x.advance(time.Second)
+		if !cutOnDisk(b.file) {
+			t.Fatalf("%s: the tick did not save the start-up cut", b.name)
+		}
+		if err := b.lift(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

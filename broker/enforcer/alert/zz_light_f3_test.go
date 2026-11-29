@@ -93,3 +93,19 @@ func TestUncoveredSkipsSealed(t *testing.T) {
 		t.Fatalf("a trip after the reseal not seen: %v", err)
 	}
 }
+
+// TestCloseCoveredNoPause (KRN-12 Response, #6015 item 3): a core close
+// with no paused-channel alert open returns nil and closes the covered
+// trips. Catches a missing-alert path that errs or skips the trips.
+func TestCloseCoveredNoPause(t *testing.T) {
+	r := newRig(t, &journal{})
+	if _, err := r.a.Raise(Trip, "core"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.CloseCovered("core", r.a.Cover("core"), true); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.a.Status(); len(s.Open) != 0 {
+		t.Fatalf("left open: %+v", s.Open)
+	}
+}

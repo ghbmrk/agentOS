@@ -23,7 +23,8 @@ Board section: Devices, hardware and image (SPEC §13-14). Work item #6015 (pare
 - KRN-12: `agentos-enforcer::TestUncoveredTripCutsAgainAtRestart`. A trip whose cut write is refused, then a restart: the box is cut, the trip open and the light red, and the owner's resume or lift turns it off. Catches item 3 of the problem.
 - KRN-12: `agentos-enforcer::TestResumeRacingTripRaise`. A `Resume` (or edge `Lift`) run between the trip's stage and its `Raise` leaves the box open, no trip open and the light off, and a restart keeps it so. Catches item 2.
 - KRN-12: `agentos-enforcer::TestSlowBulbDoesNotHoldStage`. With `Light.Show` blocked, a `Resume` or `Lift` in flight does not delay `Stage()` or `Cut()`. Catches item 4.
-- KRN-12: `alert::TestCloseCoveredShowsNoLight` and `alert::TestUncoveredSkipsSealed`.
+- KRN-12: `alert::TestCloseCoveredShowsNoLight` and `alert::TestUncoveredSkipsSealed`, `alert::TestCloseCoveredNoPause`.
+- Mutgate kills (KRN-12): `agentos-enforcer::TestLateCoverSealed`, `agentos-enforcer::TestLateCoverSaveRetried`, `agentos-enforcer::TestBulbShownAfterUnlock`, `agentos-enforcer::TestStartUpRepairLogged`.
 
 **Guard files:** none.
 
