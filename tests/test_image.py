@@ -8451,6 +8451,10 @@ class MkosiRunBoundTest(unittest.TestCase):
         r, calls, _ = self.local_build("stage", "st2", snapshot=self.SECURITY, d=d)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("this host built (/var/lib/agentos-build-host), so it cannot stage", r.stderr)
+        # #6568 (UX item 2 on #6440): the refusal says the host now holds this half's mark too, and where the
+        # route back is.
+        self.assertIn("This host is now marked as staged too (/var/lib/agentos-stage-host); image/README.md says "
+                      "when that mark may be removed", r.stderr)
         self.assertEqual(self.runs(calls), [])
         self.assertFalse((d / "st2").exists())
         # Each half writes its own mark before it reads the other's, so two run at once both refuse: the
@@ -8458,6 +8462,7 @@ class MkosiRunBoundTest(unittest.TestCase):
         self.assertTrue((d / "agentos-stage-host").exists())
         r, calls, _ = self.build(str(tar), "img2", snapshot=self.SECURITY, d=d)
         self.assertIn("this host staged", r.stderr)
+        self.assertIn("This host is now marked as built too (/var/lib/agentos-build-host)", r.stderr)
         self.assertEqual(self.runs(calls), [])
         # #6417 item 3 (B1 of L3 and Security on #6440): what the build reads after its checks lives only in W,
         # a root-only directory mktemp makes in /var/lib, never under DIR or any path a non-root process can
@@ -8477,9 +8482,21 @@ class MkosiRunBoundTest(unittest.TestCase):
         # No log exists before mkosi, so none is named (UX on #6440): the exit line says what W holds and how to remove it.
         self.assertFalse((pathlib.Path(w) / "build.log").exists())
         self.assertNotIn("build log", r.stderr)
-        self.assertIn("stopped before mkosi, so it wrote no log; %s (root-only) holds the copied commit and tar; "
+        self.assertIn("stopped before mkosi, so it wrote no log; %s (root-only) holds what the build copied; "
                       "once read: sudo rm -rf %s" % (w, w), r.stderr)
         self.assertEqual(list((d / "img").iterdir()), [])
+        # #6568 (UX delta on #6440): an exit before the tar is copied (here its install, of a TAR that is not a
+        # file) names no tar W does not hold.
+        shutil.rmtree(d / "img")
+        tar.unlink()
+        tar.mkdir()
+        r, calls, _ = self.build(str(tar), "img", snapshot=self.SECURITY, d=d, sha="0" * 64)
+        self.assertNotEqual(r.returncode, 0)
+        w = self.root_dir(calls) or next(c[-1] for c in calls if c[:2] == ["install", "-m"]).rsplit("/stage-in/", 1)[0]
+        self.assertFalse((pathlib.Path(w) / "stage-in/stage.tar").exists())
+        self.assertIn("stopped before mkosi, so it wrote no log; %s (root-only) holds what the build copied; "
+                      "once read: sudo rm -rf %s" % (w, w), r.stderr)
+        self.assertEqual(self.runs(calls), [])
         d, tar, _ = self.staged(snapshot=self.SECURITY)
         r, calls, _ = self.build(str(tar), "img", snapshot=self.SECURITY, d=d)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -8495,7 +8512,14 @@ class MkosiRunBoundTest(unittest.TestCase):
         # #6417, B2 of Security on #6440: the build's copy of the commit is the commit's tree, whatever the
         # caller's .git/info/attributes, core.attributesFile or tar.* settings say (export-ignore drops a
         # file from git archive, export-subst rewrites one): root checks the tree out from objects index-pack
-        # checked, with env -i and no config but its repository's own, and refuses a copy that differs.
+        # checked, with env -i and no config but its repository's own, into an empty W/src. #6568 (Potency on
+        # #6440): no check follows the checkout, and no document claims more than "checked out from verified
+        # objects".
+        for rel in ("image/README.md", "image/ASSUMPTIONS.md", "image/local-build.sh"):
+            text = (ROOT / rel).read_text()
+            self.assertNotIn("exactly the commit's tree", text, rel)
+            self.assertNotIn("diff-files", text, rel)
+            self.assertNotIn("checks each against its id", text, rel)
         d, tar, _ = self.staged(snapshot=self.SECURITY)
         repo = d / "repo"
         (repo / ".git/info").mkdir(exist_ok=True)
