@@ -396,6 +396,13 @@ __asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  jm
 __asm__(".text\n.globl fix_lookup\n.type fix_lookup,@function\nfix_lookup:\n  addr32 call dlsym@PLT\n  ret\n"
  ".size fix_lookup,.-fix_lookup\n");
 """, "fix_lookup"),
+    # Combined on c0d0dade: a fixed name that is a lookup function, handed to another export.
+    "a fixed name \"dlsym\" from a getter": (r"""
+#include <dlfcn.h>
+typedef void *(*sym_fn)(void *, const char *);
+__attribute__((noinline)) sym_fn fix_sym(void) { return (sym_fn)dlsym(RTLD_DEFAULT, "dlsym"); }
+void *fix_lookup(void *h, const char *n) { return fix_sym()(h, n); }
+""", "fix_sym: the fixed name is a lookup function"),
     "the lazy resolver's GOT slots": (r"""
 #include <dlfcn.h>
 void *fix_open(void *h) { return dlsym(h, "fix_init"); }
@@ -455,6 +462,8 @@ __asm__(".text\n.byte 0x48,0xb8\n.type fix_open,@function\nfix_open:\n  lea .Ls(
                                                      "  call *%rax\n  jmp dlsym@PLT", False),
             "a lone REX word between (9afe81fc)": ("lea .Ls(%rip),%rsi\n  .byte 0x48,0x66\n  mov %edx,%eax\n  jmp dlsym@PLT",
                                                    False),
+            "a zeroing xor between": ("lea .Ls(%rip),%rsi\n  xor %edi,%edi\n  jmp dlsym@PLT", True),
+            "a mixed xor between": ("lea .Ls(%rip),%rsi\n  xor %edx,%edi\n  jmp dlsym@PLT", False),
             "a register mov between": ("lea .Ls(%rip),%rsi\n  mov %r15,%rdi\n  nop\n  jmp dlsym@PLT", True),
             "a memory mov between": ("lea .Ls(%rip),%rsi\n  mov (%rdx),%rdi\n  jmp dlsym@PLT", False),
             "any other instruction between": ("lea .Ls(%rip),%rsi\n  add $1,%rdi\n  jmp dlsym@PLT", False),
@@ -493,6 +502,9 @@ class UpdateTest(unittest.TestCase):
 
 
 class ParseTest(unittest.TestCase):
+    def test_every_lookup_name_is_read_as_open(self):
+        self.assertTrue(set(sweep.LOOKUP_FUNCS) | {"dlsym", "dlvsym", "dlopen"} <= wr.LOOKUP_NAMES)
+
     def test_a_prefix_hides_no_target(self):
         for text in ("addr32 call 1130 <dlsym@plt>", "bnd jmp 1130 <dlsym@plt>", "fs addr32 call 1130 <x>",
                      "rex.W call 1130 <dlsym@plt>"):

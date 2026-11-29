@@ -17,8 +17,11 @@ library's bytes and its debug symbols, so a new pin's reading is a diff of tools
   missing, or holds another build ID, is an error.
 
 The read, per library (objdump and readelf from binutils; all addresses from the library itself, function
-names and extents from the debug file's symbol table), trusts one shape and nothing else (#6877), for any
-bytes a changed upstream binary may hold, not only a compiler's output:
+names and extents from the debug file's symbol table), trusts one shape and nothing else (#6877).
+Scope (#6872, D-321): the read is sound for the toolchain's output of the pinned,
+digest-checked build. Bytes built by hand or hostile are out of scope, since a hostile pinned library
+already runs its own code in the process. Any shape the read does not recognise fails closed: it opens a
+call or fails the read, so out-of-scope bytes can cause only a false red.
   1. Every call site is listed, in the function holding it, or as "(code@ADDR)" for code outside the PLT
      under no function symbol (always open). A call site is a call or jmp to dlsym's or dlvsym's PLT stub,
      or through its GOT slot. Any other reference to a sink's stub or slot (a lea or load in code, a data
@@ -29,7 +32,8 @@ bytes a changed upstream binary may hold, not only a compiler's output:
   2. A call's name is fixed only when a rip-relative lea of a NUL-terminated string in read-only data,
      or a mov of a RELRO pointer to one that only a RELATIVE relocation fills (a symbol's slot can be
      rebound by the loader to another definition), with no prefix, writes %rsi in the call's basic block; each
-     instruction between is a no-op or a mov from one general register to another, neither %rsi,
+     instruction between is a no-op, a mov from one general register to another, or a register's xor
+     with itself, none of them %rsi,
      whatever its prefixes (an allow-test: any other instruction breaks the shape); no direct transfer of any kind lands after the load; and the function holds no indirect jump.
   3. Every other call is open, and passes only with a hand line tied to its pin. The read walks no
      callers and trusts no export: who enters a function, and how, is the hand read's to answer.
@@ -39,7 +43,7 @@ change of what the library does changes it:
   [GLOB sha256=HEX]
   call FUNCTION SINK            a function calling dlsym or dlvsym (SINK), taking its address, or
                                 reaching "(resolver)" or "(hidden)" code
-    name "NAME"                 a call whose name is fixed
+    name "NAME"                 a call whose name is fixed (and names no lookup function)
     open FUNCTION: WHY          a call whose name is not
   hand FUNCTION forwards EXPORT ... (#ISSUE)   written by a person, never by `read` (below)
 
@@ -142,13 +146,14 @@ def parse_insn(addr, text):
 
 def plain(i, reg):
     """Whether I, between a name's load and its call, is one of the two forms that cannot change REG or leave
-    the block: a no-op, or a mov from one general register to another, neither of them REG."""
+    the block: a no-op, a mov from one general register to another, or a register zeroed by xor with itself
+    (RTLD_DEFAULT), none of them REG."""
     if i.target is not None:
         return False
     if i.mnem in ("nop", "nopw", "nopl", "nopq"):
         return True
-    return i.mnem in ("mov", "movq", "movl") and len(i.ops) == 2 \
-        and all(o.startswith("%") and REG.get(o[1:]) not in (None, reg, "rip") for o in i.ops)
+    regs = len(i.ops) == 2 and all(o.startswith("%") and REG.get(o[1:]) not in (None, reg, "rip") for o in i.ops)
+    return regs and (i.mnem in ("mov", "movq", "movl") or i.mnem in ("xor", "xorl", "xorq") and i.ops[0] == i.ops[1])
 
 
 class Library:
@@ -387,7 +392,10 @@ class Reader:
         L, calls = self.lib, collections.defaultdict(set)
         for n, f, sink in self.sites:
             name = self.fixed(n)
-            why = OPEN_UNOWNED if isinstance(f, str) else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
+            if name in LOOKUP_NAMES:  # dlsym(h, "dlsym") hands back a lookup function: its names are not fixed
+                name, why = None, OPEN_LOOKUP
+            elif name is None:
+                why = OPEN_UNOWNED if isinstance(f, str) else OPEN_INDIRECT if f in L.indirect else OPEN_NAME
             calls[(f if isinstance(f, str) else L.name(f), sink)].add(("name", name) if name is not None else ("open", why))
         for holder, sink, why in self.opens:
             calls[(holder if isinstance(holder, str) else describe(L, holder), sink)].add(("open", why))
@@ -422,6 +430,11 @@ OPEN_RESOLVER = "it reaches the PLT other than at an import stub's start, or the
 OPEN_HIDDEN = "a direct transfer lands on bytes the disassembly did not decode as an instruction start"
 UNOWNED = "(code@%x)"  # the owner of a run of code under no function symbol (hand assembly without .type/.size)
 OPEN_NAME = "the name is not a fixed string loaded just before the call"
+OPEN_LOOKUP = "the fixed name is a lookup function"
+# A fixed name that resolves a lookup function, whose result takes a caller's name: the sinks, the exports
+# LOOKUP_FUNCS counts, glibc's dlopen family and its private aliases of dlsym and dlvsym.
+LOOKUP_NAMES = set(SINKS) | set(sweep.LOOKUP_FUNCS) | {"dlopen", "dlmopen", "__libc_dlsym", "__libc_dlvsym",
+                                                        "__libc_dlopen_mode", "_dl_sym", "_dl_vsym"}
 OPEN_INDIRECT = "the function holds an indirect jump"
 OPEN_UNOWNED = "the call is in code under no function symbol"
 WINDOW = 16  # instructions read back from a call for its name
