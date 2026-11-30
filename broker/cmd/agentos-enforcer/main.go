@@ -125,7 +125,13 @@ func run(args []string) error {
 		fmt.Println(authorizedKey(s))
 		return nil
 	case *pairPub:
-		k, err := pairingKey(fileStore{path: filepath.Join(*state, filePairKey)}, nil)
+		// Read only: the daemon makes the key at its first start, as its
+		// own user, so this command never writes a file another user owns.
+		store := fileStore{path: filepath.Join(*state, filePairKey)}
+		if b, err := store.Load(); err != nil || b == nil {
+			return errors.Join(errors.New("no pairing key yet: start the enforcer once first"), err)
+		}
+		k, err := pairingKey(store, nil)
 		if err != nil {
 			return err
 		}

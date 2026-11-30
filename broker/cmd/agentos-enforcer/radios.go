@@ -13,10 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ghbmrk/agentos/broker/enforcer/devsecret"
 	"github.com/ghbmrk/agentos/broker/enforcer/pairseal"
@@ -98,8 +100,19 @@ func (r RadioConfig) check() error {
 		if t.State == t.Run || t.Baud <= 0 {
 			return errors.New("thread: state and run must differ, and baud be set")
 		}
+		if within(t.State, t.Run) || within(t.Run, t.State) {
+			return errors.New("thread: state and run may not be one inside the other")
+		}
 		if r.BLE != nil && r.BLE.UID == t.UID {
 			return errors.New("thread and ble share a user: each stack has its own")
+		}
+	}
+	// No stack runs as the enforcer's own user or group: its secret would
+	// then be released to the enforcer, and it would own the enforcer's
+	// files.
+	for _, ids := range r.ids() {
+		if ids[0] == uint32(os.Geteuid()) || ids[1] == uint32(os.Getegid()) {
+			return errors.New("a stack's user or group is the enforcer's own")
 		}
 	}
 	if _, err := radio.NewHost(radio.Config{Devices: r.devices(), Notify: func(radio.Notification) {}, Log: func(string) {}}); err != nil {
@@ -109,6 +122,24 @@ func (r RadioConfig) check() error {
 		return fmt.Errorf("bulb %q is no stack's device", r.Bulb)
 	}
 	return nil
+}
+
+// ids is each configured stack's user and group.
+func (r RadioConfig) ids() [][2]uint32 {
+	var ids [][2]uint32
+	if r.BLE != nil {
+		ids = append(ids, [2]uint32{r.BLE.UID, r.BLE.GID})
+	}
+	if r.Thread != nil {
+		ids = append(ids, [2]uint32{r.Thread.UID, r.Thread.GID})
+	}
+	return ids
+}
+
+// within reports whether path is inside dir.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../") && rel != "."
 }
 
 // devices is what the radio host serves: each BLE device with its
@@ -266,10 +297,13 @@ func (s *stacks) startBLE() (*procSet, *os.File, error) {
 // its adapter, whose interface is the stack's link; the set stops both.
 func (s *stacks) startThread() (*procSet, *os.File, error) {
 	t := s.cfg.Thread
-	if err := layoutDir(t.State, t.UID, t.GID, false); err != nil {
+	// State is the Thread user's alone. Run is the Thread user's with the
+	// enforcer's group, 0770, so the enforcer empties it through its group
+	// rather than CAP_DAC_OVERRIDE (ENF-l-25).
+	if err := layoutDir(t.State, t.UID, t.GID, 0o700, false); err != nil {
 		return nil, nil, err
 	}
-	if err := layoutDir(t.Run, t.UID, t.GID, true); err != nil {
+	if err := layoutDir(t.Run, t.UID, uint32(os.Getegid()), 0o770, true); err != nil {
 		return nil, nil, err
 	}
 	rcp, err := filepath.EvalSymlinks(t.RCP)
@@ -323,37 +357,48 @@ func (s *procSet) Stop() error {
 	return errors.Join(errs...)
 }
 
-// layoutDir makes a stack's directory, mode 0700 and owned by its user,
-// and, with empty, removes everything in it through confine.Empty, which
-// follows no link and keeps the directory's inode. A path that is a link
-// is refused rather than followed or replaced (radio ENF-k2-mnt-d).
-func layoutDir(dir string, uid, gid uint32, empty bool) error {
+// layoutDir makes a stack's directory with mode, owner and group, and,
+// with empty, removes everything in it through confine.Empty, which
+// follows no link and keeps the directory's inode. The directory is
+// opened with no link in any component (openat2 RESOLVE_NO_SYMLINKS), so
+// a path that is or passes through a link is refused rather than followed
+// or replaced (radio ENF-k2-mnt-d). It changes mode, then owner, and only
+// when they differ, so it needs CAP_CHOWN alone: never CAP_FOWNER, which
+// a mode change on a directory the stack already owns would take, nor
+// CAP_DAC_OVERRIDE (ENF-l-24).
+func layoutDir(dir string, uid, gid uint32, mode uint32, empty bool) error {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	fi, err := os.Lstat(dir)
+	fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+		// O_PATH: the stack's own directory may be unreadable to the
+		// enforcer (state, 0700), which needs only its inode here.
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS})
 	if err != nil {
+		return fmt.Errorf("radio: %s: %w", dir, err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if !fi.IsDir() {
-		return fmt.Errorf("radio: %s is not a directory", dir)
-	}
-	if empty {
-		if err := confine.Empty(dir); err != nil {
-			return err
+	if st.Mode&0o7777 != mode {
+		// fchmod refuses an O_PATH descriptor; its /proc link names this
+		// very inode, whatever the path now holds.
+		if err := unix.Chmod("/proc/self/fd/"+strconv.Itoa(fd), mode); err != nil {
+			return fmt.Errorf("radio: %s: mode: %w", dir, err)
 		}
 	}
-	// Through a descriptor opened without following a link, so the mode
-	// and owner land on the directory confine.Empty kept.
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
+	if st.Uid != uid || st.Gid != gid {
+		if err := unix.Fchownat(fd, "", int(uid), int(gid), unix.AT_EMPTY_PATH); err != nil {
+			return fmt.Errorf("radio: %s: owner: %w", dir, err)
+		}
 	}
-	defer syscall.Close(fd)
-	if err := syscall.Fchown(fd, int(uid), int(gid)); err != nil {
-		return err
+	if empty {
+		return confine.Empty(dir)
 	}
-	return syscall.Fchmod(fd, 0o700)
+	return nil
 }
 
 // dropLog is a stack's standard error: whole lines to the daemon's log,
@@ -394,7 +439,9 @@ func (l *dropLog) Write(b []byte) (int, error) {
 		line := append(l.part, b[:min(i, dropLogLine-len(l.part))]...)
 		l.part, b = nil, b[i+1:]
 		select {
-		case l.q <- "radio: " + l.name + ": " + string(line):
+		// Quoted: the stack is untrusted, so no control byte of its
+		// reaches the log as itself.
+		case l.q <- "radio: " + l.name + ": " + strconv.Quote(string(line)):
 		default: // full: dropped
 		}
 	}

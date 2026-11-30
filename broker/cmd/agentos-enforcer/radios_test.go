@@ -6,10 +6,13 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,6 +62,10 @@ func TestRadioConfigChecked(t *testing.T) {
 		"no baud":        func(r *RadioConfig) { r.Thread.Baud = 0 },
 		"bad address":    func(r *RadioConfig) { r.BLE.Devices[0].Address = "nope" },
 		"unknown bulb":   func(r *RadioConfig) { r.Bulb = "lamp" },
+		"run in state":   func(r *RadioConfig) { r.Thread.Run = r.Thread.State + "/x/run" },
+		"state in run":   func(r *RadioConfig) { r.Thread.State = r.Thread.Run + "/state" },
+		"enforcer user":  func(r *RadioConfig) { r.BLE.UID = uint32(os.Geteuid()) },
+		"enforcer group": func(r *RadioConfig) { r.Thread.GID = uint32(os.Getegid()) },
 		"bulb on thread": func(r *RadioConfig) { r.Bulb = "front"; r.BLE = nil },
 	} {
 		r := testRadios()
@@ -121,9 +128,9 @@ func TestStackDirsEmptiedOnlyByConfine(t *testing.T) {
 	if _, _, err := s.startThread(); err == nil {
 		t.Fatal("started")
 	}
-	for _, d := range []string{tr.State, tr.Run} {
-		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
-			t.Fatalf("%s not laid out 0700: %v %v", d, fi, err)
+	for d, mode := range map[string]os.FileMode{tr.State: 0o700, tr.Run: 0o770} {
+		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() || fi.Mode().Perm() != mode {
+			t.Fatalf("%s not laid out %o: %v %v", d, mode, fi, err)
 		}
 	}
 	if len(specs) != 1 || !slices.ContainsFunc(specs[0].Profile.View, func(e confine.Entry) bool { return e.Path == dev }) ||
@@ -137,7 +144,14 @@ func TestStackDirsEmptiedOnlyByConfine(t *testing.T) {
 	os.Symlink(keep, filepath.Join(tr.Run, "planted-file"))
 	os.WriteFile(filepath.Join(tr.Run, thread.Socket), nil, 0o600)
 	os.WriteFile(filepath.Join(tr.State, "dataset"), []byte("keys"), 0o600)
-	before, _ := os.Stat(tr.Run)
+	// Held open, so a removed directory's inode cannot be handed to a new
+	// one and pass for it.
+	held, err := os.Open(tr.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	before, _ := held.Stat()
 	s.startThread()
 	if es, _ := os.ReadDir(tr.Run); len(es) != 0 {
 		t.Fatalf("run directory not emptied: %v", es)
@@ -195,7 +209,86 @@ func TestStackStderrNeverBlocks(t *testing.T) {
 	for got.Load() == nil {
 		time.Sleep(time.Millisecond)
 	}
-	if s := got.Load().(string); !strings.HasPrefix(s, "radio: ble: x") || len(s) > dropLogLine+len("radio: ble: ") {
+	if s := got.Load().(string); !strings.HasPrefix(s, `radio: ble: "x`) || len(s) > dropLogLine+len(`radio: ble: ""`) {
 		t.Fatalf("line %d bytes: %.40q", len(s), s)
 	}
+}
+
+// enforcerCaps is the capability set ENF-l-24 names for the enforcer's
+// user, in setpriv's form.
+const enforcerCaps = "+setuid,+setgid,+sys_admin,+chown"
+
+// layoutChild is set in the child TestLayoutUnderEnforcerCaps starts: the
+// directory under which it lays out Thread's state and run.
+const layoutChild = "AGENTOS_ENFORCER_LAYOUT_CHILD"
+
+// TestLayoutUnderEnforcerCaps lays out and empties Thread's directories as
+// a non-root user holding exactly ENF-l-24's capabilities: the first start
+// (mode and owner set) and a restart that empties run, with a file and a
+// link the Thread user left there, and nothing more (no CAP_FOWNER, no
+// CAP_DAC_OVERRIDE). Catches a layout that works only as root, or as the
+// stack's own user (Security fix-list item 1 on #6955).
+func TestLayoutUnderEnforcerCaps(t *testing.T) {
+	if root := os.Getenv(layoutChild); root != "" {
+		tr := layoutThread(root)
+		if err := layoutDir(tr.State, tr.UID, tr.GID, 0o700, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := layoutDir(tr.Run, tr.UID, uint32(os.Getegid()), 0o770, true); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	setpriv, err := exec.LookPath("setpriv")
+	if os.Geteuid() != 0 || err != nil {
+		t.Skip("needs root and setpriv to start a child with the enforcer's capabilities")
+	}
+	const enforcer = 4241
+	root, err := os.MkdirTemp("", "layout-caps-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(root)
+	if err := os.Chown(root, enforcer, enforcer); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(root, 0o700)
+	child := func(what string) {
+		t.Helper()
+		cmd := exec.Command(setpriv, "--reuid", strconv.Itoa(enforcer), "--regid", strconv.Itoa(enforcer), "--clear-groups",
+			"--inh-caps", enforcerCaps, "--ambient-caps", enforcerCaps, "--bounding-set", "-all,"+enforcerCaps,
+			os.Args[0], "-test.run", "^TestLayoutUnderEnforcerCaps$", "-test.count", "1")
+		cmd.Env = []string{layoutChild + "=" + root}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s as the enforcer's user: %v\n%s", what, err, out)
+		}
+	}
+	tr := layoutThread(root)
+	child("first start")
+	for d, want := range map[string][3]uint32{tr.State: {tr.UID, tr.GID, 0o700}, tr.Run: {tr.UID, enforcer, 0o770}} {
+		var st syscall.Stat_t
+		if err := syscall.Lstat(d, &st); err != nil || st.Uid != want[0] || st.Gid != want[1] || st.Mode&0o7777 != want[2] {
+			t.Fatalf("%s: %d:%d %o, want %v", d, st.Uid, st.Gid, st.Mode&0o7777, want)
+		}
+	}
+	// The Thread user's leftovers: its socket and a link out.
+	sock := filepath.Join(tr.Run, thread.Socket)
+	os.WriteFile(sock, nil, 0o600)
+	os.Lchown(sock, int(tr.UID), int(tr.GID))
+	planted := filepath.Join(tr.Run, "planted")
+	os.Symlink(tr.State, planted)
+	os.Lchown(planted, int(tr.UID), int(tr.GID))
+	os.WriteFile(filepath.Join(tr.State, "dataset"), nil, 0o600)
+	child("restart")
+	if es, _ := os.ReadDir(tr.Run); len(es) != 0 {
+		t.Fatalf("run not emptied: %v", es)
+	}
+	if _, err := os.Stat(filepath.Join(tr.State, "dataset")); err != nil {
+		t.Fatal("state touched through the planted link")
+	}
+}
+
+// layoutThread is the Thread stack TestLayoutUnderEnforcerCaps lays out.
+func layoutThread(root string) ThreadStack {
+	return ThreadStack{UID: 4242, GID: 4242, State: filepath.Join(root, "state"), Run: filepath.Join(root, "run")}
 }
