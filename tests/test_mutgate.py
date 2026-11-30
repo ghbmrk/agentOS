@@ -4848,7 +4848,14 @@ class ReadState(unittest.TestCase):
               'type H struct{ f func(string) }\n\ntype Fn func(string)\n\nvar hv = registry.add\n\nvar ha Fn\n\nvar hh H\n\n'
               'var hs []func(string)\n\nvar hm2 = map[string]func(string){}\n\n'
               'func init() { ha = registry.add; hh.f = registry.add; hs = append(hs, registry.add); hm2["a"] = registry.add }\n\n'
-              'func runv(s string) { apply(hv, s) }\n')
+              'func runv(s string) { apply(hv, s) }\n\n'
+              'var hr, hr2 Fn\n\nvar hl []Fn\n\nfunc mk2() H { return H{f: registry.add} }\n\nfunc mk3() H { return mk2() }\n\n'
+              'func mkf() Fn { return registry.add }\n\n'
+              'func init() { hr = mk2().f; hr2 = mk3().f; hl = append(hl, mkf()) }\n\n'
+              'func pick2() map[string]string { return table }\n\nfunc newReg() *reg { return registry }\n\n'
+              'func pickS() *[]string { return &cache }\n\nfunc put(p *[]string, s string) { *p = append(*p, s) }\n\n'
+              'var vc = pick2()\n\nvar vr = newReg()\n\nvar vs = pickS()\n\nvar pl = []*[]string{&cache}\n\n'
+              'var pm = map[string]*[]string{"c": &cache}\n')
         use = ('package r\n\nimport "testing"\n\n'
                'func TestUse(t *testing.T) { _, _, _, _, _ = table, cache, registry, seen, &sb }\n')
         for name, more in (
@@ -4869,6 +4876,19 @@ class ReadState(unittest.TestCase):
                 ("a var a callee passes", 'runv(string(b))'),
                 ("a local copy of a var, called", 'f := hv\n\tf(string(b))'),
                 ("a local copy of a var, passed", 'f := ha\n\tapply(f, string(b))'),
+                # What a call returns into a var: read from callee summaries settled first (mk3's on a
+                # second round, after mk2's).
+                ("a var a call's result fills, called", 'hr(string(b))'),
+                ("a var a call's call's result fills, called", 'hr2(string(b))'),
+                ("a var an append of a call's result fills, called", 'hl[0](string(b))'),
+                # A var's initializer read after the summaries it calls settle, and a type's * or & no operator.
+                ("a var a call's map initialises, written", 'vc["k"] = string(b)'),
+                ("a var a call's pointer initialises, a method", 'vr.add(string(b))'),
+                ("a var a call's slice pointer initialises, written", '*vs = append(*vs, string(b))'),
+                ("a pointer in a var's slice literal, written", '*pl[0] = append(*pl[0], string(b))'),
+                ("a pointer in a var's map literal, passed", 'put(pm["c"], string(b))'),
+                ("a pointer in a local slice literal, written", 'l := []*[]string{&cache}\n\t*l[0] = append(*l[0], string(b))'),
+                ("a pointer in a local map literal, passed", 'm := map[string]*[]string{"c": &cache}\n\tput(m["c"], string(b))'),
                 ("a func copied", 'f := remember\n\tg := f\n\tg(string(b))'),
                 ("a func var passed on", 'hk = registry.add\n\tapply(hk, string(b))'),
                 ("a func var a callee passes on", 'hk = registry.add\n\trelay(string(b))'),

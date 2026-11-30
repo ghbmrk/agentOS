@@ -2306,7 +2306,8 @@ def reaching_tests(files, changed, state=None):
 # ++, --, a send, a method call on it, or passing it to a call that may write: any but READ_ONLY's, a
 # testing report and Go's read-only builtins; a package func by its summary, the params it writes). What a
 # local may point into comes from its assignments: the names there outside calls, indexes and func literals
-# (a binary operator's value points nowhere), and what each call returns (a package func by its summary;
+# (a binary operator's value points nowhere: one with an operand on each side, never a type's * or &),
+# and what each call returns (a package func by its summary;
 # any other call, what it is given). A package func or method (by name) the flow runs, and what that runs,
 # writes as its statements do; a type's methods run where a value of it goes to code outside the package;
 # a func var runs whatever any declaration puts there. A func value writes through what it was made from
@@ -2355,6 +2356,7 @@ KEYWORDS = set("break case chan const continue default defer else fallthrough fo
 # A line ending so ends its statement (the Go spec's semicolon rule): a name, a literal, ), ], }, ++ or --.
 ENDS = re.compile(r'''(?:[\w"'`)\]}]|\+\+|--)[ \t]*$''')
 FUNC_WORD = re.compile(r"\bfunc\b")
+TYPE_WORDS = {"map", "chan", "func", "struct", "interface"}
 EVERY_PARAM = frozenset(range(64)) | {"recv"}  # a callee not read writes through (returns) any param
 T_RUNS = {"Run", "Cleanup"}  # testing methods that run the func they are given
 RUNS_GIVEN = re.compile(r"Func$|^Map$")  # read-only std calls that run a func they are given
@@ -2569,9 +2571,13 @@ class _Flow:
         b, operand = self.bare, False
         for p in self.tops(s, e):
             c = b[p]
+            if (c.isalnum() or c == "_") and p > s and (b[p - 1].isalnum() or b[p - 1] == "_"):
+                continue  # the rest of a word
             if c in "+-*/%&|^<>=!" and operand and not b.startswith("<-", p):
                 return True
-            if not c.isspace():
+            if c == "[" and not operand or (m := WORD.match(b, p)) and m[0] in TYPE_WORDS:
+                operand = False  # a type's prefix ([]T, [N]T, map[K]V, chan T, func(...) T): no operand yet
+            elif not c.isspace():
                 operand = c.isalnum() or c in "_\"'`([{"
         return False
 
@@ -2722,10 +2728,10 @@ def read_state(decls, files, hit, lines, edges, by_name):
     stores = {}
 
     def stored(name):
+        """stored_raw, once per round: it reads callee summaries, so a round's memo is cleared."""
         if name not in stores:
-            stores[name] = frozenset(), True  # a cycle reads what is known so far
-            stores[name] = frozenset(stored_raw(name)), False
-        return stores[name][0]
+            stores[name] = frozenset(stored_raw(name))
+        return stores[name]
 
     def stored_raw(name):
         """The package vars a value put in package var name (or in its fields or elements) may point into,
@@ -3115,6 +3121,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
 
     for _ in range(100):
         before = dict(summ)
+        stores.clear()  # the round that ends the loop read only settled summaries
         state, runs, done, todo = set(), set(), set(), [(hit, set(lines), set())]
         while todo:
             i, seed_lines, seed_names = todo.pop()
