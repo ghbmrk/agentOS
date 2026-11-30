@@ -273,8 +273,8 @@ class KeeperTreeTest(unittest.TestCase):
         refused = {"BindPaths=/var/lib/agentos-localui/x": "/var/lib/agentos-localui",
                    "ReadOnlyPaths=/tmp/x": "/tmp", "ExecPaths=/var/tmp/x": "/var/tmp",
                    "BindReadOnlyPaths=/home/u/x:/y": "/home", "ReadWritePaths=-/run/user/1000/x": "/run/user",
-                   "BindReadOnlyPaths=/run/agentos-localui/x:/y": "/run/agentos-localui",
-                   "NoExecPaths=/var/run/agentos-localui/x": "/run/agentos-localui",
+                   "BindReadOnlyPaths=/run/agentos-link/x:/y": "/run/agentos-link",
+                   "NoExecPaths=/var/run/agentos-link/x": "/run/agentos-link",
                    # #5167: a unit-made directory's dynamic user form; /var/lib/private itself is root's 0700.
                    "BindReadOnlyPaths=/var/lib/private/agentos-localui/x:/y": "/var/lib/private/agentos-localui",
                    "TemporaryFileSystem=/var/lib/agentos-localui/x:ro": "/var/lib/agentos-localui",
