@@ -190,6 +190,10 @@ type stacks struct {
 	self  string // the daemon's binary, each Go stack's process
 	logf  func(string)
 	start func(confine.Spec) (*confine.Proc, *os.File, error)
+	// The loop's seams: host.Attach, time.Now and sleep in production.
+	attach func(radio.Stack, radio.Proc, radio.Conn) error
+	now    func() time.Time
+	sleep  func(context.Context, time.Duration) bool
 
 	lmu  sync.Mutex
 	logs map[string]io.Writer // each process's stderr, kept across restarts
@@ -203,6 +207,7 @@ type stacks struct {
 const (
 	stackRetryMin = time.Second
 	stackRetryMax = time.Minute
+	stackStable   = time.Minute // up this long, a stack's backoff starts again
 )
 
 // startStacks starts every configured stack under host.
@@ -212,7 +217,8 @@ func startStacks(r RadioConfig, host *radio.Host, logf func(string)) (*stacks, e
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &stacks{cfg: r, host: host, self: self, logf: logf, start: confine.Start, cancel: cancel, logs: map[string]io.Writer{}}
+	s := &stacks{cfg: r, host: host, self: self, logf: logf, start: confine.Start, cancel: cancel, logs: map[string]io.Writer{},
+		attach: host.Attach, now: time.Now, sleep: sleep}
 	if r.BLE != nil {
 		s.run(ctx, radio.StackBLE, s.startBLE)
 	}
@@ -223,8 +229,13 @@ func startStacks(r RadioConfig, host *radio.Host, logf func(string)) (*stacks, e
 }
 
 // run keeps stack st running: start it, attach its interface, wait for it
-// to exit, and start it again after a backoff.
-func (s *stacks) run(ctx context.Context, st radio.Stack, start func() (*procSet, *os.File, error)) {
+// to exit, and start it again after a backoff. The backoff doubles from
+// stackRetryMin to stackRetryMax on every start that fails or exits, and
+// goes back to stackRetryMin only after a stack stayed up stackStable, so
+// a stack that crashes as soon as it starts (bad radio settings, or input
+// from anyone in radio range) is retried at most once a minute, not
+// flooding the log (UX fix-list on #6955).
+func (s *stacks) run(ctx context.Context, st radio.Stack, start func() (stackProc, *os.File, error)) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -232,31 +243,50 @@ func (s *stacks) run(ctx context.Context, st radio.Stack, start func() (*procSet
 		for ctx.Err() == nil {
 			p, conn, err := start()
 			if err == nil {
-				if err = s.host.Attach(st, p, conn); err != nil {
+				if err = s.attach(st, p, conn); err != nil {
 					p.Stop()
 				}
 			}
 			if err != nil {
 				s.logf(fmt.Sprintf("radio: %s stack did not start: %v", st, err))
 			} else {
-				wait = stackRetryMin
+				up := s.now()
 				select {
-				case <-p.exited:
-					s.logf(fmt.Sprintf("radio: %s stack exited", st))
+				case <-p.Exited():
 				case <-ctx.Done():
 					p.Stop()
 					return
 				}
 				p.Stop()
+				if s.now().Sub(up) >= stackStable {
+					wait = stackRetryMin
+				}
+				s.logf(fmt.Sprintf("radio: %s stack exited; starting it again in %v", st, wait))
 			}
-			select {
-			case <-time.After(wait):
-			case <-ctx.Done():
+			if !s.sleep(ctx, wait) {
 				return
 			}
 			wait = min(2*wait, stackRetryMax)
 		}
 	}()
+}
+
+// stackProc is a started stack as run holds it (*procSet).
+type stackProc interface {
+	radio.Proc
+	Exited() <-chan struct{}
+}
+
+// sleep waits d, or until ctx ends (false).
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // close stops every stack and returns once each has been reaped.
@@ -279,7 +309,7 @@ func (s *stacks) stderr(name string) io.Writer {
 	return s.logs[name]
 }
 
-func (s *stacks) startBLE() (*procSet, *os.File, error) {
+func (s *stacks) startBLE() (stackProc, *os.File, error) {
 	b := s.cfg.BLE
 	arg, err := (ble.Config{Adapter: b.Adapter, Devices: b.Devices}).Arg()
 	if err != nil {
@@ -295,7 +325,7 @@ func (s *stacks) startBLE() (*procSet, *os.File, error) {
 
 // startThread lays out Thread's directories, then starts ot-daemon and
 // its adapter, whose interface is the stack's link; the set stops both.
-func (s *stacks) startThread() (*procSet, *os.File, error) {
+func (s *stacks) startThread() (stackProc, *os.File, error) {
 	t := s.cfg.Thread
 	// State is the Thread user's alone. Run is the Thread user's with the
 	// enforcer's group, 0770, so the enforcer empties it through its group
@@ -348,6 +378,8 @@ func newProcSet(ps ...*confine.Proc) *procSet {
 }
 
 func (s *procSet) Pid() int { return s.procs[0].Pid() }
+
+func (s *procSet) Exited() <-chan struct{} { return s.exited }
 
 func (s *procSet) Stop() error {
 	var errs []error

@@ -47,9 +47,10 @@ type light struct {
 }
 
 type lightState struct {
-	mu    sync.Mutex
-	shown bool
-	last  alert.Colour
+	mu     sync.Mutex
+	shown  bool
+	last   alert.Colour
+	failed string // the bulb's last failure, until it answers
 }
 
 func newLight(l *log.Logger, host sender, bulb string) light {
@@ -75,10 +76,22 @@ func (l light) Show(c alert.Colour) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), bulbTimeout)
 	defer cancel()
-	if _, err := l.host.Send(ctx, radio.Request{Op: op, Device: l.device}); err != nil {
-		return fmt.Errorf("light: bulb %s: %w", l.device, err)
+	_, err := l.host.Send(ctx, radio.Request{Op: op, Device: l.device})
+	l.st.mu.Lock()
+	defer l.st.mu.Unlock()
+	if err == nil {
+		l.st.failed = ""
+		return nil
 	}
-	return nil
+	// The caller logs it (as "light: ..."); the same failure again, as
+	// the minute's Refresh meets until Matter declares the bulb's ops,
+	// is not logged again until the bulb answers or fails otherwise.
+	err = fmt.Errorf("bulb %s: %w", l.device, err)
+	if err.Error() == l.st.failed {
+		return nil
+	}
+	l.st.failed = err.Error()
+	return err
 }
 
 // newLogLight is the light with no bulb: each change of colour to the log.

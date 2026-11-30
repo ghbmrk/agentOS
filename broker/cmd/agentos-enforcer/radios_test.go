@@ -3,6 +3,7 @@ package main
 // REQ: NET-2, STO-4
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -291,4 +293,71 @@ func TestLayoutUnderEnforcerCaps(t *testing.T) {
 // layoutThread is the Thread stack TestLayoutUnderEnforcerCaps lays out.
 func layoutThread(root string) ThreadStack {
 	return ThreadStack{UID: 4242, GID: 4242, State: filepath.Join(root, "state"), Run: filepath.Join(root, "run")}
+}
+
+// fakeStack is a started stack that exits when told.
+type fakeStack struct {
+	exited chan struct{}
+	up     func() // run when the loop starts waiting on it: its time up
+}
+
+func (f *fakeStack) Pid() int    { return 1 }
+func (f *fakeStack) Stop() error { return nil }
+func (f *fakeStack) Exited() <-chan struct{} {
+	if f.up != nil {
+		f.up()
+	}
+	return f.exited
+}
+
+// TestStackRestartBacksOff: a stack that exits as soon as it starts, or
+// fails to start, is tried again at doubling intervals up to a minute;
+// only one that stayed up stackStable starts the backoff again. Catches a
+// backoff reset on every start, which restarts a crashing stack, and logs
+// it, once a second for ever (UX fix-list on #6955).
+func TestStackRestartBacksOff(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		now   = time.Unix(0, 0)
+		waits []time.Duration
+		runs  int
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	s := &stacks{logf: func(string) {}, now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		attach: func(radio.Stack, radio.Proc, radio.Conn) error { return nil },
+		sleep: func(ctx context.Context, d time.Duration) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			waits = append(waits, d)
+			now = now.Add(d)
+			if len(waits) == 12 {
+				close(done)
+				return false
+			}
+			return true
+		}}
+	start := func() (stackProc, *os.File, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		runs++
+		if runs == 3 {
+			return nil, nil, errors.New("no radio")
+		}
+		f := &fakeStack{exited: make(chan struct{})}
+		if runs == 8 { // stays up a stable spell
+			f.up = func() { mu.Lock(); now = now.Add(stackStable); mu.Unlock() }
+		}
+		close(f.exited)
+		return f, nil, nil
+	}
+	s.run(ctx, radio.StackThread, start)
+	<-done
+	s.wg.Wait()
+	sec := time.Second
+	want := []time.Duration{sec, 2 * sec, 4 * sec, 8 * sec, 16 * sec, 32 * sec, 60 * sec, sec, 2 * sec, 4 * sec, 8 * sec, 16 * sec}
+	if !slices.Equal(waits, want) {
+		t.Fatalf("waits %v, want %v", waits, want)
+	}
 }

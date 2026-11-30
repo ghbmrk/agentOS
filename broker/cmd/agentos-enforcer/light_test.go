@@ -66,12 +66,25 @@ func TestBulbMapsColourByName(t *testing.T) {
 		}
 	}
 	b.err = radio.ErrNoStack
+	err := l.Show(alert.Off)
+	if !errors.Is(err, radio.ErrNoStack) || strings.HasPrefix(err.Error(), "light:") {
+		t.Fatalf("a bulb that failed answered %v (the caller adds \"light: \")", err)
+	}
+	// The same failure each minute is reported once, until the bulb answers.
+	if err := l.Show(alert.Off); err != nil {
+		t.Fatalf("a repeated bulb failure reported again: %v", err)
+	}
+	b.err = nil
+	if err := l.Show(alert.Off); err != nil {
+		t.Fatal(err)
+	}
+	b.err = radio.ErrNoStack
 	if err := l.Show(alert.Off); !errors.Is(err, radio.ErrNoStack) {
-		t.Fatalf("a bulb that failed answered %v", err)
+		t.Fatalf("a failure after the bulb answered not reported: %v", err)
 	}
 	// No bulb configured: the log alone.
 	buf.Reset()
-	if err := newLight(log.New(&buf, "", 0), b, "").Show(alert.Red); err != nil || len(b.sent) != 5 || buf.String() != "light: red\n" {
+	if err := newLight(log.New(&buf, "", 0), b, "").Show(alert.Red); err != nil || len(b.sent) != 8 || buf.String() != "light: red\n" {
 		t.Fatalf("no bulb: %v, %d sent, %q", err, len(b.sent), buf.String())
 	}
 }
