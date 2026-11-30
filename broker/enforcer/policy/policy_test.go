@@ -323,13 +323,15 @@ func TestClassifyClosedList(t *testing.T) {
 		"add a device": func(d *Document) {
 			d.Devices = append(d.Devices, Device{ID: "new", Network: NetDevices, Everyday: true})
 		},
-		"remove a hold":                            func(d *Document) { d.Holds = nil },
-		"change a hold's kind":                     func(d *Document) { d.Holds[0].Kind = HoldFix },
-		"change the drone policy":                  func(d *Document) { d.Drone = strings.Repeat("ab", 32) },
-		"give a core destination a byte cap":       func(d *Document) { d.Caps = map[string]uint64{"mail.example": 10} },
+		"remove a hold":           func(d *Document) { d.Holds = nil },
+		"change a hold's kind":    func(d *Document) { d.Holds[0].Kind = HoldFix },
+		"change the drone policy": func(d *Document) { d.Drone = strings.Repeat("ab", 32) },
+		"give a core destination a byte cap": func(d *Document) {
+			d.Caps, d.Basis = map[string]uint64{"mail.example": 10}, map[string]string{"mail.example": BasisDeclared}
+		},
 		"give the edge a byte cap":                 func(d *Document) { d.EdgeCap = 10 },
-		"rename the secure command":                func(d *Document) { dev(d, "lock").Secure = "bolt" },
-		"name a camera's command":                  func(d *Document) { dev(d, "cam").Secure = "off" },
+		"rename the secure command (malformed)":    func(d *Document) { dev(d, "lock").Secure = "bolt" },
+		"name a camera's command (malformed)":      func(d *Document) { dev(d, "cam").Secure = "off" },
 		"rename a device":                          func(d *Document) { dev(d, "tv").ID = "tv2"; d.Pairs[1].A = "tv2" },
 		"secure on an off-list device (malformed)": func(d *Document) { dev(d, "tv").Secure = "off" },
 		"add a stream port":                        func(d *Document) { dev(d, "cam").Stream = append(dev(d, "cam").Stream, Port{ProtoUDP, 5004}) },
@@ -341,7 +343,13 @@ func TestClassifyClosedList(t *testing.T) {
 		"class a device a camera":                  func(d *Document) { dev(d, "lock").Class = ClassCamera; dev(d, "lock").Secure = "" },
 		"no change":                                func(d *Document) {},
 	} {
-		if got := Classify(home(1), edit(1, f)); got.Tightening {
+		// A row check refuses passes before Classify compares anything, so
+		// only a row named malformed may be one (#6475).
+		next := edit(1, f)
+		if err := next.check(); (err != nil) != strings.HasSuffix(name, "(malformed)") {
+			t.Errorf("%s: check %v", name, err)
+		}
+		if got := Classify(home(1), next); got.Tightening {
 			t.Errorf("%s: classified as a tightening: %+v", name, got)
 		}
 	}
@@ -1277,7 +1285,7 @@ func TestCapChangesAreLoosenings(t *testing.T) {
 	for name, f := range map[string]func(d *Document){
 		"raise a core cap": func(d *Document) { d.Caps = map[string]uint64{"mail.example": 101} },
 		"lower a core cap": func(d *Document) { d.Caps = map[string]uint64{"mail.example": 99} },
-		"drop a core cap":  func(d *Document) { d.Caps = nil },
+		"drop a core cap":  func(d *Document) { d.Caps, d.Basis = nil, nil },
 		"cap another listing": func(d *Document) {
 			d.Caps = map[string]uint64{"mail.example": 100, "models.example": 1}
 			d.Basis = map[string]string{"mail.example": BasisImage, "models.example": BasisDeclared}
@@ -1288,8 +1296,19 @@ func TestCapChangesAreLoosenings(t *testing.T) {
 	} {
 		next := base.normal()
 		f(&next)
+		// Each row is a document check accepts, so Classify judges the cap
+		// change and not a malformed next (#6475).
+		if err := next.check(); err != nil {
+			t.Errorf("%s: next is malformed: %v", name, err)
+		}
 		if c := Classify(base, next); c.Tightening {
 			t.Errorf("%s: %+v, want a loosening", name, c)
+		}
+		// Beside a closed-list tightening the cap change still makes a
+		// loosening, so a Classify blind to caps fails here.
+		mixed, _ := Apply(next, Op{Kind: CutVendorCloud, Device: "tv"})
+		if c := Classify(base, mixed); c.Tightening {
+			t.Errorf("%s beside cutting the TV's cloud: %+v, want a loosening", name, c)
 		}
 	}
 	// A tightening still classifies as one beside the caps, so they do not
