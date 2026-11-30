@@ -174,6 +174,7 @@ allow broker/cmd/agentos-unlock/main.go noCaps os.ReadFile /proc/self/status, se
 allow broker/cmd/agentos-enroll/codes.go codes os.Remove unlink(2) of the staged code seed in -setup-dir, /run/agentos-setup (tmpfiles.d: 0700 root); it removes a link at the name, never follows it
 allow broker/cmd/agentos-enroll/main.go deleteStore os.Remove unlink(2) of the store in -state, root's 0700 /var/lib/agentos-store
 allow broker/cmd/agentos-enroll/main.go openTPM os.Stat -tpm, /dev/tpmrm0 on the box, in devtmpfs, which only root writes
+allow broker/tpmseal/bootpath.go ReadBoot os.ReadFile the image's command line on the verified, read-only /usr, and securityfs's event log, which only the kernel serves; a link there is the image's or the kernel's (#6908)
 allow broker/cmd/agentos-enroll/main.go enroll os.Remove unlink(2) of the staged store in root's 0700 /var/lib/agentos-store
 allow broker/cmd/agentos-enroll/main.go config.commitAndDrop os.Remove unlink(2) of -first-edge in root's 0700 /run/agentos-link-capture, and of -code-seed-file, which no unit passes today (its staging is /run/agentos-setup, root's 0700); it removes a link at the name, never follows it
 allow broker/cmd/agentos-enroll/main.go buildTime os.Stat this binary's own path, os.Executable, in the read-only verity-checked /usr; it only reads a modification time

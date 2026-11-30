@@ -152,10 +152,14 @@ type config struct {
 	state, anchorDir, log, tpm, host string
 	passphrase, recovery             string // root-only files
 	pcrs                             []uint // nil on -rotate: keep the slot's
-	kernelUID, kernelGID             int
-	rotate, delete                   bool
-	rotateRecovery                   bool
-	stagePageCA, takeFactors         bool
+	// bootCmdline is the image's command line on the verified /usr, and
+	// eventLog the firmware's event log: the boot path enrollment approves
+	// must have measured that command line (tpmseal.SignBoot).
+	bootCmdline, eventLog    string
+	kernelUID, kernelGID     int
+	rotate, delete           bool
+	rotateRecovery           bool
+	stagePageCA, takeFactors bool
 	// codes is setup's approval-code step (codes.go); codeSeed is the
 	// staged seed enrollment keeps, "" for none.
 	codes    bool
@@ -194,6 +198,8 @@ func parse(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&c.log, "log", "", "the kernel's log file, which must not exist yet")
 	fs.StringVar(&c.tpm, "tpm", "/dev/tpmrm0", "the TPM: the kernel's resource manager, or a software TPM's socket")
 	fs.StringVar(&c.host, "host", "this PC", "the PC's name on its tpm slot")
+	fs.StringVar(&c.bootCmdline, "boot-cmdline", tpmseal.BootCmdlineFile, "the image's kernel command line, on the verified /usr")
+	fs.StringVar(&c.eventLog, "event-log", tpmseal.EventLogFile, "the firmware's TPM event log")
 	fs.StringVar(&c.passphrase, "passphrase-file", "", "a root-only file holding the Owner Card's store passphrase")
 	fs.StringVar(&c.recovery, "recovery-file", "", "a root-only file holding the recovery key, hex")
 	fs.IntVar(&c.kernelUID, "kernel-uid", -1, "the kernel's uid, which owns the anchor")
@@ -415,7 +421,11 @@ func enroll(c config, t transport.TPM) error {
 	}
 	// This boot's PCRs are the boot path only before the unlock step has
 	// capped them (#2977); the units run enrollment before the kernel.
-	pol, err := tpmseal.SignCurrent(t, key, c.pcrs)
+	boot, err := tpmseal.ReadBoot(c.bootCmdline, c.eventLog)
+	if err != nil {
+		return err
+	}
+	pol, err := tpmseal.SignBoot(t, key, c.pcrs, boot)
 	if err != nil {
 		return err
 	}

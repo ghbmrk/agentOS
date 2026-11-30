@@ -244,7 +244,9 @@ func ReadPCRs(t transport.TPM, pcrs []uint) ([][]byte, error) {
 	return out, nil
 }
 
-// SignCurrent approves the boot path this PC is running now.
+// SignCurrent approves whatever the selected PCRs read now. Only tests
+// sign this way: the box approves the boot it runs with SignBoot, which
+// reads what it signs (TestApprovalsReadTheBoot).
 func SignCurrent(t transport.TPM, key *ecdsa.PrivateKey, pcrs []uint) (Policy, error) {
 	vals, err := ReadPCRs(t, pcrs)
 	if err != nil {

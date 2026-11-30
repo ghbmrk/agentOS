@@ -47,8 +47,46 @@ TRIES = 3
 LOADER_CONF = "timeout 0\neditor no\nsecure-boot-enroll off\n"
 # What the ESP may hold, besides the kernel and initrd the entry names. Anything else (a
 # loader/random-seed, a system token) would ship identical on every drive (HW-1).
-ESP_ALLOWED = (r"EFI/BOOT/[^/]+", r"EFI/systemd/[^/]+", r"loader/loader\.conf", r"loader/entries\.srel",
-               r"loader/entries/agentos_[^/]+\.conf")
+# IMG-boot-inputs-signed (#6908, ASSUMPTIONS I1): the ESP is writable by whoever holds the drive, so
+# each file the boot reads from it is a boot input, and each names the PCRs its content reaches. Every
+# such PCR must be one the TPM seal selects (tpmseal.BootPCRs): an edit then fails to unseal, and the
+# box's approval of a changed boot (tpmseal.SignBoot) reads PCRs 7, 9 and 12 from the event log.
+BOOT_INPUTS = (
+    # shim and systemd-boot: Secure Boot checks each against db and dbx (PCR 7), and the firmware
+    # measures each into PCR 4.
+    (r"EFI/BOOT/[^/]+", (4, 7)),
+    (r"EFI/systemd/[^/]+", (4, 7)),
+    # systemd-boot measures it into PCR 5, which no seal selects; each setting only picks or edits
+    # what the bound PCRs measure: the entry booted (4, 9, 12), the editor (12), key enrolment (7).
+    (r"loader/loader\.conf", (4, 7, 9, 12)),
+    # bootctl's marker; no boot stage reads it.
+    (r"loader/entries\.srel", ()),
+    # The entry: systemd-boot measures the command line it passes into PCR 12, the kernel's stub
+    # into 9; its kernel and initrd are ENTRY_INPUTS.
+    (r"loader/entries/agentos_[^/]+\.conf", (9, 12)),
+)
+ESP_ALLOWED = tuple(p for p, _ in BOOT_INPUTS)
+# The files the entry names: the Debian-signed kernel (Secure Boot, PCR 4) and the initrd, which the
+# kernel's stub measures into PCR 9 (it does not measure one loaded by an initrd= word, so SignBoot
+# refuses a boot without exactly one measured initrd).
+ENTRY_INPUTS = {"linux": (4, 7), "initrd": (9,)}
+BOOTPATH_GO = pathlib.Path(__file__).resolve().parent.parent / "broker" / "tpmseal" / "bootpath.go"
+
+
+def sealed_pcrs(go=BOOTPATH_GO):
+    """tpmseal.BootPCRs: the PCRs every approved boot path selects, read from the Go source."""
+    m = re.search(r"^var BootPCRs = \[\]uint\{([0-9, ]+)\}$", pathlib.Path(go).read_text(), re.M)
+    if not m:
+        raise ValueError("%s: no BootPCRs line" % go)
+    return {int(x) for x in m.group(1).split(",")}
+
+
+def boot_input_violations(inputs=BOOT_INPUTS, entry_inputs=ENTRY_INPUTS, go=BOOTPATH_GO):
+    """Boot inputs whose content reaches a PCR the seal does not select (#6908)."""
+    sealed = sealed_pcrs(go)
+    rows = list(inputs) + sorted(entry_inputs.items())
+    return ["%s reaches PCR %d, which the seal does not select (tpmseal.BootPCRs %s)" % (name, pcr, sorted(sealed))
+            for name, pcrs in rows for pcr in pcrs if pcr not in sealed]
 
 
 def usrhash(entry):
@@ -78,10 +116,11 @@ def initrd_files(entry):
 
 
 def esp_violations(paths, entry):
-    """ESP files outside the allowlist (HW-1). paths: every file on the ESP, relative."""
+    """ESP files outside the allowlist (HW-1), and boot inputs the seal does not read (#6908). paths: every
+    file on the ESP, relative."""
     allowed = set(boot_files(entry))
     return sorted(p for p in paths
-                  if p not in allowed and not any(re.fullmatch(a, p) for a in ESP_ALLOWED))
+                  if p not in allowed and not any(re.fullmatch(a, p) for a in ESP_ALLOWED)) + boot_input_violations()
 
 
 def options_line(entry):
@@ -150,6 +189,19 @@ def cmdline_violations(entry, conf=MKOSI_CONF):
                        % (key, val.split(":", 1)[0], ", ".join(SHIPPED_CREDENTIALS)))
         elif w not in allowed and not re.fullmatch(r"usrhash=[0-9a-f]{64}", w):
             out.append("%s: not in mkosi.conf's KernelCommandLine; add it there" % w[:80])
+    return out + cmdline_missing(entry, conf)
+
+
+def cmdline_missing(entry, conf=MKOSI_CONF):
+    """mkosi.conf's KernelCommandLine words the built entry does not pass, counted and compared as
+    cmdline_words splits them: each hardening word must reach the measured command line as often as
+    mkosi.conf lists it, which tpmseal.SignBoot requires again of every boot the box approves (#6908)."""
+    have, out = cmdline_words(entry), []
+    for w in config_cmdline(conf):
+        if w.replace('"', "") in have:
+            have.remove(w.replace('"', ""))
+        else:
+            out.append("%s: in mkosi.conf's KernelCommandLine, not in the boot entry" % w[:80])
     return out
 
 
@@ -959,7 +1011,7 @@ def main(out, version, drivers_json=None):
         sys.exit("ESP holds files outside the allowlist (HW-1): %s" % bad)
     bad = cmdline_violations(text)
     if bad:
-        sys.exit("boot entry has a kernel argument outside the allowlist (#1530): %s" % bad)
+        sys.exit("boot entry has a kernel argument outside the allowlist (#1530), or lacks one (#6908): %s" % bad)
     bad = swap_violations(partition_table(str(img))["partitions"], text)
     if bad:
         sys.exit("image could swap or keep the broker's memory (IMG-nodump): %s" % bad)

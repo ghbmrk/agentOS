@@ -36,7 +36,18 @@ import (
 	"github.com/ghbmrk/agentos/broker/tpmseal/swtpm"
 )
 
-var testPCRs = []uint{9, 12}
+// testPCRs holds tpmseal.BootPCRs and 14, so it is not the default.
+var testPCRs = []uint{4, 7, 9, 12, 14}
+
+// The image's command line and the two boot paths' as systemd-boot passes
+// them: usrhash= and initrd= added.
+const (
+	testCmdline = "quiet rw"
+	cmdlineA    = "quiet rw usrhash=" + hashA + " initrd=\\agentos\\initrd"
+	cmdlineB    = "quiet rw usrhash=" + hashB + " initrd=\\agentos\\initrd"
+	hashA       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	hashB       = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
 
 // box is a PC at first boot: a software TPM, empty state, and the Owner
 // Card's factors in root-only files.
@@ -46,13 +57,17 @@ type box struct {
 	c        config
 	pass     []byte
 	recovery []byte
+	eventLog string // the event log file each boot rewrites
 }
 
 func newBox(t *testing.T) *box {
 	t.Helper()
 	b := &box{t: t, sw: swtpm.Start(t)}
-	b.reboot()
 	dir := t.TempDir()
+	b.eventLog = filepath.Join(dir, "event-log")
+	b.reboot()
+	cmdline := filepath.Join(dir, "boot-cmdline")
+	noErr(t, os.WriteFile(cmdline, []byte(testCmdline+"\n"), 0o644))
 	b.pass = []byte("seven words from the owner card list")
 	b.recovery = make([]byte, seal.RecoveryLen)
 	get(rand.Read(b.recovery))
@@ -66,6 +81,7 @@ func newBox(t *testing.T) *box {
 		state: state, anchorDir: filepath.Join(kdir, "anchor"), log: filepath.Join(kdir, "log"),
 		host: "Test PC", passphrase: pf, recovery: rf, pcrs: testPCRs,
 		kernelUID: os.Getuid(), kernelGID: os.Getgid(), built: testBuilt,
+		bootCmdline: cmdline, eventLog: b.eventLog,
 	}
 	return b
 }
@@ -88,10 +104,15 @@ func get[T any](v T, err error) T {
 // reboot is a power cycle into the approved boot path. It also drops the
 // objects a cut TPM connection left loaded, as the kernel's resource
 // manager does when a process dies.
-func (b *box) reboot() {
+func (b *box) reboot() { b.boot(cmdlineA, "initrd-A") }
+
+// boot is a power cycle into the boot path that measures cmdline and
+// initrd, with its event log where enrollment reads it.
+func (b *box) boot(cmdline, initrd string) {
 	b.sw.Reboot()
-	b.sw.Measure(9, "initrd-A")
-	b.sw.Measure(12, "usrhash=aaaa quiet")
+	b.sw.MeasureBoot(cmdline, initrd)
+	b.sw.Measure(14, "MokList")
+	noErr(b.t, os.WriteFile(b.eventLog, b.sw.EventLog(), 0o600))
 }
 
 func (b *box) srk() []byte {
@@ -251,9 +272,7 @@ func TestEnrollThenBoot(t *testing.T) {
 		st.Close()
 	}
 	// Another boot path opens nothing through the tpm slot.
-	b.sw.Reboot()
-	b.sw.Measure(9, "initrd-EVIL")
-	b.sw.Measure(12, "usrhash=aaaa quiet")
+	b.boot(cmdlineA, "initrd-EVIL")
 	f := get(seal.Pinned(b.sw.TPM(), b.c.storePath()))
 	if _, err := seal.Unlock(b.c.storePath(), f); err == nil {
 		t.Fatal("another boot path unlocked the store")
@@ -883,7 +902,7 @@ func tpmPCRs(st *seal.Store) [][]uint {
 }
 
 // A rotation without -pcrs re-signs over the selection the box was enrolled
-// with (here 9,12, not the default), and the next boot still unlocks
+// with (here 4,7,9,12,14, not the default), and the next boot still unlocks
 // through the pins (#2959). A -pcrs that names another selection is refused
 // and changes nothing; the same selection in another order is the same.
 func TestRotateKeepsTheEnrolledPCRs(t *testing.T) {
@@ -910,7 +929,7 @@ func TestRotateKeepsTheEnrolledPCRs(t *testing.T) {
 		t.Fatalf("the new slot's selections are %v, want [%v]", got, testPCRs)
 	}
 
-	c.pcrs = []uint{12, 9}
+	c.pcrs = []uint{14, 12, 9, 7, 4}
 	noErr(t, rotate(c, b.sw.TPM()))
 	if got := tpmPCRs(b.enrolled()); len(got) != 1 || !slices.Equal(got[0], testPCRs) {
 		t.Fatalf("the new slot's selections are %v, want [%v]", got, testPCRs)
@@ -934,7 +953,7 @@ func TestRotateAfterTheCapOpensOnTheNextBoot(t *testing.T) {
 			slot, pols = sl.ID, sl.Policies
 		}
 	}
-	update := get(tpmseal.Sign(parseKey(t, st), testPCRs, [][]byte{swtpm.Predict("initrd-B"), swtpm.Predict("usrhash=bbbb quiet")}))
+	update := get(tpmseal.Sign(parseKey(t, st), testPCRs, append(swtpm.PredictBoot(cmdlineB, "initrd-B"), swtpm.Predict("MokList"))))
 	noErr(t, st.SetPolicies(slot, append(pols, update)))
 	st.Close()
 
@@ -950,9 +969,7 @@ func TestRotateAfterTheCapOpensOnTheNextBoot(t *testing.T) {
 	if now := b.who(); now == nil || bytes.Equal(now, old) {
 		t.Fatal("the rotation did not move the pins to a new key")
 	}
-	b.sw.Reboot()
-	b.sw.Measure(9, "initrd-B")
-	b.sw.Measure(12, "usrhash=bbbb quiet")
+	b.boot(cmdlineB, "initrd-B")
 	if now := b.who(); now == nil || bytes.Equal(now, old) {
 		t.Fatal("the update's boot path does not unlock under the new key")
 	}

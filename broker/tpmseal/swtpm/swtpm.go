@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/ghbmrk/agentos/broker/childproc"
 	"github.com/google/go-tpm/tpm2"
@@ -27,6 +28,7 @@ type TPM struct {
 	dir string
 	cmd *childproc.Cmd
 	tpm transport.TPMCloser
+	log []byte // the events LogEvent extended since the last power cycle
 }
 
 // Start runs a fresh TPM for the test. Without swtpm installed the test is
@@ -127,7 +129,87 @@ func (s *TPM) TPM() transport.TPM { return s.tpm }
 func (s *TPM) Reboot() {
 	s.t.Helper()
 	s.stop()
+	s.log = nil
 	s.start()
+}
+
+// LogEvent extends pcr with the SHA-256 digest of measured and records the
+// event, with data as its event data, in EventLog: what firmware's
+// HashLogExtendEvent does.
+func (s *TPM) LogEvent(pcr, typ uint32, measured, data []byte) {
+	s.t.Helper()
+	d := sha256.Sum256(measured)
+	s.extend(uint(pcr), d[:])
+	e := binary.LittleEndian.AppendUint32(nil, pcr)
+	e = binary.LittleEndian.AppendUint32(e, typ)
+	e = binary.LittleEndian.AppendUint32(e, 1)
+	e = binary.LittleEndian.AppendUint16(e, 0x000b)
+	e = append(e, d[:]...)
+	e = binary.LittleEndian.AppendUint32(e, uint32(len(data)))
+	s.log = append(s.log, append(e, data...)...)
+}
+
+// EventLog is this power cycle's TCG2 event log in the crypto-agile format:
+// the Spec ID event (SHA-1 and SHA-256 banks), then each LogEvent.
+func (s *TPM) EventLog() []byte {
+	spec := append([]byte("Spec ID Event03\x00"), make([]byte, 8)...)
+	spec = binary.LittleEndian.AppendUint32(spec, 2)
+	spec = append(spec, 0x04, 0, 20, 0, 0x0b, 0, 32, 0, 0)
+	h := binary.LittleEndian.AppendUint32(make([]byte, 4), 0x3)
+	h = append(h, make([]byte, 20)...)
+	h = binary.LittleEndian.AppendUint32(h, uint32(len(spec)))
+	return append(append(h, spec...), s.log...)
+}
+
+// UTF16 is s as systemd-boot passes load options: UTF-16LE with a NUL.
+func UTF16(s string) []byte {
+	var b []byte
+	for _, u := range append(utf16.Encode([]rune(s)), 0) {
+		b = binary.LittleEndian.AppendUint16(b, u)
+	}
+	return b
+}
+
+// Tagged is a TCG_PCClientTaggedEvent, as the Linux EFI stub logs.
+func Tagged(id uint32, data string) []byte {
+	b := binary.LittleEndian.AppendUint32(nil, id)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(data)+1))
+	return append(append(b, data...), 0)
+}
+
+// Variable is a UEFI_VARIABLE_DATA of EFI_GLOBAL_VARIABLE name, as the
+// firmware logs a Secure Boot variable into PCR 7.
+func Variable(name string, data []byte) []byte {
+	b := []byte{0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c}
+	n := utf16.Encode([]rune(name))
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(n)))
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(data)))
+	for _, u := range n {
+		b = binary.LittleEndian.AppendUint16(b, u)
+	}
+	return append(b, data...)
+}
+
+// MeasureBoot measures and logs a Type #1 boot as the box's stack does:
+// shim and systemd-boot measure the loader and kernel into PCR 4 and the
+// firmware the Secure Boot state, on, into 7; the kernel's EFI stub measures its
+// load options and then the initrd into 9; systemd-boot measures the
+// command line it passes into 12.
+func (s *TPM) MeasureBoot(cmdline, initrd string) {
+	s.t.Helper()
+	opts := UTF16(cmdline)
+	s.LogEvent(4, 0x80000003, []byte("systemd-boot and vmlinuz"), nil)
+	sb := Variable("SecureBoot", []byte{1})
+	s.LogEvent(7, 0x80000001, sb, sb)
+	s.LogEvent(12, 0xd, opts, opts)
+	s.LogEvent(9, 0x6, opts, Tagged(0x8f3b22ed, "LOADED_IMAGE::LoadOptions"))
+	s.LogEvent(9, 0x6, []byte(initrd), Tagged(0x8f3b22ec, "Linux initrd"))
+}
+
+// PredictBoot is what BootPCRs read (index order) after MeasureBoot.
+func PredictBoot(cmdline, initrd string) [][]byte {
+	opts := string(UTF16(cmdline))
+	return [][]byte{Predict("systemd-boot and vmlinuz"), Predict(string(Variable("SecureBoot", []byte{1}))), Predict(opts, initrd), Predict(opts)}
 }
 
 // Measure extends pcr (SHA-256 bank) with the digest of data, as a boot
@@ -135,11 +217,16 @@ func (s *TPM) Reboot() {
 func (s *TPM) Measure(pcr uint, data string) {
 	s.t.Helper()
 	d := sha256.Sum256([]byte(data))
+	s.extend(pcr, d[:])
+}
+
+func (s *TPM) extend(pcr uint, d []byte) {
+	s.t.Helper()
 	_, err := tpm2.PCRExtend{
 		PCRHandle: tpm2.AuthHandle{Handle: tpm2.TPMHandle(pcr), Auth: tpm2.PasswordAuth(nil)},
 		Digests: tpm2.TPMLDigestValues{Digests: []tpm2.TPMTHA{{
 			HashAlg: tpm2.TPMAlgSHA256,
-			Digest:  d[:],
+			Digest:  d,
 		}}},
 	}.Execute(s.tpm)
 	if err != nil {

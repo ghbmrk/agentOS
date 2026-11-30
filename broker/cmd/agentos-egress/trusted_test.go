@@ -38,9 +38,19 @@ func (cardFactor) Enroll() (vault.Slot, []byte, error) {
 func (cardFactor) KEK(vault.Slot) ([]byte, error) { return bytes.Repeat([]byte{7}, vault.KeySize), nil }
 
 // The trusted host's boot path, measured as S7's Type #1 boot does:
-// Secure Boot state into PCR 7, initrd into 9, kernel command line (with
-// the /usr root hash) into 12.
-var testPCRs = []uint{7, 9, 12}
+// loader and kernel into PCR 4, Secure Boot state into 7, initrd into 9,
+// kernel command line (with the /usr root hash) into 12 (tpmseal.BootPCRs).
+var testPCRs = []uint{4, 7, 9, 12}
+
+// testCmdline is the image's command line, and fullCmdline what
+// systemd-boot passes for a test's short one: the root hash written out
+// and the initrd named.
+const testCmdline = "quiet"
+
+func fullCmdline(c string) string {
+	return strings.NewReplacer("usrhash=aaaa", "usrhash="+strings.Repeat("a", 64),
+		"usrhash=bbbb", "usrhash="+strings.Repeat("b", 64)).Replace(c) + ` initrd=\agentos\initrd`
+}
 
 // secureBoot is the PC's Secure Boot state (db, dbx) as PCR 7 measures it.
 const secureBoot = "sb-db-2026"
@@ -49,9 +59,9 @@ func bootPC(s *swtpm.TPM, initrd, cmdline string) { bootSB(s, secureBoot, initrd
 
 func bootSB(s *swtpm.TPM, sb, initrd, cmdline string) {
 	s.Reboot()
-	s.Measure(7, sb)
-	s.Measure(9, initrd)
-	s.Measure(12, cmdline)
+	s.MeasureBoot(fullCmdline(cmdline), initrd)
+	db := swtpm.Variable("db", []byte(sb))
+	s.LogEvent(7, 0x80000001, db, db)
 }
 
 func bootGood(s *swtpm.TPM) { bootPC(s, "initrd-A", "usrhash=aaaa quiet") }
@@ -110,10 +120,13 @@ func (r *pcRig) start(t *testing.T, pc *swtpm.TPM) {
 			keysPath:   r.keys,
 			policyPath: filepath.Join(r.dir, "vault.pcrpolicy"),
 			pcrs:       testPCRs,
-			name:       "Test PC",
-			release:    func() string { return r.release },
-			now:        r.clk.now,
-			notify:     func(s string) { r.notes = append(r.notes, s) },
+			boot: func() (tpmseal.Boot, error) {
+				return tpmseal.Boot{Cmdline: testCmdline, Log: pc.EventLog()}, nil
+			},
+			name:    "Test PC",
+			release: func() string { return r.release },
+			now:     r.clk.now,
+			notify:  func(s string) { r.notes = append(r.notes, s) },
 		}
 	}
 	c, err := newCustody(&custody{
@@ -765,7 +778,7 @@ func TestKeepTrustedOverTheUnlockSocket(t *testing.T) {
 		json.Unmarshal(w.Body.Bytes(), &out)
 		return out
 	}
-	bootPC(r.tpm, "initrd-A", "usrhash=aaaa quiet init=/bin/sh")
+	bootPC(r.tpm, "initrd-B", "usrhash=bbbb quiet")
 	r.start(t, r.tpm)
 	if out := call("GET", "/status", nil); out["boot_changed"] != true || out["updated"] != false {
 		t.Fatalf("status after a changed boot path: %v", out)

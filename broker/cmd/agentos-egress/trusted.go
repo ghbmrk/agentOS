@@ -114,6 +114,9 @@ type tpmHost struct {
 	keysPath   string
 	policyPath string
 	pcrs       []uint
+	// boot reads what an approval checks the running boot against: the
+	// image's command line and the firmware's event log (tpmseal.Boot).
+	boot func() (tpmseal.Boot, error)
 	// name is this PC's product name, shown to the owner.
 	name string
 	// release is the running image's version (os-release IMAGE_VERSION).
@@ -787,11 +790,7 @@ func (h *tpmHost) enroll(v *vault.Vault, pin string) (_ string, err error) {
 	defer t.Close()
 	// Approve the boot path running now: the owner is making this PC
 	// trusted as it is (CRED-9).
-	vals, err := tpmseal.ReadPCRs(t, h.pcrs)
-	if err != nil {
-		return "", err
-	}
-	p, err := tpmseal.Sign(key, h.pcrs, vals)
+	p, vals, err := h.signCurrent(t, key)
 	if err != nil {
 		return "", err
 	}
@@ -979,11 +978,7 @@ func (h *tpmHost) approve(v *vault.Vault) error {
 		return err
 	}
 	defer t.Close()
-	vals, err := tpmseal.ReadPCRs(t, h.pcrs)
-	if err != nil {
-		return err
-	}
-	p, err := tpmseal.Sign(key, h.pcrs, vals)
+	p, vals, err := h.signCurrent(t, key)
 	if err != nil {
 		return err
 	}
@@ -1173,6 +1168,22 @@ func (h *tpmHost) list() ([]hostInfo, error) {
 	return out, nil
 }
 
+// signCurrent approves the boot this PC is running, once its event log
+// shows the image's command line measured (tpmseal.SignBoot), and
+// returns the PCR values it approved.
+func (h *tpmHost) signCurrent(t transport.TPM, key *ecdsa.PrivateKey) (tpmseal.Policy, [][]byte, error) {
+	b, err := h.boot()
+	if err != nil {
+		return tpmseal.Policy{}, nil, err
+	}
+	p, err := tpmseal.SignBoot(t, key, h.pcrs, b)
+	if err != nil {
+		return tpmseal.Policy{}, nil, err
+	}
+	vals, err := tpmseal.ReadPCRs(t, p.PCRs)
+	return p, vals, err
+}
+
 // newTPMHost returns this PC's TPM as a trusted host, or nil when the PC
 // has none (every boot is then an unknown host).
 func newTPMHost(tpmPath, vaultPath, keysPath, policyPath string, pcrs []uint) trustedHost {
@@ -1188,10 +1199,13 @@ func newTPMHost(tpmPath, vaultPath, keysPath, policyPath string, pcrs []uint) tr
 		keysPath:   keysPath,
 		policyPath: policyPath,
 		pcrs:       pcrs,
-		name:       productName(),
-		release:    imageVersion,
-		now:        time.Now,
-		notify:     func(s string) { log.Print(s) },
+		boot: func() (tpmseal.Boot, error) {
+			return tpmseal.ReadBoot(tpmseal.BootCmdlineFile, tpmseal.EventLogFile)
+		},
+		name:    productName(),
+		release: imageVersion,
+		now:     time.Now,
+		notify:  func(s string) { log.Print(s) },
 	}
 }
 

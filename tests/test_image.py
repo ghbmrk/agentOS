@@ -2991,7 +2991,10 @@ class NoDumpTest(unittest.TestCase):
         self.assertEqual(finish.config_cmdline(conf), ["quiet", "systemd.run=/bin/sh", "init=/bin/sh", "x=1",
                                                        "rdinit=/s", "rd.systemd.run=/s"])
         one = "options quiet x=1 %s\n"
-        self.assertEqual(finish.cmdline_violations(one % "", conf), [])
+        # Every listed word must also be in the entry (#6908): only those missing are refused here.
+        self.assertEqual(finish.cmdline_violations(one % "", conf),
+                         ["%s: in mkosi.conf's KernelCommandLine, not in the boot entry" % w
+                          for w in ("systemd.run=/bin/sh", "init=/bin/sh", "rdinit=/s", "rd.systemd.run=/s")])
         for bad in ("systemd.run=/bin/sh", "init=/bin/sh", "rdinit=/s", "rd.systemd.run=/s", "Hostname=y", "rw"):
             with self.subTest(listed=bad):
                 self.assertNotEqual(finish.cmdline_violations(one % bad, conf), [])
@@ -3005,7 +3008,8 @@ class NoDumpTest(unittest.TestCase):
             with self.subTest(listed=bad):
                 conf.write_text("[Content]\nKernelCommandLine=quiet x=1 %s\n" % bad)
                 self.assertIn(bad, finish.config_cmdline(conf))
-                self.assertEqual(finish.cmdline_violations(one % "", conf), [])
+                self.assertEqual(finish.cmdline_violations(one % "", conf),
+                                 ["%s: in mkosi.conf's KernelCommandLine, not in the boot entry" % bad])
                 v = finish.cmdline_violations(one % bad, conf)
                 self.assertEqual(len(v), 1, v)
                 self.assertNotIn("not in mkosi.conf", v[0])
@@ -3105,6 +3109,7 @@ class NoDumpTest(unittest.TestCase):
                 unittest.mock.patch.multiple(finish, subprocess=Proc, esp_offset=lambda img: 0,
                                              counted_entry=lambda src, v: ("a+3.conf", entry),
                                              esp_violations=lambda paths, text: [],
+                                             cmdline_violations=lambda text: [],
                                              swap_violations=lambda parts, text: [],
                                              partition_table=lambda img: {"partitions": []},
                                              quota_violations=quota):

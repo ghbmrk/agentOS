@@ -8,7 +8,15 @@
 # byte-identical to the one the package installed (#4677). And each installed path's package, as
 # agentos.dpkg-owners ({path: package}, drop.py's owners()): image/import_sweep.py records the package and
 # version of each file its allow file pins (#6448). No copied file is in SHA256SUMS.
+# And the image's kernel command line, mkosi.conf's KernelCommandLine as mkosi read it, onto the
+# verified /usr: enrollment and "keep this PC trusted" approve a boot only when the firmware's event
+# log shows exactly these words measured, with usrhash= and initrd= (tpmseal.SignBoot, #6908).
 set -eu
+python3 -I -c 'import json, os, sys
+w = json.load(open(os.environ["MKOSI_CONFIG"]))["KernelCommandLine"]
+if not (isinstance(w, list) and w and all(isinstance(x, str) and x.isprintable() and x.isascii() for x in w)):
+    sys.exit("mkosi.postinst: KernelCommandLine is not a list of printable words: %r" % (w,))
+sys.stdout.write(" ".join(w) + "\n")' > "$BUILDROOT/usr/lib/agentos/boot-cmdline"
 python3 "$SRCDIR/drop.py" "$BUILDROOT"
 cp "$BUILDROOT/var/lib/dpkg/status" "$OUTPUTDIR/agentos.dpkg-status"
 cp "$BUILDROOT/usr/lib/os-release" "$OUTPUTDIR/agentos.os-release"
