@@ -1306,16 +1306,19 @@ func TestCapChangesAreLoosenings(t *testing.T) {
 		}
 		// Beside a closed-list tightening the cap change still makes a
 		// loosening, so a Classify blind to caps fails here.
-		mixed, _ := Apply(next, Op{Kind: CutVendorCloud, Device: "tv"})
+		mixed, ok := Apply(next, Op{Kind: CutVendorCloud, Device: "tv"})
+		if !ok {
+			t.Errorf("%s: cutting the TV's cloud does not apply", name)
+		}
 		if c := Classify(base, mixed); c.Tightening {
 			t.Errorf("%s beside cutting the TV's cloud: %+v, want a loosening", name, c)
 		}
 	}
 	// A tightening still classifies as one beside the caps, so they do not
 	// block the closed list.
-	next, _ := Apply(base, Op{Kind: CutVendorCloud, Device: "tv"})
-	if c := Classify(base, next); !c.Tightening {
-		t.Errorf("cutting the TV's cloud with caps set: %+v", c)
+	next, ok := Apply(base, Op{Kind: CutVendorCloud, Device: "tv"})
+	if c := Classify(base, next); !ok || !c.Tightening {
+		t.Errorf("cutting the TV's cloud with caps set: %v %+v", ok, c)
 	}
 }
 
