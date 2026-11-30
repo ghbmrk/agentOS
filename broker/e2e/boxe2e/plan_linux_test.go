@@ -222,7 +222,7 @@ func TestGuestTaskSignsInToThePlan(t *testing.T) {
 	}{
 		"link off the auth host": {&fakeBox{stub: codexstub.New(), offer: true, host: "auth.openai.com.evil.example"}, `host "auth.openai.com.evil.example"`},
 		"token on a page":        {&fakeBox{stub: codexstub.New(), offer: true, host: "auth.openai.com", leak: true}, "provider token: GET /status"},
-		"a refused call":         {&fakeBox{stub: codexstub.New(), offer: true, host: "auth.openai.com", stray: true}, "the provider refused 1 calls"},
+		"a refused call":         {&fakeBox{stub: codexstub.New(), offer: true, host: "auth.openai.com", stray: true}, "the provider refused 1 call(s)"},
 	} {
 		err := ok(c.f)
 		if err == nil || strings.HasPrefix(err.Error(), notDriven) {
@@ -231,6 +231,8 @@ func TestGuestTaskSignsInToThePlan(t *testing.T) {
 			t.Errorf("%s: %v does not say %q", name, err, c.says)
 		}
 	}
+
+	signInChecks(t)
 }
 
 // The sign-in output is read from the newest provider worker's upper
