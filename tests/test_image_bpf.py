@@ -142,6 +142,22 @@ class BpfTest(unittest.TestCase):
                 self.assertIn(self.unit_refusal(name, self.after(rel)), got)
         self.assertEqual(self.got((UNITS + "run-.service.d/10-own.conf", "[Service]\nNice=1\n")), [])
 
+    def test_an_alias_is_read_with_the_unit_it_names(self):
+        # Debian ships udev.service -> systemd-udevd.service; etc holds dbus-org.* links with absolute targets.
+        write(self.root, UNITS + "x-y.service", "[Service]\nExecStart=/usr/bin/true\n")
+        for rel, target in ((UNITS + "x-z.service", "x-y.service"),
+                            ("etc/systemd/system/x-w.service", "/" + UNITS + "x-y.service")):
+            link = self.root / rel
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+        self.assertEqual(check.bpf_aliases(self.root, check.unit_dirs(str(self.root))[0]),
+                         {"x-z.service": "x-y.service", "x-w.service": "x-y.service"})
+        self.assertEqual(self.got(), [])
+        # A drop-in under the alias's name applies to the unit, so it is held there.
+        rel = UNITS + "x-z.service.d/zz.conf"
+        self.assertEqual(self.got((rel, "[Service]\nSystemCallFilter=\n")),
+                         [self.unit_refusal("x-y.service", self.after(rel))])
+
     def test_an_instance_drop_in_is_held_for_that_instance(self):
         self.assertEqual(self.got((UNITS + "a@.service", "[Service]\nExecStart=/usr/bin/true %i\n"),
                                   (UNITS + "a@b-c.service.d/zz.conf", "[Service]\nSystemCallFilter=\n")),

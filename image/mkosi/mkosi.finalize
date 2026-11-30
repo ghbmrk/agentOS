@@ -3413,9 +3413,9 @@ def bpf_unit_names(root, dirs):
     return sorted(names)
 
 
-def bpf_dropins(root, name):
-    """Every drop-in systemd 257.13 applies to NAME (dropin.c unit_file_find_dirs): NAME's, its template's for
-    an instance, each "-" prefix of the part before "@", and the type-wide one, sorted by file name."""
+def bpf_dropin_names(name):
+    """The names whose .d directories hold drop-ins for NAME (dropin.c unit_file_find_dirs): NAME, its
+    template's for an instance, and each "-" prefix of the part before "@"."""
     stem, typ = name.rsplit(".", 1)
     names = [name]
     if "@" in stem and not stem.endswith("@"):
@@ -3426,13 +3426,51 @@ def bpf_dropins(root, name):
         while True:
             dash = prefix.rfind("-")
             if dash <= 0:
-                return conf_files(root, ["%s/%s.d" % (d, n) for d in UNIT_PATHS for n in names]
-                                  + ["%s/%s.d" % (d, typ) for d in UNIT_PATHS])
+                return names
             if dash + 1 < len(prefix) or chopped:
                 prefix = prefix[:dash + 1]
                 break
             prefix, chopped = prefix[:dash], True
         names.append(prefix + "." + typ)
+
+
+def bpf_dropins(root, name, aliases=()):
+    """Every drop-in systemd 257.13 applies to unit NAME, also named ALIASES: each name's directories
+    (bpf_dropin_names) and the type-wide one, in one list sorted by file name (unit_file_find_dropin_paths
+    reads every name of the unit)."""
+    typ = name.rsplit(".", 1)[1]
+    names = list(dict.fromkeys(n for a in (name,) + tuple(aliases) for n in bpf_dropin_names(a)))
+    return conf_files(root, ["%s/%s.d" % (d, n) for d in UNIT_PATHS for n in names]
+                      + ["%s/%s.d" % (d, typ) for d in UNIT_PATHS])
+
+
+def bpf_aliases(root, dirs):
+    """{alias: unit name} for each unit-directory link to another unit file of the same type: systemd loads
+    the target under both names, so the alias is read with its unit, never alone (a mask is not one)."""
+    out = {}
+    for d in dirs:
+        try:
+            listed = tree_listdir(str(root), d)
+        except OSError:
+            continue
+        for n in listed:
+            rel = d + "/" + n
+            try:
+                st = tree_lstat(str(root), rel)
+                target = tree_readlink(str(root), rel) if st is not None and stat.S_ISLNK(st.st_mode) else None
+            except OSError:
+                continue
+            if target is None or target == MASK:
+                continue
+            t = target.rstrip("/").rsplit("/", 1)[-1]
+            if t != n and t.rsplit(".", 1)[-1] == n.rsplit(".", 1)[-1] and n.endswith((".service", ".socket")):
+                out.setdefault(n, t)
+    for n in list(out):  # an alias of an alias names the unit at the end of the chain
+        seen = {n}
+        while out[n] in out and out[n] not in seen:
+            seen.add(out[n])
+            out[n] = out[out[n]]
+    return out
 
 
 def bpf_violations(root):
@@ -3446,14 +3484,17 @@ def bpf_violations(root):
         out.append("%s: kernel.unprivileged_bpf_disabled is %s; must be 1, so no unprivileged process loads an "
                    "eBPF program and root cannot allow one again (#6826)" % (BPF_SYSCTL.rsplit("/", 1)[-1], v))
     dirs = unit_dirs(str(root))[0]
+    aliases = bpf_aliases(root, dirs)
     for name in bpf_unit_names(root, dirs):
+        if name in aliases:
+            continue  # read with the unit it names
         stem, typ = name.rsplit(".", 1)
         own = name if "@" not in stem or stem.endswith("@") else stem.split("@", 1)[0] + "@." + typ
         unit = next((Conf(str(root), d + "/" + n) for n in (name, own) for d in dirs
                      if tree_lstat(str(root), d + "/" + n)), None)
         if unit is not None and unit.is_link() and tree_readlink(str(root), unit.rel) == MASK:
             continue
-        files = ([] if unit is None else [unit]) + bpf_dropins(root, name)
+        files = ([] if unit is None else [unit]) + bpf_dropins(root, name, [a for a, t in aliases.items() if t == name])
         try:
             section = "Socket" if typ == "socket" else "Service"
             for line in bpf_unprivileged_why(files, section):
