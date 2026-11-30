@@ -1001,7 +1001,7 @@ def soak_env_problems(ci, soak):
     broker-race installs that it lacks, a different subordinate-id step, or a different go test
     timeout. Empty when none."""
     race, job = job_body(ci, "broker-race"), job_body(soak, "soak")
-    installs = lambda body: set(re.findall(r"apt-get install -yq ([\w.-]+)", body))
+    installs = lambda body: set(re.findall(r"apt-get (?:\$APT_OPTS )?install -yq ([\w.-]+)", body))
     problems = ["soak lacks %s" % p for p in sorted(installs(race) - installs(job) - RACE_AUDIT_ONLY)]
     sub = "      - name: Subordinate ids for the canary sandbox\n"
     if sub not in race or sub not in job:
@@ -1014,6 +1014,17 @@ def soak_env_problems(ci, soak):
     timeouts = lambda body: re.findall(r"go test [^\n]*?-timeout (\S+)", body)
     if not timeouts(job) or set(timeouts(job)) != set(timeouts(race)):
         problems.append("go test timeouts %r, ci's %r" % (timeouts(job), timeouts(race)))
+    # CI-soak-green-fu (#6728): CI makes a test fail, not skip, on a missing tool only where its
+    # AGENTOS_REQUIRE_* key is set, so both test steps set the same keys.
+    names = ("Tests (race detector)", "Soak (full runs, shuffled, until time is up)")
+    tests = [body.split("      - name: %s\n" % n, 1) for body, n in zip((race, job), names)]
+    if any(len(t) < 2 for t in tests):
+        problems.append("no test step named %r in broker-race and %r in soak" % names)
+    else:
+        race_keys, soak_keys = (set(re.findall(r"\b(AGENTOS_REQUIRE_\w+)\s*[:=]", re.split(r"\n      - ", t[1], maxsplit=1)[0]))
+                                for t in tests)
+        problems += ["soak lacks %s" % k for k in sorted(race_keys - soak_keys)]
+        problems += ["broker-race lacks %s" % k for k in sorted(soak_keys - race_keys)]
     return problems
 
 
@@ -1026,6 +1037,45 @@ def soak_target_problems(soak, broker):
         if not re.search(r"(?m)^func %s\(\w+ \*testing\.F\)" % target, src):
             problems.append("%s %s" % (pkg, target))
     return problems
+
+
+# CI-soak-green-fu (#6728): each broker Fuzz function that no soak.yml matrix entry runs, and why.
+# ci's `go test` runs every one's seed corpus; only the matrix fuzzes for hours.
+_SLOT = "reads bytes from outside the trusted base; waits for a soak slot (one 3 h target at a time, #6854)"
+_OLD = "old core, frozen and being deleted (D-139)"
+_MODEL = "a model check of the package's own state over generated operations, not a parser of outside bytes"
+SOAK_UNFUZZED = {
+    "camwire FuzzBundle": _SLOT, "camwire FuzzFrame": _SLOT, "camwire FuzzManifest": _SLOT,
+    "clerk/camera FuzzStatusFrame": _SLOT, "clerk/devslot FuzzWire": _SLOT,
+    "clerk/homekit FuzzAccessoriesJSON": _SLOT, "clerk/homekit FuzzResponse": _SLOT,
+    "clerk/homekit FuzzSessionFrame": _SLOT, "clerk/homekit FuzzSessionRoundTrip": _SLOT,
+    "clerk/homekit FuzzTLV8": _SLOT, "clerk/inbox FuzzPostURL": _SLOT,
+    "clerk/inbox/imapsmtp FuzzPreauth": _SLOT, "clerk/inbox/imapsmtp FuzzServerFraming": _SLOT,
+    "clerk/inbox/imapsmtp FuzzTheFilter": _SLOT, "clerk/seal FuzzParse": _SLOT,
+    "clerk/withings FuzzReassemble": _SLOT, "cmd/agentos-camdecode/camdecode FuzzH264Feed": _SLOT,
+    "cmd/agentos-camdecode/camdecode FuzzThermalFrame": _SLOT, "edgelink FuzzReadFrame": _SLOT,
+    "enforcer/channel FuzzParse": _SLOT, "enforcer/mdns FuzzParse": _SLOT, "enforcer/radio FuzzUp": _SLOT,
+    "enforcer/radio/ble FuzzDecode": _SLOT, "netguard FuzzCheck": _SLOT, "netguard FuzzSourcesRead": _SLOT,
+    "speech FuzzClient": _SLOT, "vision FuzzVisionReply": _SLOT,
+    "grants FuzzApprovals": _OLD, "vault FuzzSlots": _OLD,
+    "localsrv FuzzSessions": _MODEL, "netguard FuzzGatewayPolicy": _MODEL, "test/keydiff FuzzKeyDiff": _MODEL,
+}
+
+
+def soak_coverage_problems(soak, broker, unfuzzed):
+    """Broker Fuzz functions in neither the soak fuzz matrix nor `unfuzzed`, and `unfuzzed`
+    entries that the matrix runs or that name no Fuzz function; empty when none."""
+    found = set()
+    for f in broker.rglob("*_test.go"):
+        rel = f.parent.relative_to(broker)
+        if rel.parts[:1] in (("vendor",), ("third_party",)):
+            continue
+        found |= {"%s %s" % (rel.as_posix(), t) for t in
+                  re.findall(r"(?m)^func (Fuzz\w*)\(\w+ \*testing\.F\)", f.read_text())}
+    matrix = {"%s %s" % m for m in re.findall(r"\{ pkg: ([\w/-]+), target: (\w+) \}", job_body(soak, "fuzz"))}
+    return (["not fuzzed and not listed: %s" % t for t in sorted(found - matrix - set(unfuzzed))]
+            + ["listed but in the matrix: %s" % t for t in sorted(matrix & set(unfuzzed))]
+            + ["listed but no such Fuzz function: %s" % t for t in sorted(set(unfuzzed) - found)])
 
 
 def step_script(text, job, step):
@@ -1048,6 +1098,60 @@ def gate_runs(cancelled, result, packages):
                  ("needs.claimed.outputs.packages", "packages"), ("&&", " and "), ("||", " or ")):
         expr = expr.replace(k, v)
     return eval(expr, {"__builtins__": {}}, {"cancelled": cancelled, "result": result, "packages": packages})
+
+
+# CI-apt-timeout (#6581): a stalled mirror held image's stage job in `apt-get update` to its 90-minute
+# timeout. Every apt-get call passes $APT_OPTS, which the workflow sets to these bounds.
+APT_OPTS = "-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+APT_CALL = re.compile(r"\bapt-get\b")
+APT_BOUNDED = re.compile(r"\bapt-get \$APT_OPTS ")
+APT_OTHER = re.compile(r"\b(?:apt|aptitude)\s+(?:-\S+\s+)*(?:update|install|upgrade|full-upgrade|dist-upgrade)\b")
+
+
+def apt_problems(text):
+    """Return each apt call in a workflow that can wait on a mirror without the APT_OPTS bounds; empty when none can.
+    A call is bounded when it reads `apt-get $APT_OPTS ` and the step's env (step, then job, then
+    workflow, as Actions resolves it) sets APT_OPTS to exactly APT_OPTS."""
+    import yaml
+    doc = yaml.safe_load(text) or {}
+    top = doc.get("env") or {}
+    out = []
+    for job, spec in (doc.get("jobs") or {}).items():
+        for n, step in enumerate(spec.get("steps") or []):
+            run = step.get("run") or ""
+            code = [l for l in run.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+            calls = [l for l in code if APT_CALL.search(l) or APT_OTHER.search(l)]
+            if not calls:
+                continue
+            where = "%s step %d (%s)" % (job, n, step.get("name") or "unnamed")
+            env = {**top, **(spec.get("env") or {}), **(step.get("env") or {})}
+            if env.get("APT_OPTS") != APT_OPTS:
+                out.append("%s: APT_OPTS is %r, not the bounds" % (where, env.get("APT_OPTS")))
+            for l in calls:
+                if APT_OTHER.search(l) or len(APT_CALL.findall(l)) != len(APT_BOUNDED.findall(l)):
+                    out.append("%s: unbounded apt call: %s" % (where, l.strip()))
+    return out
+
+
+# image.yml's jobs that read build's release artifacts and run past a failed build (#1984). When build
+# was skipped or cancelled, no artifact exists, so their first step stops with that cause (#6581).
+BUILD_GUARD_JOBS = ("reproduce", "image-vulncheck")
+BUILD_GUARD_IF = "${{ needs.build.result == 'skipped' || needs.build.result == 'cancelled' }}"
+
+
+def build_guard_problems(text):
+    """Return each image.yml artifact consumer whose first step is not the build-result guard; empty when none."""
+    import yaml
+    jobs = (yaml.safe_load(text) or {}).get("jobs") or {}
+    out = []
+    for job in BUILD_GUARD_JOBS:
+        steps = (jobs.get(job) or {}).get("steps") or [{}]
+        first = steps[0]
+        run = first.get("run") or ""
+        if first.get("if") != BUILD_GUARD_IF or (first.get("env") or {}).get("RESULT") != "${{ needs.build.result }}" \
+                or not run.rstrip().endswith("exit 1") or "::error::" not in run:
+            out.append("%s does not stop first on a skipped or cancelled build" % job)
+    return out
 
 
 class WorkflowTest(unittest.TestCase):
@@ -1159,6 +1263,47 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(supersede_problems("premerge.yml", premerge), [])
         self.assertTrue(supersede_problems("premerge.yml", premerge.replace(
             "\njobs:\n", "\njobs:\n  x:\n    concurrency:\n      group: x\n      cancel-in-progress: true\n", 1)))
+
+    def test_every_apt_call_is_bounded(self):
+        for f in sorted(WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=f.name):
+                self.assertEqual(apt_problems(f.read_text()), [])
+
+    def test_apt_check_catches_each_edit(self):
+        text = (WORKFLOWS / "image.yml").read_text()
+        self.assertIn("sudo apt-get $APT_OPTS update -q\n", text)
+        self.assertIn('  APT_OPTS: "%s"\n' % APT_OPTS, text)
+        mutants = {
+            "bare update": text.replace("sudo apt-get $APT_OPTS update -q\n", "sudo apt-get update -q\n", 1),
+            "bare install": text.replace("sudo apt-get $APT_OPTS install", "sudo apt-get install", 1),
+            "apt, not apt-get": text.replace("sudo apt-get $APT_OPTS update -q\n", "sudo apt update -q\n", 1),
+            "second call on a line": text.replace("sudo apt-get $APT_OPTS update -q\n",
+                                                  "sudo apt-get $APT_OPTS update -q && sudo apt-get install -yq jq\n", 1),
+            "no workflow env": text.replace('  APT_OPTS: "%s"\n' % APT_OPTS, ""),
+            "no retries": text.replace('APT_OPTS: "-o Acquire::Retries=3 ', 'APT_OPTS: "'),
+            "job env clears it": text.replace("\n    env:\n      DISK_NEED_GB:", "\n    env:\n      APT_OPTS: ''\n      DISK_NEED_GB:", 1),
+            "step env clears it": text.replace("      - name: Install staging tools\n",
+                                               "      - name: Install staging tools\n        env:\n          APT_OPTS: ''\n", 1),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(mutant, text)
+                self.assertNotEqual(apt_problems(mutant), [])
+
+    def test_build_consumers_stop_first_on_a_missing_build(self):
+        text = (WORKFLOWS / "image.yml").read_text()
+        self.assertEqual(build_guard_problems(text), [])
+        guard = "        if: %s\n" % BUILD_GUARD_IF
+        self.assertEqual(text.count(guard), len(BUILD_GUARD_JOBS))
+        mutants = {
+            "guard skipped on cancel": text.replace(guard, "        if: ${{ needs.build.result == 'skipped' }}\n", 1),
+            "guard passes": text.replace("the cause is in the stage or build job\" >&2\n          exit 1\n",
+                                         "the cause is in the stage or build job\" >&2\n", 1),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(mutant, text)
+                self.assertNotEqual(build_guard_problems(mutant), [])
 
     def test_triggers_read_as_github_reads_them(self):
         # CI-rerun-guard-rest-fu (#5377): YAML 1.1 reads a plain `on` as true, so a workflow may
@@ -1935,13 +2080,24 @@ class WorkflowTest(unittest.TestCase):
         # lacked, and CI makes a missing tool fail the test. A step dropped from either side fails here.
         ci, soak = ((WORKFLOWS / n).read_text() for n in ("ci.yml", "soak.yml"))
         self.assertEqual(soak_env_problems(ci, soak), [])
-        for bad in (soak.replace("apt-get install -yq dnsmasq-base", "true", 1),
+        for bad in (soak.replace("apt-get $APT_OPTS install -yq dnsmasq-base", "true", 1),
                     soak.replace("      - name: Subordinate ids for the canary sandbox\n", "      - name: ids\n", 1),
                     soak.replace("--add-subuids 100000-165535", "--add-subuids 1-2", 1),
                     soak.replace("-count=1 -timeout 25m ./...", "-count=1 ./...", 1)):
             self.assertNotEqual(soak_env_problems(ci, bad), [])
-        newtool = ci.replace("run: sudo apt-get install -yq dnsmasq-base", "run: sudo apt-get install -yq newtool", 1)
+        newtool = ci.replace("run: sudo apt-get $APT_OPTS install -yq dnsmasq-base", "run: sudo apt-get $APT_OPTS install -yq newtool", 1)
         self.assertEqual(soak_env_problems(newtool, soak), ["soak lacks newtool"])
+        # CI-soak-green-fu (#6728, Potency 1 on #6725): a REQUIRE key on one test step and not the other.
+        env = '\n          AGENTOS_REQUIRE_SWTPM: "1"\n'
+        self.assertEqual(soak_env_problems(ci.replace(env, env + '          AGENTOS_REQUIRE_SYSTEMD: "1"\n', 1), soak),
+                         ["soak lacks AGENTOS_REQUIRE_SYSTEMD"])
+        self.assertEqual(soak_env_problems(ci, soak.replace(env, env + '          AGENTOS_REQUIRE_BWRAP: "1"\n', 1)),
+                         ["broker-race lacks AGENTOS_REQUIRE_BWRAP"])
+        self.assertEqual(soak_env_problems(ci, soak.replace(env, "\n", 1)), ["soak lacks AGENTOS_REQUIRE_SWTPM"])
+        inline = "        run: AGENTOS_REQUIRE_IPV6=1 python3 -I ../tools/race_reads.py run"
+        self.assertEqual(soak_env_problems(ci.replace("        run: python3 -I ../tools/race_reads.py run", inline, 1), soak),
+                         ["soak lacks AGENTOS_REQUIRE_IPV6"])
+        self.assertNotEqual(soak_env_problems(ci, soak.replace("      - name: Soak (full runs", "      - name: Run (full runs", 1)), [])
 
     def test_soak_failures_become_annotations(self):
         # CI-soak-green (#190): run 54's race failures were readable only from its artifact and step
@@ -1984,6 +2140,25 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(soak_target_problems(bad, broker), ["mail FuzzParse"])
         bad = soak.replace("target: FuzzParseReply }", "target: FuzzGone }", 1)
         self.assertEqual(soak_target_problems(bad, broker), ["owner FuzzGone"])
+
+    def test_soak_fuzzes_or_lists_every_fuzz_target(self):
+        # CI-soak-green-fu (#6728, Potency 3 on #6725): 33 broker Fuzz functions, the imapsmtp mail
+        # parsers among them, were in no matrix entry and nothing said so. Each is now fuzzed or listed.
+        broker = WORKFLOWS.parent.parent / "broker"
+        soak = (WORKFLOWS / "soak.yml").read_text()
+        self.assertEqual(soak_coverage_problems(soak, broker, SOAK_UNFUZZED), [])
+        self.assertTrue(all(SOAK_UNFUZZED.values()))
+        entry = "          - { pkg: clerk/inbox/imapsmtp, target: FuzzIMAPReplies }\n"
+        self.assertIn(entry, soak)
+        self.assertEqual(soak_coverage_problems(soak.replace(entry, "", 1), broker, SOAK_UNFUZZED),
+                         ["not fuzzed and not listed: clerk/inbox/imapsmtp FuzzIMAPReplies"])
+        self.assertEqual(soak_coverage_problems(soak, broker, {**SOAK_UNFUZZED, "owner FuzzParseReply": "x"}),
+                         ["listed but in the matrix: owner FuzzParseReply"])
+        self.assertEqual(soak_coverage_problems(soak, broker, {**SOAK_UNFUZZED, "mail FuzzParse": "x"}),
+                         ["listed but no such Fuzz function: mail FuzzParse"])
+        unlisted = dict(SOAK_UNFUZZED)
+        del unlisted["clerk/homekit FuzzTLV8"]
+        self.assertEqual(soak_coverage_problems(soak, broker, unlisted), ["not fuzzed and not listed: clerk/homekit FuzzTLV8"])
 
     def test_steps_finds_steps(self):
         sample = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          x: 1\n      - run: echo\n"

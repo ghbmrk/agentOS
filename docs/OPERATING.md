@@ -130,7 +130,7 @@ Cause: defect
 Record: PR #400 · package DOC-4 · head a74ee45
 <!-- record: l3 -->
 
-1. blocker (defect, DOC-4.2) tools/index.py:42: the index skips the last entry. Repro: `python3 -m unittest tests.test_index.Last` fails.
+1. blocker (defect, judgment, DOC-4.2) tools/index.py:42: skips the last entry. Repro: `python3 -m unittest tests.test_index.Last` fails.
 
 Next: fix 1, then a delta L3 review; owed: none
 ```
