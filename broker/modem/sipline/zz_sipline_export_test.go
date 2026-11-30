@@ -46,3 +46,21 @@ func Claim(mediaIP net.IP, host string, req *sip.Request) error {
 	_, _, err := l.claim(req, nil, sip.ContactHeader{Address: sip.Uri{Host: host}}, "caller")
 	return err
 }
+
+// okTx is a server transaction whose Respond succeeds without sending.
+type okTx struct{ sip.ServerTransaction }
+
+func (okTx) Respond(*sip.Response) error { return nil }
+
+// EndCallDialog ends the dialog of the line's current call to it, as
+// sipgo does when the answer's transaction is cancelled or fails, without
+// the line's own end. It reports whether there was such a call.
+func EndCallDialog(l *Line) bool {
+	l.mu.Lock()
+	c := l.call
+	l.mu.Unlock()
+	if c == nil || c.sdlg == nil {
+		return false
+	}
+	return c.sdlg.ReadBye(c.sdlg.InviteRequest.Clone(), okTx{}) == nil
+}

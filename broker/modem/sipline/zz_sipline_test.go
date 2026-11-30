@@ -465,3 +465,27 @@ func TestSiplineANegativeExpiryRegistersNothing(t *testing.T) {
 		t.Fatalf("%d REGISTERs for a negative Expiry", len(first)+len(regs))
 	}
 }
+
+// A call to the line whose dialog sipgo ends (a CANCEL or a failed 2xx
+// before the answer lands) ends with it: the line is free at once, not
+// after the caller's waits (by default 4s for the ACK and 3s for audio,
+// both longer than the 1.5s allowed here).
+func TestSiplineACallWhoseDialogEndsFreesTheLine(t *testing.T) {
+	p := provider(t)
+	l := open(t, p, withClip(p, 3))
+	ctx := context.Background()
+	go func() { _, _ = p.RingLine(ctx, "+15550000906", user, sipsim.Ring{Silent: true}) }()
+	eventually(t, "the call's dialog ended", func() bool { return sipline.EndCallDialog(l) })
+	start := time.Now()
+	for {
+		out, err := l.Dial(ctx, shopNum)
+		if err == nil {
+			_ = out.Hangup(ctx)
+			return
+		}
+		if time.Since(start) > 1500*time.Millisecond {
+			t.Fatalf("the line is still busy: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
