@@ -385,13 +385,13 @@ func (anthropic) Error(status int, body []byte) []byte {
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &e) != nil || e.Error.Type == "" {
-		return apiError(fmt.Sprintf("provider error (HTTP %d)", status), "server_error", "")
+		return providerError(status, "server_error", "")
 	}
-	typ := errorTypes[e.Error.Type]
+	typ, code := errorTypes[e.Error.Type], e.Error.Type
 	if typ == "" {
-		typ = "server_error"
+		typ, code = "server_error", ""
 	}
-	return apiError(e.Error.Message, typ, e.Error.Type)
+	return providerError(status, typ, code)
 }
 
 type aEvent struct {

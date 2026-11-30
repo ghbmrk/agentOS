@@ -16,10 +16,45 @@ type openAI struct{ adapter string }
 // OpenAI is the provider for egress.OpenAI's relay (adapter "openai").
 func OpenAI() Provider { return openAI{adapter: "openai"} }
 
-func (o openAI) Name() string                  { return o.adapter }
-func (openAI) Path() string                    { return "/v1/chat/completions" }
-func (openAI) Headers() map[string]string      { return nil }
-func (openAI) Error(_ int, body []byte) []byte { return body }
+func (o openAI) Name() string             { return o.adapter }
+func (openAI) Path() string               { return "/v1/chat/completions" }
+func (openAI) Headers() map[string]string { return nil }
+
+// openAITypes are the error types the guest gets as sent; any other (such
+// as insufficient_quota) is replaced by the status's type.
+var openAITypes = map[string]bool{
+	"invalid_request_error": true, "authentication_error": true, "permission_error": true,
+	"not_found_error": true, "rate_limit_error": true, "server_error": true,
+}
+
+// openAICodes are the error codes that describe the guest's own request,
+// which its client branches on (it compacts on context_length_exceeded);
+// any other code, such as insufficient_quota, is dropped.
+var openAICodes = map[string]bool{"context_length_exceeded": true, "rate_limit_exceeded": true}
+
+// Error keeps the status, a type and a code from fixed sets, and replaces
+// the provider's message (R7). A body that is not an error object is left
+// to the router's generic wrapper.
+func (openAI) Error(status int, body []byte) []byte {
+	var e struct {
+		Error *struct {
+			Type string `json:"type"`
+			Code any    `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) != nil || e.Error == nil {
+		return nil
+	}
+	typ := e.Error.Type
+	if !openAITypes[typ] {
+		typ = statusType(status)
+	}
+	code, _ := e.Error.Code.(string)
+	if !openAICodes[code] {
+		code = ""
+	}
+	return providerError(status, typ, code)
+}
 
 // Request always asks for usage on streams, so the router can report it;
 // Stream drops the usage chunk again if the guest did not ask for it.
