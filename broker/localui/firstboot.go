@@ -58,7 +58,10 @@ func (v *CodesVoid) Take() bool {
 // The confirm hands the card's factors to keeper first (handOff, brief
 // OWN-card-flow decision 9); only after its ok does it provision the vault,
 // whose failure the page retries with the same card, which the keeper
-// answers ok again. The vault call goes with the vault's deletion row.
+// answers ok again. A keeper answering kept (its store opens with an earlier
+// card) latches the step kept, and the step's rerun then never reaches
+// Reset, so no replacement card or vault reset follows a commit
+// (REV-LOW-card-b c4). The vault call goes with the vault's deletion row.
 func CardBox(u *UnlockClient, keeper CardKeeper, claimStore claim.Store, latch firstboot.Store, void *CodesVoid, authority []byte) firstboot.BoxConfig {
 	return firstboot.BoxConfig{
 		Claim: claim.Config{Store: claimStore},
