@@ -691,3 +691,21 @@ func TestMadeRefusesALinkOrAnotherEntry(t *testing.T) {
 		}
 	}
 }
+
+// A hardlink's first copy is found again beneath the copy's root; if its
+// directory is no longer there as a directory, the link is refused, not
+// made by a path that could lead outside (#6837).
+func TestCopyLinkRefusesAFirstCopyThatLeftTheCopy(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(root, "d"), nil, 0o600)) // a file where the directory was
+	fd, err := syscall.Open(root, dirFlags, 0)
+	must(t, err)
+	defer syscall.Close(fd)
+	c := &copier{root: fd}
+	if err := c.link("d/f", fd, "n"); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("link to a first copy under a non-directory = %v, want ErrUnsafe", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "n")); err == nil {
+		t.Fatal("link made a name anyway")
+	}
+}
