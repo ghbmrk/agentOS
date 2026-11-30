@@ -1,8 +1,8 @@
 """CLK-7c: SPEC.md states how consent for an unconfirmed plan route is asked.
 
 The testable content is the spec text itself (D-082). **Use the defaults** never
-records consent; consent is a high-tier widening and a log entry; the low-tier code
-never stands in for it; a notice-paused route refuses `PLAN <plan> ON`. Since LOG-8
+records consent; consent is a widening and a log entry; no texted code stands in
+for it; a notice-paused route refuses `PLAN <plan> ON`. Since LOG-8
 the pause reasons and their lifts are one table, so the rung and lift checks read its rows.
 Ported from the CRED-5 consent test when SPEC v1.0 retired CRED-5 (Appendix A).
 """
