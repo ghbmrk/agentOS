@@ -4761,6 +4761,136 @@ class ReadReach(unittest.TestCase):
                     self.assertIsNone(mutgate.record_for("r", {"broker/r/cases.txt": None}, {"r": []}, "", "HEAD~1", tmp)[2])
                     self.assertEqual(runs, [(["TestRead"], [], None), (None, [], None), (None, watched, ["TestRead"])])
 
+STATE_PKG = {
+    "r/r.go": 'package r\n\nvar table = map[string]string{"k": "v"}\n\nvar cache []string\n\n'
+              'func lookup(k string) string { return table[k] }\n\n'
+              'func remember(s string) { table["k"] = s }\n\n'
+              'func count(s string) int { return len(s) + len(table) }\n\n'
+              'func enable() { table["on"] = "y" }\n\n'
+              'type reg struct{ m map[string]string }\n\n'
+              'func (r *reg) add(s string) { r.m[s] = s }\n\n'
+              'var registry = &reg{m: map[string]string{}}\n\n'
+              'var hook = func(string) {}\n\nvar seen string\n',
+    "r/cases.txt": "1 2\n",
+    "r/use_test.go": 'package r\n\nimport "testing"\n\nfunc TestUse(t *testing.T) { _, _, _, _ = table, cache, registry, seen }\n',
+    "r/other_test.go": 'package r\n\nimport "testing"\n\nfunc TestOther(t *testing.T) {}\n',
+}
+
+
+class ReadState(unittest.TestCase):
+    """MUT-read-state-scope (#6902): a read also changes the tests reaching a package var only when the
+    read's flow may write it (read_state): assigned or written through, by the reader, by code it passes
+    the value to, inside a block the value guards, or after an exit the value guards; a shape not read
+    is every var the reader reaches, as before."""
+
+    reach = ReadReach.reach
+
+    def state(self, body, extra=None, imports='"os"\n\t"strings"'):
+        files = {**STATE_PKG, "r/read_test.go": read_test(body, imports), **(extra or {})}
+        return self.reach(files)
+
+    def test_a_read_kept_local_changes_no_other_test(self):
+        # REQ: MUT-read-state-scope
+        # The issue's shape: the reader calls code reading a table (lookup reaches table), but the read's
+        # value flows into no var. Following every var the reader reaches (the old rule) adds TestUse.
+        body = ('b, err := os.ReadFile("cases.txt")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n'
+                '\tif !strings.Contains(string(b), lookup("k")) {\n\t\tt.Fatalf("no %q", lookup("k"))\n\t}\n'
+                '\t_ = count("x")\n\tregistry.add("x")')
+        self.assertEqual(self.state(body), ["TestRead"])
+        for name, more in (("passed to code writing nothing", '_ = count(string(b))'),
+                           ("a shadowing local", 'table := map[string]string{}\n\ttable["k"] = string(b)'),
+                           ("a failing guard", 'if !strings.Contains(string(b), "x") {\n\t\tt.Fatal("x")\n\t}\n\tenable()'),
+                           ("a continue of a loop it guards", 'for _, l := range strings.Split(string(b), " ") {\n'
+                            '\t\tif l == "" {\n\t\t\tcontinue\n\t\t}\n\t\t_ = l\n\t}\n\tenable()')):
+            with self.subTest(name):
+                self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t' + more), ["TestRead"])
+
+    def test_a_read_reaching_a_var_changes_its_tests(self):
+        # REQ: MUT-read-state-scope
+        both = ["TestRead", "TestUse"]
+        for name, more, want in (
+                ("assigned", 'cache = append(cache, string(b))', both),
+                ("written through", 'table["k"] = string(b)', both),
+                ("written through a local", 'm := table\n\tm["k"] = string(b)', both),
+                ("passed to a func writing it", 'remember(string(b))', both),
+                ("passed to a method writing it", 'registry.add(string(b))', both),
+                ("in a func literal", 'f := func() { table["k"] = string(b) }\n\tf()', both),
+                ("a write it guards", 'if strings.Contains(string(b), "x") {\n\t\tenable()\n\t}', both),
+                ("a write in an else it guards", 'if strings.Contains(string(b), "x") {\n\t} else {\n\t\tenable()\n\t}', both),
+                ("a write in a case it guards", 'switch {\n\tcase strings.Contains(string(b), "x"):\n\t\tenable()\n\t}', both),
+                ("a write in a loop it bounds", 'for range strings.Fields(string(b)) {\n\t\tenable()\n\t}', both),
+                ("a write after a return it guards", 'if !strings.Contains(string(b), "x") {\n\t\treturn\n\t}\n\tenable()', both),
+                ("a write after a Skip it guards", 'if !strings.Contains(string(b), "x") {\n\t\tt.Skip("x")\n\t}\n\tenable()', both),
+                ("a break out of a loop it does not guard", 'for {\n\t\tif strings.Contains(string(b), "x") {\n'
+                 '\t\t\tbreak\n\t\t}\n\t\tenable()\n\t\tbreak\n\t}', both),
+                # A func var holds whatever any declaration puts there: TestSet's literal writes seen.
+                ("a func var", 'hook(string(b))', ["TestRead", "TestSet", "TestUse"])):
+            with self.subTest(name):
+                extra = {"r/set_test.go": 'package r\n\nimport "testing"\n\n'
+                         'func TestSet(t *testing.T) { hook = func(s string) { seen = s } }\n'}
+                self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t' + more, extra), want)
+
+    def test_a_reader_returning_the_value_makes_its_callers_readers(self):
+        # REQ: MUT-read-state-scope
+        # rung_test.go's ch3Text shape: the value leaves the reading function by its result.
+        helper = ('\n\nfunc spec(t *testing.T) string {\n\tb, err := os.ReadFile("cases.txt")\n\tif err != nil {\n'
+                  '\t\tt.Fatal(err)\n\t}\n\treturn string(b)\n}\n')
+        for body, want in (('s := spec(t)\n\t_ = strings.Fields(s)', ["TestRead"]),
+                           ('s := spec(t)\n\ttable["k"] = s', ["TestRead", "TestUse"])):
+            with self.subTest(body):
+                self.assertEqual(self.reach({**STATE_PKG, "r/read_test.go": read_test(body, '"os"\n\t"strings"') + helper}),
+                                 want)
+
+    def test_a_shape_not_read_follows_every_var_the_reader_reaches(self):
+        # REQ: MUT-read-state-scope
+        # A write through a param of the reader goes where its callers put it: not read, so every var the
+        # reader reaches (table here) changes its tests, as before #6902. So does a call through a value a
+        # call returned, and a read whose brackets do not nest.
+        for name, helper, body in (
+                ("a write through the reader's param",
+                 '\n\nfunc fill(m map[string]string) {\n\tb, _ := os.ReadFile("cases.txt")\n\tm["k"] = string(b)\n\t_ = lookup\n}\n',
+                 'fill(map[string]string{})'),
+                ("a call of a call's result",
+                 '\n\nfunc fill(f func() func(string)) {\n\tb, _ := os.ReadFile("cases.txt")\n\tf()(string(b))\n\t_ = lookup\n}\n',
+                 'fill(nil)')):
+            with self.subTest(name):
+                files = {**STATE_PKG, "r/read_test.go": read_test(body, '"os"') + helper}
+                self.assertEqual(self.reach(files), ["TestRead", "TestUse"])
+                with self.assertRaises(mutgate._Unsure):
+                    self.read_state(files)
+
+    def read_state(self, files):
+        """read_state over files' package r for its only cases.txt read."""
+        texts = {f"broker/{p}": t for p, t in files.items() if p.endswith(".go")}
+        decls = [d for path, text in sorted(texts.items()) for d in mutgate._decls(path, text)]
+        by_name, methods = collections.defaultdict(list), collections.defaultdict(list)
+        for i, d in enumerate(decls):
+            for n in d[2]:
+                by_name[n].append(i)
+            if d[1] == "method":
+                methods[d[3]].append(i)
+        edges = [{j for w in d[4] for j in by_name.get(w, ())} for d in decls]
+        path = "broker/r/read_test.go"
+        line = next(n for n, row in enumerate(texts[path].split("\n"), 1) if "os.ReadFile" in row)
+        hit = next(i for i, d in enumerate(decls) if d[0] == path and d[6] <= line <= d[7])
+        return mutgate.read_state(decls, texts, hit, {line}, edges, by_name)
+
+    def test_the_spec_readers_change_only_their_tests(self):
+        # REQ: MUT-read-state-scope
+        # The issue's acceptance on the tree itself: a SPEC.md edit changes only the five reading tests in
+        # localui, owner, browser and enforcer/page (each read's value stays local), and in kernel/key the
+        # tests reaching ch3Text, whose callers hold what it returns.
+        with mock.patch.dict(os.environ, {"GOFLAGS": ""}):
+            for pkg, want in (("localui", ["TestCodeLineIsTheSpecWording"]), ("owner", ["TestHeldCodeIsTheSpecWording"]),
+                              ("browser", ["TestSecretListsAreTheSpecs"]), ("enforcer/page", ["TestLimitsWordingAndLabels"])):
+                with self.subTest(pkg):
+                    self.assertEqual(mutgate.narrowing(pkg, "SPEC.md")[0], "read")
+                    self.assertEqual(mutgate.head_tests({"SPEC.md": None}, pkg), want)
+            got = mutgate.head_tests({"SPEC.md": None}, "kernel/key")
+            self.assertIsNotNone(got)
+            self.assertLessEqual({"TestCH3RowsAreTheFloor", "TestRungNamesAreCH3s"}, set(got))
+
+
 class Plan(unittest.TestCase):
     def test_a_plan_past_the_matrix_limit_names_a_remedy(self):
         # #4983: a refused plan says what to do next. Each claimed package plans 100 shards here.

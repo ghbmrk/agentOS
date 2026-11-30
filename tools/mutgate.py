@@ -2232,8 +2232,8 @@ def reaching_tests(files, changed, state=None):
     is in a declaration every test may run (see WORD above) or that no test reaches. A line of a file's header (before its
     first declaration, the package clause, an import) reaches what that file's declarations reach.
     A line of state ({path: set(line)}, read_by's calls) also reaches the tests that reach any
-    package var the declaration holding it reaches, an init's or TestMain's reach aside: a test
-    can read what a reader left there without reaching the reader (#6657)."""
+    package var the read there may leave state in (read_state), an init's or TestMain's reach aside:
+    a test can read what a reader left there without reaching the reader (#6657, #6902)."""
     decls = [d for path, text in sorted(files.items()) for d in _decls(path, text)]
     by_name, types = collections.defaultdict(list), {(d[8], n) for d in decls if d[1] == "type" for n in d[2]}
     methods = collections.defaultdict(list)
@@ -2275,17 +2275,754 @@ def reaching_tests(files, changed, state=None):
                 hit = mine if not hit or not decls[hit[0]][5] else hit
             got = set().union(*(reach[i] for i in hit))
             if line in (state or {}).get(path, ()):
-                seen, todo = set(hit), list(hit)
-                while todo:
-                    for j in edges[todo.pop()] - seen:
-                        seen.add(j)
-                        todo.append(j)
+                try:
+                    if len(hit) != 1:
+                        raise _Unsure
+                    seen = read_state(decls, files, hit[0], {line}, edges, by_name)
+                except _Unsure:  # every var the reader reaches
+                    seen, todo = set(hit), list(hit)
+                    while todo:
+                        for j in edges[todo.pop()] - seen:
+                            seen.add(j)
+                            todo.append(j)
                 got |= set().union(*(reach[j] - {EVERY} for j in seen if decls[j][1] == "var"))
             # No test reaches it (dead code, a benchmark, or a shape this reading missed): fail closed.
             if not got or EVERY in got or any(decls[i][1] == "header" and decls[i][5] for i in hit):
                 return None
             out |= got
     return sorted(out)
+
+
+
+# MUT-read-state-scope (#6902): the package vars a read's value may leave state in. reaching_tests' state rule
+# once followed every var the reading declaration reaches, so a read kept in a local widened to every test of
+# every table the reader's code looks at (about 1,000 tests for any SPEC.md edit). _Flow reads a declaration
+# as Go statements, lexically, from its text with comments and literal contents blanked, with block scopes;
+# read_state finds the read's flow there: the read's statement, each statement reading a local the value
+# reaches (assigned it, or written through by a call given it), each statement of a block a flow statement
+# guards (an if or else-if condition and the rest of its chain, a for, switch or select header, a case), and
+# each statement holding a func literal with flow in it. The flow leaves state only by writing a package var:
+# assigning it, or writing through it or through a local that may point into it (`V.f =`, `V[k] =`, `*p =`,
+# ++, --, a send, a method call on it, or passing it to a call that may write: any but READ_ONLY's, a
+# testing report and Go's read-only builtins; a package func by its summary, the params it writes). What a
+# local may point into comes from its assignments: the names there outside calls, indexes and func literals
+# (a binary operator's value points nowhere), and what each call returns (a package func by its summary;
+# any other call, what it is given). A package func or method (by name) the flow runs, and what that runs,
+# writes as its statements do; a type's methods run where a value of it goes to code outside the package;
+# a func var runs whatever any declaration puts there. An exit the flow guards (return, break, continue,
+# goto, a Skip, os.Exit, runtime.Goexit, a recovered panic) out of a block outside the flow puts the whole
+# declaration in it; one failing the test (Fatal, FailNow, panic) changes nothing in a run that passes. A
+# reading declaration with results makes each declaration naming it a reader, from the statements naming it.
+# A shape not read fails closed (_Unsure): every var the reader reaches, as before.
+class _Unsure(Exception):
+    """A shape _Flow does not read."""
+
+
+# Calls that write no argument and no package state: {import path: names, None for every function}.
+# One passing a func (a literal or a package func named among its arguments) may write.
+READ_ONLY = {"strings": None, "bytes": None, "unicode": None,
+             "maps": {"Equal", "Keys", "Values", "Clone"},
+             "slices": {"Equal", "Sorted", "Contains", "Index", "Clone", "Collect", "Values", "All", "Max", "Min"},
+             "strconv": {"Itoa", "Atoi", "Quote", "Unquote", "FormatInt", "ParseInt", "ParseBool", "ParseFloat"},
+             "os": {"ReadFile", "Getenv"}, "regexp": {"MustCompile", "Compile", "MatchString", "QuoteMeta"},
+             "path/filepath": {"Join", "Base", "Dir", "Ext", "Clean", "Rel", "Split", "Match"},
+             "fmt": {"Sprint", "Sprintf", "Sprintln", "Errorf"}, "html": {"EscapeString"}}
+# A package var made so holds a value no code outside the maker's package can change (its fields are
+# unexported) but by the methods listed: a write through it (not to it) is none.
+SEALED = {("errors", "New"): set(), ("fmt", "Errorf"): set(), ("regexp", "MustCompile"): {"Longest"}}
+ALIAS_RO = {"bytes", "maps", "slices"}  # read-only calls whose result may share what they are given
+# Methods fmt calls on what it formats: a fmt call, a testing report or a panic runs them.
+FORMAT_METHODS = {"String", "Error", "Format", "GoString"}
+T_PARAM = re.compile(r"^\s*([A-Za-z_]\w*)\s+(?:\*\s*testing\s*\.\s*(?:T|B|F)|testing\s*\.\s*TB)\s*$")
+T_REPORTS = {"Fatal", "Fatalf", "Error", "Errorf", "Log", "Logf", "Skip", "Skipf"}
+T_METHODS = T_REPORTS | {"Helper", "Name", "Fail", "FailNow", "Failed", "SkipNow", "Skipped", "TempDir", "Run",
+                         "Cleanup", "Parallel", "Context", "Setenv", "Chdir"}
+BUILTIN_WRITE = {"append", "copy", "delete", "clear", "close"}  # each writes its first argument
+# Go's builtins and conversions whose result shares nothing with what they are given (an interface
+# conversion, any or error, keeps a reference; recover returns what a panic was given).
+BUILTIN_READ = UNIVERSE - BUILTIN_WRITE - {"panic", "recover", "any", "error", "comparable"}
+KEYWORDS = set("break case chan const continue default defer else fallthrough for func go goto if import "
+               "interface map package range return select struct switch type var".split())
+# A line ending so ends its statement (the Go spec's semicolon rule): a name, a literal, ), ], }, ++ or --.
+ENDS = re.compile(r'''(?:[\w"'`)\]}]|\+\+|--)[ \t]*$''')
+FUNC_WORD = re.compile(r"\bfunc\b")
+
+
+class _Flow:
+    """A func or method declaration's statements, read from bare (comments and literal contents blanked;
+    code is the same with literals). blocks: [(up, kind, guards, params, testing params, owning statement)];
+    stmts: [(block, kind, span, heads, opened blocks)], spans as (start, end) offsets."""
+
+    def __init__(self, bare, code):
+        self.bare, self.code, self.pairs, stack = bare, code, {}, []
+        for i, c in enumerate(bare):
+            if c in "([{":
+                stack.append(i)
+            elif c in ")]}":
+                if not stack or "([{".index(bare[stack[-1]]) != ")]}".index(c):
+                    raise _Unsure
+                self.pairs[stack.pop()] = i
+        if stack:
+            raise _Unsure
+        self.back = {c: o for o, c in self.pairs.items()}
+        self.blocks, self.stmts, self.lits = [], [], []
+        if not (m := re.search(r"^func\b", bare, re.M)):  # a var: its func literals only, each run when called
+            self.pos, self.variadic, self.results = {}, False, False
+            self._funcs(0, len(bare), self._block(None, "func", []), None)
+        else:
+            self._func(m)
+        self._scopes()
+
+    def _func(self, m):
+        bare = self.bare
+        body, params, testing, self.results, order = self._sig(m.end(), len(bare), True)
+        if body is None:
+            raise _Unsure
+        # Argument positions: a method's receiver is "recv"; a variadic param takes every later argument.
+        self.pos = {n: k for k, n in enumerate(order[-1])}
+        self.variadic = bool(order[-1]) and "..." in bare[:body]
+        if len(order) > 1 and order[0]:
+            self.pos[order[0][0]] = "recv"
+        self._list(body + 1, self.pairs[body], self._block(None, "func", [], params, testing, None))
+
+    def _scopes(self):
+        bare, self._parts = self.bare, {}
+        # Scopes: each statement's names resolve from its block (a control statement's from its first
+        # block, which holds what its header declares); a block declares its params and its := and var names.
+        self.names, self.scope = [b[3] | b[4] for b in self.blocks], []
+        for n, (blk, kind, span, heads, opens) in enumerate(self.stmts):
+            self.scope.append(opens[0] if opens else blk)
+            for s, e in self.parts(n):
+                for targets, rhs, declares in self.assigns(s, e):
+                    for ts, te in targets if declares else ():
+                        if r := WORD.search(bare, ts, te):
+                            for k in opens or [blk]:
+                                self.names[k].add(r[0])
+
+    def bind(self, name, k):
+        """(block, name): the local name means from block k, or None for a package-level one."""
+        while k is not None:
+            if name in self.names[k]:
+                return k, name
+            k = self.blocks[k][0]
+        return None
+
+    def _block(self, up, kind, guards, params=(), testing=(), owner=None):
+        self.blocks.append((up, kind, guards, set(params), set(testing), owner))
+        return len(self.blocks) - 1
+
+    def _skip(self, i, j):
+        while i < j and self.bare[i] in " \t\n":
+            i += 1
+        return i
+
+    def tops(self, s, e):
+        """Offsets of bare[s:e] outside brackets."""
+        p = s
+        while p < e:
+            yield p
+            p = self.pairs[p] + 1 if self.bare[p] in "([{" else p + 1
+
+    def split(self, s, e, sep):
+        """Spans of bare[s:e] split at sep outside brackets."""
+        cuts = [p for p in self.tops(s, e) if self.bare[p] == sep]
+        return list(zip([s] + [c + 1 for c in cuts], cuts + [e]))
+
+    def _sig(self, i, j, top=False):
+        """(body brace or None, param names, testing params, whether it has results) of a func from after
+        its keyword: None for a func type."""
+        b, lists, names, testing = self.bare, [], set(), set()
+        i = self._skip(i, j)
+        if top:
+            if b[i:i + 1] == "(":  # a receiver
+                lists.append((i + 1, self.pairs[i]))
+                i = self._skip(self.pairs[i] + 1, j)
+            if m := WORD.match(b, i):
+                i = self._skip(m.end(), j)
+            if b[i:i + 1] == "[":
+                i = self._skip(self.pairs[i] + 1, j)
+        if b[i:i + 1] != "(":
+            return None, names, testing, False, []
+        lists.append((i + 1, self.pairs[i]))
+        i = after = self.pairs[i] + 1
+        while i < j and b[i] != "{":
+            if b[i] == "\n" or b[i] in ",;)]}":
+                return None, names, testing, False, []
+            i = self.pairs[i] + 1 if b[i] in "([" else i + 1
+            if i < j and b[i] == "{" and re.search(r"\b(?:struct|interface)\s*$", b[after:i]):
+                i = self.pairs[i] + 1
+        if i >= j:
+            return None, names, testing, False, []
+        order = []  # each list's names in order (a receiver's first): a type alone stands for its name
+        for s, e in lists:
+            order.append([])
+            for ps, pe in self.split(s, e, ","):
+                if m := T_PARAM.match(b[ps:pe]):
+                    testing.add(m[1])
+                    order[-1].append(m[1])
+                elif m := WORD.search(b, ps, pe):
+                    names.add(m[0])
+                    order[-1].append(m[0])
+        return i, names, testing, bool(b[after:i].strip()), order
+
+    def _list(self, i, j, blk):
+        b = self.bare
+        while True:
+            while i < j and b[i] in " \t\n;":
+                i += 1
+            if i >= j:
+                return
+            s = i
+            while i < j and not (b[i] == "\n" and ENDS.search(b, b.rfind("\n", s, i) + 1, i)):  # Go's semicolon rule
+                i = self.pairs[i] + 1 if b[i] in "([{" else i + 1
+            self._one(s, i, blk)
+
+    def _one(self, s, e, blk):
+        b = self.bare
+        w = (WORD.match(b, s) or [""])[0]
+        label = re.match(r"([A-Za-z_]\w*)\s*:(?!=)", b[s:e])
+        if w in ("case", "default") or (label and label[1] not in KEYWORDS):
+            colon = next((p for p in self.tops(s, e) if b[p] == ":"), None)
+            if colon is None:
+                raise _Unsure
+            self.stmts.append((blk, "case" if w in ("case", "default") else "label", (s, colon), [(s, colon)], []))
+            self._funcs(s, colon, blk)
+            if b[colon + 1:e].strip():
+                self._one(self._skip(colon + 1, e), e, blk)
+        elif w in ("if", "for", "switch", "select") or b[s] == "{":
+            self._control(s, e, blk, w or "block")
+        else:
+            self.stmts.append((blk, w if w in ("return", "break", "continue", "goto") else "simple", (s, e), [(s, e)], []))
+            self._funcs(s, e, blk)
+
+    def _control(self, s, e, blk, kind):
+        b, heads, opens, seg = self.bare, [], [], s
+        at = len(self.stmts)
+        self.stmts.append((blk, kind, (s, e), heads, opens))
+        while True:
+            brace = next((p for p in self.tops(seg, e) if b[p] == "{" and (
+                not (rest := b[self.pairs[p] + 1:e].strip(" \t")) or rest.startswith("else")) and not any(
+                self._sig(seg + m.end(), p + 1)[0] == p for m in FUNC_WORD.finditer(b, seg, p))), None)
+            if brace is None:
+                raise _Unsure
+            heads.append((seg, brace))
+            self._funcs(seg, brace, blk, at)
+            opens.append(self._block(blk, kind, list(heads)))
+            self._list(brace + 1, self.pairs[brace], opens[-1])
+            rest = self._skip(self.pairs[brace] + 1, e)
+            if rest >= e:
+                return
+            if kind != "if" or not re.match(r"else\b", b[rest:e]):
+                raise _Unsure
+            seg = self._skip(rest + 4, e)
+            if b[seg:seg + 1] == "{":
+                opens.append(self._block(blk, kind, list(heads)))
+                self._list(seg + 1, self.pairs[seg], opens[-1])
+                if self._skip(self.pairs[seg] + 1, e) < e:
+                    raise _Unsure
+                return
+            if not re.match(r"if\b", b[seg:e]):
+                raise _Unsure
+
+    def _funcs(self, s, e, blk, owner=-1):
+        """The func literals in bare[s:e], each body a block of its own, owned by statement owner (the
+        last one so far by default)."""
+        owner = len(self.stmts) - 1 if owner == -1 else owner
+        p = s
+        while m := FUNC_WORD.search(self.bare, p, e):
+            body, params, testing, _, _ = self._sig(m.end(), e)
+            if body is None:
+                p = m.end()
+                continue
+            self._list(body + 1, self.pairs[body], self._block(blk, "lit", [], params, testing, owner))
+            self.lits.append((m.start(), self.pairs[body] + 1))
+            p = self.pairs[body] + 1
+
+    def binary(self, s, e):
+        """Whether a binary operator outside brackets makes bare[s:e]'s value."""
+        b, operand = self.bare, False
+        for p in self.tops(s, e):
+            c = b[p]
+            if c in "+-*/%&|^<>=!" and operand and not b.startswith("<-", p):
+                return True
+            if not c.isspace():
+                operand = c.isalnum() or c in "_\"'`([{"
+        return False
+
+    def parts(self, n):
+        """Statement n's own spans: its heads, less the func literals in them (statements of their own)."""
+        if n not in self._parts:
+            out = []
+            for s, e in self.stmts[n][3]:
+                for a, z in sorted(x for x in self.lits if s <= x[0] and x[1] <= e):
+                    if a >= s:
+                        out.append((s, a))
+                        s = z
+                out.append((s, e))
+            self._parts[n] = [x for x in out if x[0] < x[1]]
+        return self._parts[n]
+
+    def words(self, s, e, literals=False):
+        return set(WORD.findall((self.code if literals else self.bare)[s:e]))
+
+    def assigns(self, s, e):
+        """[(target spans, right side span or None, whether it declares)] of bare[s:e]'s assignments: `=`, `:=`, an op=, a range,
+        a var spec, ++ or --, a send; a header's init and post statements too."""
+        b, out = self.bare, []
+        for ps, pe in self.split(s, e, ";"):
+            ps = self._skip(ps, pe)
+            w = (WORD.match(b, ps) or [""])[0]
+            if w in ("if", "for", "switch", "select", "return", "go", "defer", "case"):
+                ps = self._skip(ps + len(w), pe)
+            if w == "var":
+                ps = self._skip(ps + 3, pe)
+                for vs, ve in self.split(ps + 1, self.pairs[ps], "\n") if b[ps:ps + 1] == "(" else [(ps, pe)]:
+                    eq = next((p for p in self.tops(vs, ve) if b[p] == "="), None)
+                    if m := re.match(r"\s*\w+(?:\s*,\s*\w+)*", b[vs:ve]):
+                        out.append(([(vs + x.start(), vs + x.end()) for x in WORD.finditer(m[0])],
+                                    (eq + 1, ve) if eq is not None else None, True))
+                continue
+            op = next((p for p in self.tops(ps, pe) if b[p] == "=" and b[p + 1:p + 2] != "=" and b[p - 1] not in "=!"
+                       and not (b[p - 1] in "<>" and b[p - 2] != b[p - 1])), None)
+            if op is not None:
+                start = op - (b[op - 1] in ":+-*/%&|^<>") - (b[op - 2:op] in ("<<", ">>", "&^"))
+                out.append((self.split(ps, start, ","), (op + 1, pe), b[op - 1] == ":"))
+            elif b[ps:pe].rstrip().endswith(("++", "--")):
+                out.append(([(ps, len(b[:pe].rstrip()) - 2)], None, False))
+            elif (send := next((p for p in self.tops(ps, pe) if b.startswith("<-", p)), None)) and b[ps:send].strip():
+                out.append(([(ps, send)], (send + 2, pe), False))
+        return out
+
+    def calls(self, s, e):
+        """[(callee start, its open paren)] of bare[s:e]'s calls and conversions, nested ones too; a
+        callee's start is its operand's, before any call, index or selector (`f(x).y[0].M`)."""
+        b, out = self.bare, []
+        for p in range(s, e):
+            if b[p] != "(" or not (b[p - 1] in ")]}_" or b[p - 1].isalnum()):
+                continue
+            q = p
+            while True:
+                while q > 0 and (b[q - 1].isalnum() or b[q - 1] in "_."):
+                    q -= 1
+                if q > 0 and b[q - 1] in ")]" and b[q:q + 1] in (".", "("):
+                    q = self.back[q - 1]
+                    continue
+                break
+            w = (WORD.match(b, q) or [""])[0]
+            if (w in KEYWORDS and w != "func") or (w == "func" and b[p - 1] != "}"):
+                continue  # `if (`, `func(`: no call
+            out.append((q, p))
+        return out
+
+
+
+
+def read_state(decls, files, hit, lines, edges, by_name):
+    """The indexes of the var declarations a read on lines ({line}) of declaration hit may leave state in
+    (MUT-read-state-scope above); _Unsure for a shape not read."""
+    meths, flows, summ = collections.defaultdict(list), {}, {}
+    for i, d in enumerate(decls):
+        if d[1] == "method":
+            for n in _own_names(d, files[d[0]].split("\n")):
+                meths[n].append(i)
+    kinds = {n: {decls[i][1] for i in ix} for n, ix in by_name.items()}
+    pvars = {n for n, k in kinds.items() if "var" in k} - {"_"}
+    funcs = {n for n, k in kinds.items() if "func" in k}
+    # What naming may run: a func or a method (by its name); a type only where code outside the package
+    # gets a value of it (it may call any method, sort's Less or json's MarshalJSON); a const nothing.
+    runnable = funcs | set(meths)
+    types = {n for n, k in kinds.items() if "type" in k}
+    by_recv = collections.defaultdict(list)
+    for i, d in enumerate(decls):
+        if d[1] == "method":
+            by_recv[d[3]].append(i)
+    imps = {}
+
+    def imports(path):
+        """{name: path} of a file's standard library imports."""
+        if path not in imps:
+            text, imps[path] = _uncommented(files[path]).split("\n"), {}
+            for h in decls:
+                if h[0] == path and h[1] == "header":
+                    for alias, p, raw in IMPORT_SPEC.findall("\n".join(text[h[6] - 1:h[7]])):
+                        if _std(p or raw) and alias not in ("_", "."):
+                            imps[path][alias or (p or raw).rsplit("/", 1)[-1]] = p or raw
+        return imps[path]
+
+    def setters(name):
+        """The declarations that may write package var name: each naming it whose statements write it."""
+        return [j for j, c in enumerate(decls) if name in c[4] and c[1] in ("func", "method", "var")
+                and name in sinks(flow(j), range(len(flow(j).stmts)), False)[0]]
+
+    sealed = {}
+    for d in decls:
+        if d[1] == "var":
+            rows = _uncommented(files[d[0]], False).split("\n")[d[6] - 1:d[7]]
+            for row in rows:
+                if (m := re.match(r"^(?:var\s+|\t)([A-Za-z_]\w*)\s*=\s*(\w+)\.(\w+)\(", row)) and \
+                        (imports(d[0]).get(m[2]), m[3]) in SEALED:
+                    sealed[m[1]] = SEALED[(imports(d[0])[m[2]], m[3])]
+
+    def named(names):
+        """The declarations running names may run: funcs and methods by name, a type's methods, a func
+        var's initializer and every declaration that may assign it."""
+        out = []
+        for n in names:
+            out += [j for j in by_name.get(n, []) if decls[j][1] in ("func", "var")] + meths.get(n, []) + by_recv.get(n, [])
+            out += setters(n) if n in pvars else []
+        return out
+
+    def flow(i):
+        if i not in flows:
+            d = decls[i]
+            if d[1] not in ("func", "method", "var"):
+                raise _Unsure
+            rows = slice(d[6] - 1, d[7])
+            f = _Flow("\n".join(_uncommented(files[d[0]], False).split("\n")[rows]),
+                      "\n".join(_uncommented(files[d[0]]).split("\n")[rows]))
+            f.imp, f.tp = imports(d[0]), {(k, n) for k, blk in enumerate(f.blocks) for n in blk[4]}
+            f.own = {(0, n) for n in f.blocks[0][3] - f.blocks[0][4]}
+            flows[i] = f
+        return flows[i]
+
+    def get(j):
+        return summ.setdefault(j, (frozenset(), frozenset(), frozenset()))
+
+    def callees(name):
+        """The func declarations a bare call of name runs."""
+        return [j for j in by_name.get(name, []) if decls[j][1] == "func"]
+
+    def kind_of(f, q, p, k):
+        """What the call with callee bare[q:p] and paren p, in block k, is (see sinks)."""
+        b = f.bare
+        callee, w = b[q:p], (WORD.match(b, q) or [""])[0]
+        at = f.bind(w, k) if w else None
+        chain = callee.split(".") if re.fullmatch(r"[\w.]+", callee) else None
+        if b[p - 1] == "}" or not w:
+            return ("unknown",)  # a func literal called in place
+        if chain and len(chain) == 1:
+            if at:
+                return ("local", at)
+            if w in BUILTIN_WRITE:
+                return ("first",)
+            if w in BUILTIN_READ:
+                return ("value",)
+            if w == "panic":
+                return ("panic",)
+            if w in UNIVERSE:
+                return ("conv",)
+            if w in pvars:
+                return ("var", w)  # a func in a package var: any func put there
+            if w in kinds and kinds[w] <= {"type"}:
+                return ("conv",)
+            return ("func", w) if w in funcs else ("unknown",)
+        passes = bool(FUNC_WORD.search(b, p + 1, f.pairs[p])) or any(  # a func passed, not called
+            not f.bind(m[0], k) and m[0] in funcs and not re.match(r"\s*\(", b[m.end():f.pairs[p]])
+            for m in WORD.finditer(b, p + 1, f.pairs[p]))
+        if chain and len(chain) == 2 and not at and w not in by_name and w in f.imp:
+            names = READ_ONLY.get(f.imp[w], set())
+            if not passes and (names is None or chain[1] in names):
+                return ("ro", f.imp[w])
+            return ("unknown",)
+        if chain and len(chain) == 2 and at in f.tp:
+            return ("t", chain[1]) if chain[1] in T_METHODS and not passes else ("unknown",)
+        if b[p - 1] in ")]":  # a func a call returned or an element held: as the callee's root
+            return ("local", at) if at else ("var", w) if w in pvars else ("unknown",)
+        dot = q + callee.rindex(".")
+        return ("method", callee[dot - q + 1:], (q, dot))
+
+    def args(f, p):
+        return f.split(p + 1, f.pairs[p], ",") if f.bare[p + 1:f.pairs[p]].strip() else []
+
+    def pointees(f, s, e, k):
+        """The bindings and package vars the value of bare[s:e] may point into: for each comma-separated
+        part, nothing when a binary operator makes it (a number, bool or new string holds no reference),
+        else its names outside calls, indexes and func literals, and what each call's result may."""
+        b, out = f.bare, set()
+        for s, e in f.split(s, e, ","):
+            if f.binary(s, e):
+                continue
+            cut, top = [], []
+            for m in FUNC_WORD.finditer(b, s, e):
+                body = f._sig(m.end(), e)[0]
+                if body is not None:
+                    cut.append((m.start(), f.pairs[body]))
+            cut += [(p, f.pairs[p]) for p in range(s, e) if b[p] == "[" and p > s and (b[p - 1].isalnum() or b[p - 1] in "_)]")]
+            for q, p in sorted(f.calls(s, e), key=lambda c: (c[0], -f.pairs[c[1]])):
+                if not any(a <= q <= z for a, z in cut):
+                    cut.append((q, f.pairs[p]))
+                    top.append((q, p))
+            for m in WORD.finditer(b, s, e):
+                if not any(a <= m.start() <= z for a, z in cut) and m[0] not in KEYWORDS:
+                    x = f.bind(m[0], k)
+                    if x or m[0] in pvars:
+                        out.add(x or m[0])
+            for q, p in top:
+                out |= result(f, q, p, k)
+        return out
+
+    def result(f, q, p, k):
+        """What the result of the call at p may point into."""
+        got, spans = kind_of(f, q, p, k), args(f, p)
+        every = set().union(*(pointees(f, a, z, k) for a, z in spans)) if spans else set()
+        if got[0] in ("value", "panic") or (got[0] == "ro" and got[1] not in ALIAS_RO) or got[0] == "t":
+            return set()
+        if got[0] == "func":
+            out = set()
+            for j in callees(got[1]):
+                wp, rv, rp = get(j)
+                out |= set(rv) | {x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
+            return out
+        if got[0] == "method":
+            recv = pointees(f, *got[2], k)
+            if got[1] not in meths:
+                return recv | every
+            out = set()
+            for j in meths[got[1]]:
+                wp, rv, rp = get(j)
+                out |= set(rv) | (recv if "recv" in rp else set()) | {
+                    x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
+            return out
+        return every  # append, a conversion, an alias-returning read-only call, any other call
+
+    def pick(f, spans, n, j):
+        """The argument spans of a call to declaration j that its param at position n takes."""
+        if n == "recv":
+            return []
+        g = flow(j)
+        last = max((x for x in g.pos.values() if x != "recv"), default=-1)
+        return spans[n:] if g.variadic and n == last else spans[n:n + 1]
+
+    def origins(f):
+        """{binding: the bindings and package vars its value may point into}, through other locals."""
+        org = collections.defaultdict(set)
+        for n, (blk, kind, span, heads, opens) in enumerate(f.stmts):
+            for s, e in f.parts(n):
+                for targets, rhs, _ in f.assigns(s, e):
+                    for ts, te in targets:
+                        if (r := WORD.search(f.bare, ts, te)) and (x := f.bind(r[0], f.scope[n])):
+                            org[x] |= pointees(f, *rhs, f.scope[n]) if rhs else set()
+                            f.rhs.setdefault(x, set()).update(f.words(te, rhs[1] if rhs else e) & (runnable | types))
+        grew = True
+        while grew:
+            grew = False
+            for x, got in list(org.items()):
+                if more := set().union(*(org.get(y, ()) for y in got if isinstance(y, tuple))) - got:
+                    got |= more
+                    grew = True
+        return org
+
+    def sinks(f, region, reader):
+        """(package vars written, own param positions written, names run, bindings written or assigned)
+        by the statements region of f. reader: f reads the file, so a write through its own params goes
+        where its callers put it (_Unsure); a callee's go to its callers' arguments (positions)."""
+        f.rhs = {}
+        org, b = origins(f), f.bare
+        written, wparams, runs, hot = set(), set(), set(), set()
+
+        def through(refs, method=None):
+            for x in set(refs) | {y for r in refs if isinstance(r, tuple) for y in org.get(r, ())}:
+                if x in sealed and method not in sealed[x]:
+                    continue
+                if isinstance(x, tuple):
+                    hot.add(x)
+                    if x in f.own:
+                        if reader:
+                            raise _Unsure  # a write through what the reader is given
+                        wparams.add(f.pos[x[1]])
+                elif x in pvars:
+                    written.add(x)
+
+        for n in region:
+            k = f.scope[n]
+            for s, e in f.parts(n):
+                runs.update(f.words(s, e) & runnable - {w for w in f.words(s, e) if f.bind(w, k)})
+                for targets, rhs, _ in f.assigns(s, e):
+                    for ts, te in targets:
+                        if not (r := WORD.search(b, ts, te)):
+                            continue
+                        if b[ts:te].strip() == r[0]:
+                            if x := f.bind(r[0], k):
+                                hot.add(x)
+                            elif r[0] in pvars:
+                                written.add(r[0])
+                        else:
+                            through(pointees(f, ts, te, k))
+                for q, p in f.calls(s, e):
+                    got, spans = kind_of(f, q, p, k), args(f, p)
+                    every = set().union(*(pointees(f, a, z, k) for a, z in spans)) if spans else set()
+                    if got[0] == "first":
+                        through(pointees(f, *spans[0], k) if spans else set())
+                    elif got[0] == "func":
+                        runs.add(got[1])
+                        for j in callees(got[1]):
+                            for x in get(j)[0]:
+                                for a, z in pick(f, spans, x, j):
+                                    through(pointees(f, a, z, k))
+                    elif got[0] == "method":
+                        # The receiver may be of a type outside the package, whose method may write it.
+                        through(pointees(f, *got[2], k), got[1])
+                        runs.add(got[1])
+                        if got[1] not in meths:  # a func in a field: one its receiver's assignments put there
+                            root = (WORD.match(b, q) or [""])[0]
+                            x = f.bind(root, k)
+                            runs.update(f.rhs.get(x, set()) if x else {root} & pvars)
+                        through(every)  # a method of a type outside the package may write what it is given
+                    elif got[0] == "local":
+                        if got[1] in f.own and reader:
+                            raise _Unsure  # a func the reader is given
+                        runs.update(f.rhs.get(got[1], set()))
+                        through(every)
+                    elif got[0] == "var":
+                        runs.add(got[1])
+                        through(every)
+                    elif got[0] == "unknown":
+                        through(every)
+                    if got[0] in ("unknown", "var", "local") or (got[0] == "method" and got[1] not in meths):
+                        # code outside the package may call any method of what it is given
+                        runs.update(y for a, z in spans for w in f.words(a, z) if (x := f.bind(w, k))
+                                    for y in f.rhs.get(x, ()))
+                        runs.update(w for a, z in spans for w in f.words(a, z) & types if not f.bind(w, k))
+                        runs.update(w for a, z in spans for w in f.words(a, z, True) & runnable)  # reflect's MethodByName
+                    if got[0] == "panic" or (got[0] == "ro" and got[1] == "fmt") or (
+                            got[0] == "t" and got[1] in T_REPORTS):
+                        runs.update(FORMAT_METHODS & set(meths))
+        return written, wparams, runs, hot
+
+    def returns(f):
+        """(package vars, own param positions) a return of f may point into."""
+        org, rv, rp = origins(f), set(), set()
+        for n, (blk, kind, span, heads, opens) in enumerate(f.stmts):
+            if kind == "return":
+                refs = pointees(f, span[0] + 6, span[1], f.scope[n])
+                if not f.bare[span[0] + 6:span[1]].strip():
+                    refs = set(org) | {(k, w) for k, blk2 in enumerate(f.blocks) for w in f.names[k]}
+                for x in refs | {y for r in refs if isinstance(r, tuple) for y in org.get(r, ())}:
+                    if isinstance(x, tuple) and x[0] == 0 and x[1] in f.pos:
+                        rp.add(f.pos[x[1]])
+                    elif x in pvars:
+                        rv.add(x)
+        return rv, rp
+
+    def fix():
+        """Settle every summary known so far: (param positions written, vars returned, param positions returned)."""
+        done, changed = set(), True
+        while changed or set(summ) - done:
+            changed = False
+            for j in list(summ):
+                done.add(j)
+                f = flow(j)
+                wp = sinks(f, range(len(f.stmts)), False)[1]
+                rv, rp = returns(f)
+                new = (frozenset(wp), frozenset(rv), frozenset(rp))
+                if new != summ[j]:
+                    summ[j], changed = new, True
+
+    def reader(i, seed_lines, seed_names):
+        """(vars written, names run, whether it has results) by the read's flow in declaration i: from the
+        statements holding seed_lines (file lines) or naming seed_names."""
+        f, d = flow(i), decls[i]
+        starts = [0] + [m.end() for m in re.finditer("\n", f.bare)] + [len(f.bare)]
+        held = [(starts[n - d[6]], starts[n - d[6] + 1]) for n in seed_lines if 0 <= n - d[6] < len(starts) - 1]
+        tainted, region, cased, whole = set(), set(), set(), False
+
+        def live(k):
+            while k is not None:
+                up, kind, guards, _p, _t, owner = f.blocks[k]
+                if whole or k in cased or owner in region or any(reads(g[0], g[1], k) & tainted for g in guards):
+                    return True
+                k = up
+            return False
+
+        def reads(s, e, k):
+            """The bindings bare[s:e] reads from block k: a plain target of =, := or a var spec aside."""
+            plain = {(ts, te) for targets, rhs, _ in f.assigns(s, e) if rhs is not None or not targets
+                     for ts, te in targets if re.fullmatch(r"\s*\w+\s*", f.bare[ts:te])}
+            return {x for m in WORD.finditer(f.bare, s, e)
+                    if not any(a <= m.start() < z for a, z in plain) and (x := f.bind(m[0], k))}
+
+        while True:
+            grew = True
+            while grew:
+                grew = False
+                for n, (blk, kind, span, heads, opens) in enumerate(f.stmts):
+                    if n not in region and (
+                            live(blk) or any(reads(s, e, f.scope[n]) & tainted or f.words(s, e) & seed_names
+                                             for s, e in f.parts(n)) or any(
+                                s < he and hs < e for s, e in f.parts(n) for hs, he in held)):
+                        region.add(n)
+                        grew = True
+                    k = blk
+                    while n in region and k is not None:  # a func literal holding the flow carries it out
+                        if f.blocks[k][5] is not None and f.blocks[k][5] not in region:
+                            region.add(f.blocks[k][5])
+                            grew = True
+                        k = f.blocks[k][0]
+                    if n in region and kind == "case" and blk not in cased:
+                        cased.add(blk)
+                        grew = True
+                hot = sinks(f, sorted(region), True)[3]
+                if hot - tainted:
+                    tainted |= hot
+                    grew = True
+            if whole or not any(exit_out(f, n, live) for n in sorted(region) if live(f.stmts[n][0])):
+                break
+            whole = True
+        if not region:
+            if seed_lines:
+                raise _Unsure  # the read is in no statement read here
+            return set(), set(), False
+        written, _, runs, _ = sinks(f, sorted(region), True)
+        return written, runs, f.results
+
+    for _ in range(100):
+        before = dict(summ)
+        state, runs, done, todo = set(), set(), set(), [(hit, set(lines), set())]
+        while todo:
+            i, seed_lines, seed_names = todo.pop()
+            got, ran, results = reader(i, seed_lines, seed_names)
+            state |= got
+            runs |= ran
+            own = _own_names(decls[i], files[decls[i][0]].split("\n"))
+            if results and i not in done:  # its callers hold what it returns
+                done.add(i)
+                todo += [(k, set(), set(own)) for k, c in enumerate(decls)
+                         if k != i and c[4] & own and c[1] in ("func", "method", "var")]
+        seen, todo = set(), named(runs)
+        while todo:  # what the flow runs writes: every statement of each declaration it runs, transitively
+            j = todo.pop()
+            if j in seen:
+                continue
+            seen.add(j)
+            w, _, ran, _ = sinks(flow(j), range(len(flow(j).stmts)), False)
+            state |= w
+            todo += named(ran)
+        fix()
+        if summ == before:
+            return {j for n in state for j in by_name.get(n, ()) if decls[j][1] == "var"}
+    raise _Unsure
+
+
+def exit_out(f, n, live):
+    """Whether statement n of flow f, in a block of the flow (live), leaves a block outside it: a return,
+    goto, labelled break or continue, a Skip, os.Exit or runtime.Goexit, or a break or continue of a loop,
+    switch or select outside it. A failing exit (Fatal, FailNow, panic) is no exit: a passing run takes none."""
+    blk, kind, span, heads, opens = f.stmts[n]
+    text = f.bare[span[0]:span[1]]
+    if kind in ("break", "continue") and not WORD.search(text, len(kind)):
+        want = ("for",) if kind == "continue" else ("for", "switch", "select")
+    elif kind == "return":
+        want = ("lit", "func")
+    elif kind in ("break", "continue", "goto") or (kind == "simple" and re.search(
+            r"\b(?:\w+\s*\.\s*(?:Skip|Skipf|SkipNow)|os\s*\.\s*Exit|runtime\s*\.\s*Goexit)\s*\(", text)) or (
+            "recover" in f.bare and re.search(r"\bpanic\s*\(", text)):  # a recovered panic returns
+        want = ("func",)
+    else:
+        return False
+    k = blk
+    while k is not None and f.blocks[k][1] not in want:
+        k = f.blocks[k][0]
+    return k is None or not live(k)
 
 
 def head_tests(tests, pkg):
