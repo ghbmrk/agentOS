@@ -111,6 +111,9 @@ var (
 	// ErrCallFailed wraps a call the far end or provider refused, or that
 	// was not answered. Calls are not retried.
 	ErrCallFailed = errors.New("sipline: call not connected")
+	// ErrRoute is returned when the provider's answer to a call routes
+	// the call's later requests through a host other than the provider.
+	ErrRoute = errors.New("sipline: the provider routed the call through another host")
 )
 
 // OwnerText words err for the owner: what happened and what to do, never
@@ -134,6 +137,8 @@ func OwnerText(err error) string {
 		return "I ended the call before it connected: the provider didn't offer an encrypted call. Turn on encrypted calls (SRTP) in the provider's settings."
 	case errors.Is(err, ErrMediaAddress):
 		return "I ended the call before it connected: the provider's call audio isn't on a safe address. Check the provider's settings."
+	case errors.Is(err, ErrRoute):
+		return "I ended the call before it connected: the provider tried to send it through another server. Check the provider's settings."
 	case errors.Is(err, ErrCallFailed):
 		return "The call didn't connect: it was busy, refused or not answered. I don't call again on my own."
 	case errors.Is(err, ErrTextRefused):
@@ -175,9 +180,48 @@ const (
 	maxName = 32   // characters of a named (alphanumeric) sender
 )
 
+// pinned refuses a route set that would send the line's in-dialog requests
+// anywhere but the provider: each Record-Route entry of m must name the
+// provider, by Server's host or by the address of the connection m came
+// over, at Server's port (ASSUMPTIONS SL15). Without one, sipgo sends them
+// to the address m came from.
+func (l *Line) pinned(m interface {
+	GetHeaders(string) []sip.Header
+	Source() string
+}) error {
+	src, _ := netip.ParseAddrPort(m.Source())
+	for _, h := range m.GetHeaders("Record-Route") {
+		rr, ok := h.(*sip.RecordRouteHeader)
+		if !ok || !l.names(rr.Address, src.Addr()) {
+			return ErrRoute
+		}
+	}
+	return nil
+}
+
+// names reports whether u names the provider: Server's host, or src, the
+// address the provider's message came from, at Server's port (the TLS
+// default when u has none, as sipgo dials it).
+func (l *Line) names(u sip.Uri, src netip.Addr) bool {
+	port := u.Port
+	if port == 0 {
+		port = int(sip.DefaultPort("TLS"))
+	}
+	if strconv.Itoa(port) != l.port {
+		return false
+	}
+	if strings.EqualFold(u.Host, l.host) {
+		return true
+	}
+	a, err := netip.ParseAddr(strings.Trim(u.Host, "[]"))
+	return err == nil && a.Unmap() == src.Unmap()
+}
+
 // Line is a registered SIP account.
 type Line struct {
 	cfg   Config
+	host  string // Server's host and port: the provider, the only peer
+	port  string
 	ua    *sipgo.UserAgent
 	cli   *sipgo.Client
 	srv   *sipgo.Server
@@ -227,7 +271,7 @@ func Open(ctx context.Context, cfg Config) (*Line, error) {
 	if cfg.Server == "" || cfg.Domain == "" || cfg.User == "" || cfg.Number == "" || cfg.Signer == nil {
 		return nil, ErrConfig
 	}
-	host, _, err := net.SplitHostPort(cfg.Server)
+	host, port, err := net.SplitHostPort(cfg.Server)
 	if err != nil {
 		return nil, fmt.Errorf("sipline: Server: %w", err)
 	}
@@ -281,7 +325,7 @@ func Open(ctx context.Context, cfg Config) (*Line, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Line{cfg: cfg, ua: ua, inbox: make(chan modem.SMS, 64), done: make(chan struct{})}
+	l := &Line{cfg: cfg, host: host, port: port, ua: ua, inbox: make(chan modem.SMS, 64), done: make(chan struct{})}
 	if l.cli, err = sipgo.NewClient(ua, sipgo.WithClientLogger(quiet)); err == nil {
 		l.srv, err = sipgo.NewServer(ua, sipgo.WithServerLogger(quiet))
 	}
@@ -688,7 +732,7 @@ var (
 // within ackWait or send authenticated audio within latchWait.
 func (l *Line) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	decline := func() { _ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusGlobalDecline, "Decline", nil)) }
-	if len(l.cfg.NoCallsClip) == 0 {
+	if len(l.cfg.NoCallsClip) == 0 || l.pinned(req) != nil {
 		decline()
 		return
 	}

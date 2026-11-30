@@ -151,6 +151,12 @@ func (c *call) run(off offer) {
 		}
 		break
 	}
+	route := c.l.pinned(d.InviteResponse)
+	if route != nil {
+		// Routed through another host: the ACK and BYE go to the provider.
+		for d.InviteResponse.RemoveHeader("Record-Route") {
+		}
+	}
 	ackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := d.Ack(ackCtx); err != nil {
@@ -164,6 +170,9 @@ func (c *call) run(off offer) {
 	if err == nil {
 		err = c.l.media(ans.addr)
 	}
+	if route != nil {
+		err = route
+	}
 	var tx *srtp.Context
 	if err == nil {
 		tx, err = Context(off.key)
@@ -171,7 +180,8 @@ func (c *call) run(off offer) {
 	clear(off.key)
 	clear(ans.key) // the far end's audio is drained unread
 	if err != nil {
-		// Answered without SRTP (or unusably): hang up before a word.
+		// Answered without SRTP, unusably or through another host: hang
+		// up before a word.
 		if bye := d.Bye(ackCtx); bye != nil {
 			err = errors.Join(err, fmt.Errorf("sipline: hanging up: %w", bye))
 		}
