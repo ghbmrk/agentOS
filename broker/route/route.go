@@ -79,6 +79,26 @@ func unsupported(what string) error { return errUnsupported{what} }
 // guest, so another route may still serve the call.
 var errNotStarted = errors.New("provider stream failed before it started")
 
+// maxLateReason bounds the provider's wording kept from a late error.
+const maxLateReason = 512
+
+// lateError is a provider error after the stream started. The guest gets
+// only the generic "provider stream error" (R7); the provider's reason,
+// which can describe the owner's account (quota, billing), goes to the
+// owner in the served call's Decision.Reason.
+type lateError struct{ reason string }
+
+func (e lateError) Error() string { return "provider stream ended with an error: " + e.reason }
+
+// newLateError keeps the provider's type and message, clipped.
+func newLateError(typ, msg string) error {
+	r := strings.TrimSpace(typ + ": " + msg)
+	if len(r) > maxLateReason {
+		r = strings.ToValidUTF8(r[:maxLateReason], "")
+	}
+	return lateError{r}
+}
+
 // Route is one way to serve a class: a provider and its model.
 type Route = routerule.Route
 
@@ -89,7 +109,8 @@ type Route = routerule.Route
 type Rule = routerule.Rule
 
 // Decision is one routing outcome. It carries no request or response
-// content. Usage is what the provider reported for a served call; the
+// content; a served stream that a provider error ended carries that
+// error's own wording in Reason, for the owner (R7). Usage is what the provider reported for a served call; the
 // OP-8 meter may charge the larger of it and its own byte estimate.
 type Decision struct {
 	At      time.Time `json:"at"`
@@ -630,7 +651,7 @@ func (r *Router) serve(c caller, w http.ResponseWriter, req *http.Request) {
 			last.provider = p
 			continue
 		}
-		d.Outcome, d.Status, d.Usage = Served, a.status, a.usage
+		d.Outcome, d.Status, d.Usage, d.Reason = Served, a.status, a.usage, a.reason
 		switch {
 		case a.usage != nil:
 			a.usage.Failed = failed
@@ -704,6 +725,7 @@ type attempt struct {
 	until     time.Time
 	usage     *Usage
 	provider  Provider
+	reason    string // a late provider error's wording (lateError)
 }
 
 // try sends one call and, unless it fails over or the proxy denied it,
@@ -788,6 +810,10 @@ func (r *Router) try(ctx context.Context, upstream http.Handler, w http.Response
 		// A stream that breaks after it started cannot be retried; the
 		// guest sees it end without [DONE].
 		a.usage = &u
+		var late lateError
+		if errors.As(err, &late) {
+			a.reason = fmt.Sprintf("provider stream error after output started: %q", late.reason)
+		}
 		record(err == nil, false)
 		return a
 	}

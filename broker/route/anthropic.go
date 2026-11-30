@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -533,19 +532,22 @@ func (anthropic) Stream(dst io.Writer, flush func(), src io.Reader, class string
 			flush()
 			return result(), err
 		case "error":
-			msg, typ := "provider stream error", "server_error"
+			// The guest gets the generic error with the mapped type; the
+			// provider's wording (quota, billing) describes the owner's
+			// account and goes only to the owner (R7).
+			typ, late := "server_error", newLateError("", "")
 			if ev.Error != nil {
-				msg = ev.Error.Message
 				if t := errorTypes[ev.Error.Type]; t != "" {
 					typ = t
 				}
+				late = newLateError(ev.Error.Type, ev.Error.Message)
 			}
 			if !started {
 				return result(), errNotStarted
 			}
-			fmt.Fprintf(dst, "data: %s\n\n", apiError(msg, typ, ""))
+			fmt.Fprintf(dst, "data: %s\n\n", apiError("provider stream error", typ, ""))
 			flush()
-			return result(), errors.New("provider stream ended with an error event")
+			return result(), late
 		}
 		if err != nil {
 			return result(), err
