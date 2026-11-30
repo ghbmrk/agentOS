@@ -29,7 +29,10 @@ those files need a delta review. Git 2.38 or later, no network; fetch first.
 #2138), that make the PR a gate-file PR (it changes how Claude is permitted or reviewed): prints `mark <files>` and
 exits 1, or `agent` and exits 0 (OPERATING §7). It takes at most one positional
 (the head); a base goes after `--base`, so a second positional, or a base..head with no changed files, is a
-usage error (exit 2).
+usage error (exit 2). With `mark` it also prints to stderr, for each CLAUDE*.md, AGENTS.md, .mcp.json or .claude file under
+broker/vendor/ or broker/third_party/, a `vendored-instructions <file>:` line and that file's content diff against
+base, each line behind `| ` with control characters escaped, so its Security reader sees it in a large vendor diff (#6648);
+the line names its size (`+A -R lines`, or `binary, <old> -> <new> bytes`) and the body is never cut (#6681).
 
 `--check` is the gate form: it reads a PR's issue comments (a JSON list as the GitHub API returns it), takes
 the newest L3 verdict comment from a repository owner, member or collaborator, and prints `same` (exit 0) only
@@ -56,7 +59,10 @@ exits 1. Without `--runs` it prints `needs-runs` and exits 1, so no caller reads
 Then it reads the MUTANTS-EQUIVALENT records on the merge of `head` into `base` (PREMERGE-records-merge, #6716), with this
 checkout's `tools/mutgate.py records` (Go on PATH): a problem the merge has and `base` lacks prints `needs-records <records>`,
 a check that could not run `needs-records error`, and a PR changing the check itself while main changed what it reads since
-the merge base `needs-main-merge <files>`; each exits 1 (`records_merged`).
+the merge base `needs-main-merge <files>`; each exits 1 (`records_merged`). Once main changed none of it, such a PR whose
+changed check files are all gate files, and that leaves the records test as base has it, is read by its own CI's records
+test instead (PREMERGE-records-merge-fu, #6718); any other, such as one changing the lister tools/mutgate_stmts.go, is
+still read with base's copy, so merging main again does not clear its `needs-records`.
 
 `--bot` is the gate form for the generated-file bot PRs, which carry no verdict (PREMERGE-wire, #1860): it
 prints `bot` (exit 0) only when `head-ref` is one of the BOT branches, base..head changes nothing but that
@@ -142,6 +148,44 @@ MARK_PATHS = re.compile(rf"{_CFG}CLAUDE(?:\.local)?\.md|{_CFG}AGENTS\.md|{_CFG}\
 
 def mark_paths(files):
     return sorted(f for f in files if MARK_PATHS.fullmatch(f))
+
+
+# Agent config a dependency carries (#6648): a large vendor diff hides it from its Security reader, and an agent working
+# in that directory later loads it, so --needs-mark prints its content diff.
+VENDORED_AGENT = re.compile(r"broker/(?:vendor|third_party)/(?:.*/)?(?:CLAUDE(?:\.local)?\.md|AGENTS\.md|\.mcp\.json|"
+                            r"\.claude(?:/.*)?)", re.DOTALL)
+
+
+def _shown(text):
+    """`text` with control and format characters escaped, so it cannot redraw or hide a line (tabs kept)."""
+    return "".join(c if c.isprintable() or c == "\t" else c.encode("unicode_escape").decode() for c in text)
+
+
+def _vendored_size(cwd, base, tree, f):
+    """`+A -R lines`, or `binary, <bytes> -> <bytes> bytes`: a reader sees a section's size before its body (#6681).
+
+    Every body is still shown in full: a cap lets padding push an instruction past it, and one NUL makes git
+    call a text file binary, so neither a size nor a binary verdict decides what is printed."""
+    stat = _git(cwd, *DIFF[:-2], "--numstat", base, tree, "--", ":(literal)" + f).split(b"\t")
+    if stat[:2] != [b"-", b"-"]:
+        return f"+{stat[0].decode()} -{stat[1].decode()} lines"
+    size = [_git(cwd, "cat-file", "-s", f"{rev}:{f}", ok=(0, 128)).strip().decode() or "0" for rev in (base, tree)]
+    return f"binary, {size[0]} -> {size[1]} bytes"
+
+
+def vendored_agent_diff(cwd, base, head, files):
+    """The content diff, base..merge result, of each vendored agent-config file in `files`, quoted line by line."""
+    hit = [f for f in files if VENDORED_AGENT.fullmatch(f)]
+    if not hit:
+        return []
+    tree, out = _replayed(cwd, base, head), []
+    for f in hit:
+        diff = _git(cwd, *DIFF[:-2], "--text", base, tree, "--", ":(literal)" + f)
+        text = diff.decode(errors="backslashreplace").rstrip("\n")
+        out.append(f"vendored-instructions {_shown(f)}: " + (_vendored_size(cwd, base, tree, f) if text
+                                                              else "no content change against base"))
+        out += ["| " + _shown(x) for x in text.split("\n")] if text else []
+    return out
 
 
 def mark_range(cwd, base, head):
@@ -1004,6 +1048,24 @@ def _files(cwd, a, b, *paths):
     return [f for f in _git(cwd, *DIFF, a, b, "--", *paths).decode(errors="surrogateescape").split("\0") if f]
 
 
+# PREMERGE-records-merge-fu (#6718): the test in which ci.yml runs a PR's own copy of the check on the PR's merge ref.
+RECORDS_PROOF = ("tests/test_mutgate.py", "    def test_every_record_in_the_repository_resolves(self):")
+
+
+def _proof(text):
+    """The RECORDS_PROOF test's lines in text, its decorators through the line before the next method or class, or ''
+    when text has none: a skip added above the def changes it."""
+    head, sep, rest = text.partition(RECORDS_PROOF[1] + "\n")
+    if not sep:
+        return ""
+    above = re.search(r"(?:^    @.*\n)*\Z", head, re.M).group(0)
+    return above + sep + re.split(r"^(?=    def |\S)", rest, maxsplit=1, flags=re.M)[0]
+
+
+def _blob(cwd, rev, path):
+    return _git(cwd, "cat-file", "-p", f"{rev}:{path}", ok=(0, 128)).decode(errors="surrogateescape")
+
+
 def records_merged(cwd, head="HEAD", base="origin/main"):
     """(why, [problem]) the merge of head into base fails MUTANTS-EQUIVALENT records it did not fail on base (#6716),
     or (None, []).
@@ -1012,15 +1074,24 @@ def records_merged(cwd, head="HEAD", base="origin/main"):
     problem naming broker/ that base's tree has too is main's own red and holds nothing; any other failure (the lister
     did not build, a timeout) holds. A conflicted merge, or one that leaves broker/ as base has it, reads none: GitHub
     cannot merge the first, and the second is base's tree. A PR changing RECORDS_TOOLS changes the check itself, which
-    the gate never runs from a PR, so it holds as `needs-main-merge` while main has changed, since the PR's merge base,
-    a record, a .go file under a directory holding one, or RECORDS_TOOLS: merging main in has CI run the PR's check on them."""
+    the gate never runs from a PR, so it holds as `needs-main-merge` while any main commit since the PR's merge base
+    changed a record, a .go file under a directory holding one on either side, or RECORDS_TOOLS: merging main in has CI
+    run the PR's check on them. Once none did, every merge ref CI ran on had the inputs this merge has, so the PR's own
+    RECORDS_PROOF run is the read (#6718), unless the PR changed that test or a check file outside MARK_PATHS: then
+    base's copy reads it as any PR."""
     onto = _git(cwd, "merge-base", base, head).decode().strip()
     mine = _files(cwd, onto, head, *RECORDS_TOOLS)
     if mine:
-        held = {f.rsplit("/", 1)[0] for f in _git(cwd, "ls-tree", "-r", "-z", "--name-only", base, "--", "broker")
-                .decode(errors="surrogateescape").split("\0") if f.endswith("/" + RECORD)}
-        if _files(cwd, onto, base, *RECORDS_TOOLS, f":(glob)broker/**/{RECORD}", *(f":(glob){d}/**/*.go" for d in held)):
+        held = {f.rsplit("/", 1)[0] for rev in (base, head) for f in _git(cwd, "ls-tree", "-r", "-z", "--name-only", rev,
+                "--", "broker").decode(errors="surrogateescape").split("\0") if f.endswith("/" + RECORD)}
+        if _git(cwd, "log", "--first-parent", "--format=%H", f"{onto}..{base}", "--", *RECORDS_TOOLS,
+                f":(glob)broker/**/{RECORD}", *(f":(glob){d}/**/*.go" for d in sorted(held))).strip():
             return "needs-main-merge " + " ".join(mine), []
+        # Only a check whose every changed file is a gate file (Security reviews it) is trusted to read itself: the
+        # lister tools/mutgate_stmts.go is tier C, so a PR changing it is still read with base's copy (#6724 L3).
+        if all(MARK_PATHS.fullmatch(f) for f in mine) and (proof := _proof(_blob(cwd, base, RECORDS_PROOF[0]))) \
+                and proof == _proof(_blob(cwd, head, RECORDS_PROOF[0])):
+            return None, []
     out = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", base, head], cwd=cwd, capture_output=True)
     if out.returncode == 1:  # conflicts: GitHub cannot merge it
         return None, []
@@ -1142,7 +1213,9 @@ def main(argv):
             print(f"empty range {base}..{head}: name the PR head", file=sys.stderr)
             return 2
         hit = mark_paths(files)
-        print("mark " + " ".join(hit) if hit else "agent")
+        print("mark " + " ".join(hit) if hit else "agent", flush=True)  # before stderr, so `2>&1` keeps it first
+        for line in vendored_agent_diff(".", base, head, hit):  # #6648: stderr, so stdout's grammar is unchanged
+            print(line, file=sys.stderr)
         return 1 if hit else 0
     if not 1 <= len(args) <= 2:
         print(__doc__)
