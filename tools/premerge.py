@@ -31,7 +31,8 @@ exits 1, or `agent` and exits 0 (OPERATING §7). It takes at most one positional
 (the head); a base goes after `--base`, so a second positional, or a base..head with no changed files, is a
 usage error (exit 2). With `mark` it also prints to stderr, for each CLAUDE*.md, AGENTS.md, .mcp.json or .claude file under
 broker/vendor/ or broker/third_party/, a `vendored-instructions <file>:` line and that file's content diff against
-base, each line behind `| ` with control characters escaped, so its Security reader sees it in a large vendor diff (#6648).
+base, each line behind `| ` with control characters escaped, so its Security reader sees it in a large vendor diff (#6648);
+the line names its size (`+A -R lines`, or `binary, <old> -> <new> bytes`) and the body is never cut (#6681).
 
 `--check` is the gate form: it reads a PR's issue comments (a JSON list as the GitHub API returns it), takes
 the newest L3 verdict comment from a repository owner, member or collaborator, and prints `same` (exit 0) only
@@ -160,6 +161,18 @@ def _shown(text):
     return "".join(c if c.isprintable() or c == "\t" else c.encode("unicode_escape").decode() for c in text)
 
 
+def _vendored_size(cwd, base, tree, f):
+    """`+A -R lines`, or `binary, <bytes> -> <bytes> bytes`: a reader sees a section's size before its body (#6681).
+
+    Every body is still shown in full: a cap lets padding push an instruction past it, and one NUL makes git
+    call a text file binary, so neither a size nor a binary verdict decides what is printed."""
+    stat = _git(cwd, *DIFF[:-2], "--numstat", base, tree, "--", ":(literal)" + f).split(b"\t")
+    if stat[:2] != [b"-", b"-"]:
+        return f"+{stat[0].decode()} -{stat[1].decode()} lines"
+    size = [_git(cwd, "cat-file", "-s", f"{rev}:{f}", ok=(0, 128)).strip().decode() or "0" for rev in (base, tree)]
+    return f"binary, {size[0]} -> {size[1]} bytes"
+
+
 def vendored_agent_diff(cwd, base, head, files):
     """The content diff, base..merge result, of each vendored agent-config file in `files`, quoted line by line."""
     hit = [f for f in files if VENDORED_AGENT.fullmatch(f)]
@@ -169,7 +182,8 @@ def vendored_agent_diff(cwd, base, head, files):
     for f in hit:
         diff = _git(cwd, *DIFF[:-2], "--text", base, tree, "--", ":(literal)" + f)
         text = diff.decode(errors="backslashreplace").rstrip("\n")
-        out.append(f"vendored-instructions {_shown(f)}:" + ("" if text else " no content change against base"))
+        out.append(f"vendored-instructions {_shown(f)}: " + (_vendored_size(cwd, base, tree, f) if text
+                                                              else "no content change against base"))
         out += ["| " + _shown(x) for x in text.split("\n")] if text else []
     return out
 

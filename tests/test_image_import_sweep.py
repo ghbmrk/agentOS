@@ -1813,6 +1813,93 @@ QUIC_ID_RE = re.compile(r"DEBIAN-CVE-2026-(\d+)")
 LIB = "/usr/lib/x86_64-linux-gnu"
 
 
+# #6832: the exports of each [wrapper] library that reach its dlsym calls in the pinned Debian build (its
+# -dbgsym symbols' call graph), with the fixed name each call spells (import_sweep.allow [wrapper]):
+# (file name, SONAME, exports, name). libcrypto's forwarders are FORWARDS.
+WRAPPER_READS = (
+    ("libpam.so.0.85.1", "libpam.so.0", ("pam_start", "pam_start_confdir", "pam_authenticate", "pam_setcred",
+                                          "pam_acct_mgmt", "pam_open_session", "pam_close_session",
+                                          "pam_chauthtok"), "pam_sm_authenticate"),
+    ("libselinux.so.1", "libselinux.so.1", ("selinux_mkload_policy", "selinux_init_load_policy"),
+     "sepol_policydb_read"),
+    ("libmount.so.1.1.0", "libmount.so.1", ("mnt_context_prepare_mount", "mnt_context_do_mount",
+                                             "mnt_context_mount", "mnt_context_next_mount",
+                                             "mnt_context_next_remount", "mnt_context_next_umount",
+                                             "mnt_reset_context", "mnt_free_context"), "crypt_init_data_device"),
+    ("libcrypto.so.3", "libcrypto.so.3", ("CONF_modules_load", "CONF_modules_load_file", "OSSL_PROVIDER_load",
+                                           "ENGINE_ctrl_cmd_string"), "OSSL_provider_init"),
+)
+FORWARDS = ('void *DSO_bind_func(void *h, const char *n) { return dlsym(h, n); }\n'
+            'void *DSO_global_lookup(const char *n) { return dlsym(RTLD_DEFAULT, n); }\n'
+            'static void *bind(void *h, const char *n) { return dlsym(h, n); }\n'
+            'void *(*const dso_meth[])(void *, const char *) = { bind };\n'
+            'const void *DSO_METHOD_openssl(void) { return dso_meth; }\n')
+FORWARD_CALLERS = {
+    "DSO_bind_func": 'void *DSO_bind_func(void *, const char *);\nint main(void) { return !DSO_bind_func(0, "glob"); }\n',
+    "DSO_global_lookup": 'void *DSO_global_lookup(const char *);\nint main(void) { return !DSO_global_lookup("glob"); }\n',
+    "DSO_METHOD_openssl": ('typedef void *(*bind_fn)(void *, const char *);\nconst bind_fn *DSO_METHOD_openssl(void);\n'
+                           'int main(void) { return !DSO_METHOD_openssl()[0](0, "glob"); }\n'),
+}
+
+
+@NEEDS_CC
+class WrapperReadTest(unittest.TestCase):
+    """#6832: stand-ins for libpam, libselinux, libmount and libcrypto, each exporting the functions that
+    reach its dlsym calls in the pinned build and spelling a fixed name there, as the real library does.
+    Under the allow file's own [wrapper] entry for it, a file calling those exports and holding a group
+    name is no lookup; libcrypto's forwarding exports stay lookups under its entry."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = pathlib.Path(cls.tmp.name)
+        lib = t / "usr/lib/x86_64-linux-gnu"
+        lib.mkdir(parents=True)
+        (t / "usr/bin").mkdir()
+        for name, soname, exports, fixed in WRAPPER_READS:
+            src = ('#include <dlfcn.h>\nstatic int look(void) { return dlsym(RTLD_DEFAULT, "%s") != 0; }\n' % fixed
+                   + "".join("int %s(void) { return look(); }\n" % e for e in exports)
+                   + (FORWARDS if soname == "libcrypto.so.3" else ""))
+            built(src, lib / name, "-shared", "-fPIC", "-Wl,-soname," + soname, "-ldl")
+            built("".join("int %s(void);\n" % e for e in exports) + "int puts(const char *);\n"
+                  "int main(void) { puts(\"glob\"); return %s; }\n" % " + ".join(e + "()" for e in exports),
+                  t / "usr/bin" / soname, "-L" + str(lib), "-l:" + name)
+        for func, src in FORWARD_CALLERS.items():
+            built(src, t / "usr/bin" / func, "-L" + str(lib), "-l:libcrypto.so.3")
+        cls.got = sweep.run_tree(str(t))
+        sha = cls.got["tree"]["sha256"]
+        # The allow file's [wrapper] entries, each held to the stand-in's bytes in place of the real ones.
+        cls.wrappers = [sweep.Entry(e.glob, e.via, (sha.get("/usr/lib/x86_64-linux-gnu/" + n, "cd" * 32),))
+                        for e in sweep.read_allow(sweep.ALLOW)[3]
+                        for n, *_ in WRAPPER_READS if fnmatch.fnmatchcase("/usr/lib/x86_64-linux-gnu/" + n, e.glob)]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_each_read_library_forwards_no_callers_name(self):
+        got, errs = sweep.unwrapped(self.got, self.wrappers)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(self.wrappers), len(WRAPPER_READS))
+        for name, soname, exports, _fixed in WRAPPER_READS:
+            p, lib = "/usr/bin/" + soname, "/usr/lib/x86_64-linux-gnu/" + name
+            with self.subTest(library=soname):
+                self.assertEqual(set(exports) & set(sweep.LOOKUP_FUNCS), set())
+                self.assertEqual(self.got["tree"]["through"][p], {lib: ["dlsym"]})
+                self.assertEqual(self.got["tree"]["lookups"][p], ["glob"])
+                self.assertNotIn(p, got["tree"]["lookups"])
+
+    def test_libcryptos_forwarders_stay_lookups_under_its_entry(self):
+        got, _errs = sweep.unwrapped(self.got, self.wrappers)
+        for func in FORWARD_CALLERS:
+            p = "/usr/bin/" + func
+            with self.subTest(func=func):
+                self.assertIn(func, sweep.LOOKUP_FUNCS)
+                self.assertEqual(self.got["tree"]["through"][p],
+                                 {p: [func], "/usr/lib/x86_64-linux-gnu/libcrypto.so.3": ["dlsym"]})
+                self.assertEqual(got["tree"]["lookups"][p], ["glob"])
+
+
 @NEEDS_CC
 class QuicImportTest(unittest.TestCase):
     """#6671: a file importing an OpenSSL QUIC entry point, or importing dlsym or dlvsym and holding one's
