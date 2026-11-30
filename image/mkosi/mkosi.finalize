@@ -3445,8 +3445,10 @@ def bpf_dropins(root, name, aliases=()):
 
 
 def bpf_aliases(root, dirs):
-    """{alias: unit name} for each unit-directory link to another unit file of the same type: systemd loads
-    the target under both names, so the alias is read with its unit, never alone (a mask is not one)."""
+    """{alias: unit name} for each unit-directory link to another unit file of the same type inside the unit
+    search path: systemd loads the target under both names, so the alias is read with its unit, never alone (a
+    mask is not one). A chain follows only such links, so one that ends at a link out of the path ends at that
+    link's name, which is read (and refused) as its own unit."""
     out = {}
     for d in dirs:
         try:
@@ -3462,15 +3464,34 @@ def bpf_aliases(root, dirs):
                 continue
             if target is None or target == MASK:
                 continue
-            t = target.rstrip("/").rsplit("/", 1)[-1]
+            # unit_file_resolve_symlink (src/shared/unit-file.c): only a target inside the search path makes an
+            # alias; a link out of it is a linked unit file, loaded under the link's own name and read so here
+            # (the tree check then refuses the link as unreadable).
+            path = os.path.normpath(target.lstrip("/") if target.startswith("/") else os.path.join(d, target))
+            if not any(path.startswith(u + "/") for u in UNIT_PATHS):
+                continue
+            t = path.rsplit("/", 1)[-1]
             if t != n and t.rsplit(".", 1)[-1] == n.rsplit(".", 1)[-1] and n.endswith((".service", ".socket")):
                 out.setdefault(n, t)
+    chain = dict(out)
     for n in list(out):  # an alias of an alias names the unit at the end of the chain
         seen = {n}
-        while out[n] in out and out[n] not in seen:
+        while out[n] in chain and out[n] not in seen:
             seen.add(out[n])
-            out[n] = out[out[n]]
-    return out
+            out[n] = chain[out[n]]
+
+    def read(t):  # a regular file of that name in a unit directory: a unit the check reads
+        for d in dirs:
+            try:
+                st = tree_lstat(str(root), d + "/" + t)
+            except OSError:
+                continue
+            if st is not None:
+                return stat.S_ISREG(st.st_mode)
+        return False
+    # A chain that ends at a missing name or at a link out of the path names no unit read here, so its links are
+    # read under their own names (Security on #6896).
+    return {n: t for n, t in out.items() if read(t)}
 
 
 def bpf_violations(root):

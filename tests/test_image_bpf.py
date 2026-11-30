@@ -157,6 +157,29 @@ class BpfTest(unittest.TestCase):
         rel = UNITS + "x-z.service.d/zz.conf"
         self.assertEqual(self.got((rel, "[Service]\nSystemCallFilter=\n")),
                          [self.unit_refusal("x-y.service", self.after(rel))])
+        # L3 on #6896 (fix-list 2): a link out of the search path is a linked unit, loaded under its own name,
+        # so it is read under that name and refused, and so is an alias chain that ends at one.
+        write(self.root, "opt/x/bar.service", "[Service]\nExecStart=/usr/bin/true\n")
+        for rel, target in (("etc/systemd/system/foo.service", "/opt/x/bar.service"),
+                            (UNITS + "foo-alias.service", "/etc/systemd/system/foo.service")):
+            link = self.root / rel
+            link.symlink_to(target)
+        dirs = check.unit_dirs(str(self.root))[0]
+        self.assertNotIn("foo.service", check.bpf_aliases(self.root, dirs))
+        self.assertNotIn("foo-alias.service", check.bpf_aliases(self.root, dirs))
+        got = self.got((UNITS + "foo.service.d/zz.conf", "[Service]\nSystemCallFilter=\n"))
+        self.assertEqual(sorted(v.split(":", 1)[0] for v in got), ["foo-alias.service", "foo.service"])
+        self.assertTrue(all("unreadable" in v for v in got))
+        # Security on #6896: an outside link with a "+" drop-in, and a dangling link, are read under their own
+        # names too (and refused as links the check cannot read).
+        (self.root / UNITS / "zzlink.service").symlink_to("/opt/x/bar.service")
+        (self.root / UNITS / "zzdangle.service").symlink_to("zz-missing.service")
+        self.assertEqual(check.bpf_aliases(self.root, dirs), {"x-z.service": "x-y.service", "x-w.service": "x-y.service"})
+        for name in ("zzlink.service", "zzdangle.service"):
+            for text in ("[Service]\nSystemCallFilter=\n", "[Service]\nExecStartPre=+/usr/bin/true\n"):
+                with self.subTest(name=name, text=text):
+                    got = self.got((UNITS + name + ".d/zz.conf", text))
+                    self.assertTrue([v for v in got if v.startswith(name + ": ")], got)
 
     def test_an_instance_drop_in_is_held_for_that_instance(self):
         self.assertEqual(self.got((UNITS + "a@.service", "[Service]\nExecStart=/usr/bin/true %i\n"),
