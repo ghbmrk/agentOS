@@ -7369,14 +7369,15 @@ class LintHeldFollowUp(unittest.TestCase):
     def test_lint_time_past_its_budget_fails_the_run_and_names_the_lints(self):
         # REQ: MUT-lint-held-fu
         from unittest import mock
-        # TestSlow sleeps on the mutated tree: its own limit is 3 times its unmutated run plus 10 s,
-        # past the runs' 2 s budget, so the budget stops it and the run gives no verdict.
-        got = self.kills((lint("TestSlow"),), LINT_SETUP_SECONDS=300, LINT_RUN_SECONDS=1)
+        # Two lints whose refusals each come just inside their 70 s limits (a 20 s unmutated run) spend the
+        # runs' budget, each lint's limit and one confirming run's, 210 s (#6918), and the run gives no verdict.
+        got, calls = self.clocked({"TestWiped": [("refused", 69), ("timeout", 70)], "TestFlaky": [("refused", 69)]})
         self.assertEqual(got, (None, got[1]))
-        self.assertIn("lints passed their 2 s budget of runs on 1 deletion(s) at hint.go", got[1])
+        self.assertIn("lints passed their 210 s budget of runs on 1 deletion(s) at hint.go", got[1])
         self.assertIn("LINT_SETUP_SECONDS", got[1])
+        self.assertEqual(calls[-1], ("TestFlaky", 2))  # the budget, not the lint's limit, stopped the last run
         # A budget spent before the unmutated run names that.
-        got = self.kills((lint("TestWiped"),), LINT_SETUP_SECONDS=-10, LINT_RUN_SECONDS=1)
+        got = self.kills((lint("TestWiped"),), LINT_SETUP_SECONDS=-10)
         self.assertEqual(got, (None, got[1]))
         self.assertIn("building the lints", got[1])
         # deletion_mutants returns the problem in place of verdicts.
@@ -7387,11 +7388,51 @@ class LintHeldFollowUp(unittest.TestCase):
                 capture_output=True, text=True, check=True).stdout)[0]
             tmp = pathlib.Path(d) / "tmp"
             tmp.mkdir()
-            with mock.patch.object(mutgate, "BROKER", pkg.parent), mock.patch.object(mutgate, "LINTS", (lint("TestSlow"),)), \
-                    mock.patch.multiple(mutgate, LINT_SETUP_SECONDS=300, LINT_RUN_SECONDS=1):
+            with mock.patch.object(mutgate, "BROKER", pkg.parent), mock.patch.object(mutgate, "LINTS", (lint("TestWiped"),)), \
+                    mock.patch.object(mutgate, "LINT_SETUP_SECONDS", -10):
                 got, problem = mutgate.deletion_mutants("hint", added, tmp, self.lister(tmp), 1)
             self.assertIsNone(got)
             self.assertIn("lints passed their", problem)
+
+    def clocked(self, script, unmutated=20):
+        """(lint_kills' result, [(lint, seconds allowed)] for each mutated run) of the fixture's TestWiped and
+        TestFlaky, both reading hint.go, each passing unmutated in the given seconds and ending its runs on the
+        deletion as script gives ({name: [(end, seconds)]}, passing in unmutated seconds once a list ends), on a
+        clock only the runs move: a runner slowed as #6620's was, at no wall-clock cost (#6918)."""
+        from unittest import mock
+        now, calls, seen = [0.0], [], set()
+
+        def run(binary, cwd, timeout, mem, name):
+            if name not in seen:
+                seen.add(name)
+                end, took = "passed", unmutated
+            else:
+                calls.append((name, round(timeout)))
+                end, took = script[name].pop(0) if script[name] else ("passed", unmutated)
+            if took >= timeout:
+                end, took = "timeout", timeout
+            now[0] += took
+            return end
+        with mock.patch.object(mutgate, "lint_run", run), mock.patch.object(mutgate, "time", mock.Mock(monotonic=lambda: now[0])):
+            return self.kills((lint("TestWiped"), lint("TestFlaky"))), calls
+
+    def test_lint_runs_slowed_by_a_loaded_runner_keep_their_budget(self):
+        # REQ: MUT-lint-held-fu
+        # #6620: each lint's unmutated run took 20 s, and each run on the deletion as long; the fixed
+        # 10 s a run (30 s for two lints and the confirming run) ended with no verdict. Each run's limit is
+        # 3 * 20 + 10 = 70 s, and the runs' budget grows with it.
+        got, calls = self.clocked({"TestWiped": [], "TestFlaky": []})
+        self.assertEqual(got, ({}, None))
+        self.assertEqual(calls, [("TestWiped", 70), ("TestFlaky", 70)])
+        # Both refusals as slow as their passing runs still kill.
+        got, calls = self.clocked({"TestWiped": [("refused", 20), ("refused", 20)], "TestFlaky": []})
+        self.assertEqual(got, ({0: "TestWiped"}, None))
+        self.assertEqual(calls, [("TestWiped", 70), ("TestWiped", 70)])
+        # The fixed per-run figure is plan's estimate only: delete does not read it.
+        from unittest import mock
+        with mock.patch.object(mutgate, "LINT_RUN_SECONDS", 0):
+            got, _ = self.clocked({"TestWiped": [("refused", 2.6), ("refused", 2.0)], "TestFlaky": []}, unmutated=4)
+        self.assertEqual(got, ({0: "TestWiped"}, None))
 
     def test_the_plan_charges_lint_time_to_the_shards_of_a_package_the_lints_read(self):
         # REQ: MUT-lint-held-fu

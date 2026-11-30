@@ -4622,9 +4622,11 @@ CLERK = "clerk"
 LINTS = (("clerk/wipelint", "TestEverySealingKeyIsWipedRightAfterItsSealer", ((CLERK,), b'"github.com/ghbmrk/agentos/broker/clerk"')),
          ("clerk/wipelint", "TestEveryOpenedPlaintextIsWipedOnEveryPath", ((CLERK,), None)))
 # Lint time has its own budget (#6366), which `plan` charges each shard and `delete` holds: SETUP for the
-# broker/ copy, each lint's build and its unmutated run (a cold cache compiles all it loads), and RUN for
-# each run on a deletion, which every lint reading its file may take, plus the refusal's confirming run.
-# Measured on #6365's sites: 4 s an unmutated run, under 1 s a mutated one, about 13 s in all for two sites.
+# broker/ copy, each lint's build and its unmutated run (a cold cache compiles all it loads), and a run for
+# each lint reading a deletion's file, plus the refusal's confirming run. `plan` charges RUN seconds a run
+# (#6365 measured 4 s an unmutated run, under 1 s a mutated one); `delete` allows each run its lint's own
+# limit, three times its unmutated run plus 10 s, so a loaded runner that slows the lints widens the
+# budget with them (#6918: a 20 s unmutated run spent a fixed 30 s budget).
 LINT_SETUP_SECONDS = 300
 LINT_RUN_SECONDS = 10
 
@@ -4646,13 +4648,14 @@ def lint_budget(pkg, sites):
 def lint_kills(pkg, lived, tmp, mem=None):
     """({index: lint test}, None) for each (index, file, mutant text) of broker/<pkg>/ that a listed
     lint reading its file refuses, as above, the first in LINTS order that refuses naming it; or (None,
-    problem) when the lints pass their budget (lint_budget), which names the lint time, not the tests'."""
+    problem) when the lints pass their budget (lint_budget's setup; each run at its lint's measured limit),
+    which names the lint time, not the tests'."""
     lived = [(i, f, t, ls) for i, f, t in lived if (ls := lints_for(pkg, (BROKER / pkg / f).read_bytes()))]
     if not lived:
         return {}, None
-    setup, each = lint_budget(pkg, [{"file": f} for _, f, _, _ in lived])
-    print(f"mutgate: broker/{pkg}/: {len(lived)} LIVED deletion(s) go to the lints, within {setup:.0f} s of lint setup "
-          f"and {sum(each):.0f} s of lint runs", file=sys.stderr)
+    setup, _ = lint_budget(pkg, [{"file": f} for _, f, _, _ in lived])
+    print(f"mutgate: broker/{pkg}/: {len(lived)} LIVED deletion(s) go to the lints, within {setup:.0f} s of lint setup",
+          file=sys.stderr)
     began, deadline = time.monotonic(), time.monotonic() + setup
 
     def left():
@@ -4660,7 +4663,7 @@ def lint_kills(pkg, lived, tmp, mem=None):
 
     def spent(where):
         return None, (f"broker/{pkg}/'s lints passed their {where}, so no lint verdict was given; nothing was shown "
-                      "to survive. Rerun; if it recurs, LINT_SETUP_SECONDS or LINT_RUN_SECONDS in tools/mutgate.py are too small")
+                      "to survive. Rerun; if it recurs, LINT_SETUP_SECONDS in tools/mutgate.py is too small or a lint is flaky")
     tree = pathlib.Path(tmp) / "lint-tree"
     shutil.rmtree(tree, ignore_errors=True)
     shutil.copytree(BROKER, tree / "broker", symlinks=True)
@@ -4685,14 +4688,18 @@ def lint_kills(pkg, lived, tmp, mem=None):
                 print(f"mutgate: lint broker/{lpkg} {name} does not pass unmutated ({end}); it kills nothing", file=sys.stderr)
                 continue
             lints[lint] = (cwd, binary, name, 3 * (time.monotonic() - start) + 10)
-        out, deadline = {}, time.monotonic() + sum(each)  # the runs' own budget, after the setup's
+        # The runs' own budget, after the setup's: lint_budget's runs, each at its lint's measured limit (#6918).
+        limits = [[lints[lint][3] for lint in ls if lint in lints] for _, _, _, ls in lived]
+        runs = sum(sum(ls) + max(ls, default=0) for ls in limits)
+        print(f"mutgate: broker/{pkg}/'s lint runs have {runs:.0f} s", file=sys.stderr)
+        out, deadline = {}, time.monotonic() + runs
         for i, fname, text, ls in lived:
             path = tree / "broker" / pkg / fname
             was = path.read_bytes()
             path.write_bytes(text)
             try:
                 for cwd, binary, name, limit in (lints[lint] for lint in ls if lint in lints):
-                    ends, over = [], f"{sum(each):.0f} s budget of runs on {len(lived)} deletion(s) at {fname}"
+                    ends, over = [], f"{runs:.0f} s budget of runs on {len(lived)} deletion(s) at {fname}"
                     while len(ends) < 2 and (not ends or ends[-1] == "refused"):  # a refusal runs once more
                         if left() <= 0:
                             return spent(over)
