@@ -37,15 +37,23 @@ diag() {
 	journalctl -q -b -1 -o short-monotonic -t hostcheck-responder -t agentos-mor 2>&1 | tail -n 4 |
 		sed "s/^/HOSTCHECK-DIAG $1 order: /"
 }
-# IMG-seccomp-at-boot (#6881): every process of agentosd.service, and of each running service whose loaded
-# SystemCallFilter= is set, runs under a seccomp filter (Seccomp: 2), so a unit whose filter silently failed
-# to load, or that a drop-in took away, fails the phase. Read once startup has finished, so every unit the
-# boot starts has started; a boot already stopping says so and checks nothing. agentosd.service is checked
-# whatever its loaded filter says, and with no process it fails. A process gone between its cgroup's list and
-# its status is skipped. /run/hostcheck-seccomp.done marks the end, for a probe that would stop units (the
-# image test's isolate). HOSTCHECK_SECCOMP_ROOT is for tests/test_hostcheck.py.
+# IMG-seccomp-at-boot (#6881): every process of every running service runs under a seccomp filter (Seccomp:
+# 2); every service carries one, since the image's type-wide drop-in denies bpf() to all of them (#6836,
+# service.d/99-agentos-bpf.conf), so a unit whose filter silently failed to load, or that a drop-in took away,
+# fails the phase. Read once startup has finished, so every unit the boot starts has started; a boot already
+# stopping says so and checks nothing. agentosd.service is checked first, and with no process it fails. A
+# process gone between its cgroup's list and its status is skipped. One not yet at 2 is read again each
+# second, up to 5 times: PID 1 puts a unit's process in its group before systemd-executor loads the filter and
+# execs the unit's command, and the filter, once loaded, never goes. A unit's processes are judged only while it
+# runs: one that restarted (another InvocationID) or left the running state since is reported as such, since
+# its group then holds start, stop or reload commands, and a "+" one runs without the filter by design (the
+# build check lists each, #6836). /run/hostcheck-seccomp.done is made at the end and removed at the start,
+# for a probe that stops units (the image test's isolate).
+# HOSTCHECK_SECCOMP_ROOT is for tests/test_hostcheck.py.
+mode() { sed -n 's/^Seccomp:[[:space:]]*//p' "$r/proc/$1/status" 2>/dev/null; }
 seccomp() {
 	r=${HOSTCHECK_SECCOMP_ROOT:-}
+	rm -f "$r/run/hostcheck-seccomp.done"
 	state=$(systemctl is-system-running --wait 2>/dev/null)
 	case $state in
 	running | degraded) ;;
@@ -54,16 +62,29 @@ seccomp() {
 	checked=
 	for u in agentosd.service $(systemctl list-units --type=service --state=running --plain --no-legend | cut -d' ' -f1); do
 		case "$checked " in *" $u:"*) continue ;; esac
-		[ "$u" = agentosd.service ] || [ -n "$(systemctl show -p SystemCallFilter --value "$u")" ] || continue
+		inv=$(systemctl show -p InvocationID --value "$u")
 		cg=$(systemctl show -p ControlGroup --value "$u")
-		n=0
+		n=0 bad=
 		for pid in $([ -n "$cg" ] && find "$r/sys/fs/cgroup$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
-			s=$(sed -n 's/^Seccomp:[[:space:]]*//p' "$r/proc/$pid/status" 2>/dev/null)
+			s=$(mode "$pid")
+			try=0
+			while [ -n "$s" ] && [ "$s" != 2 ] && [ $try -lt 5 ]; do
+				sleep 1
+				s=$(mode "$pid") try=$((try + 1))
+			done
 			[ -n "$s" ] || [ -e "$r/proc/$pid" ] || continue
 			n=$((n + 1))
-			[ "$s" = 2 ] || echo "HOSTCHECK-SECCOMP-FAILED $u pid $pid Seccomp ${s:-unread}"
+			[ "$s" = 2 ] || bad="$bad pid $pid Seccomp ${s:-unread};"
 		done
 		[ "$n" -gt 0 ] || echo "HOSTCHECK-SECCOMP-FAILED $u has no process"
+		if [ -n "$bad" ]; then
+			now=$(systemctl show -p InvocationID --value "$u")/$(systemctl show -p SubState --value "$u")
+			if [ "$now" = "$inv/running" ]; then
+				printf '%s\n' "${bad%;}" | tr ';' '\n' | sed "s/^ /HOSTCHECK-SECCOMP-FAILED $u /"
+			else
+				echo "HOSTCHECK-SECCOMP restarted: $u $now, not $inv/running:$bad"
+			fi
+		fi
 		checked="$checked $u:$n"
 	done
 	echo "HOSTCHECK-SECCOMP checked$checked"
