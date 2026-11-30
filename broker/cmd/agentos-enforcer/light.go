@@ -63,7 +63,7 @@ func newLight(l *log.Logger, host sender, bulb string) light {
 func (l light) Show(c alert.Colour) error {
 	op, ok := bulbOps[c]
 	if !ok {
-		return fmt.Errorf("light: no colour %d", c)
+		return fmt.Errorf("no colour %d", c) // the caller adds "light: "
 	}
 	l.st.mu.Lock()
 	if !l.st.shown || l.st.last != c {
@@ -83,15 +83,17 @@ func (l light) Show(c alert.Colour) error {
 		l.st.failed = ""
 		return nil
 	}
-	// The caller logs it (as "light: ..."); the same failure again, as
-	// the minute's Refresh meets until Matter declares the bulb's ops,
-	// is not logged again until the bulb answers or fails otherwise.
-	err = fmt.Errorf("bulb %s: %w", l.device, err)
-	if err.Error() == l.st.failed {
-		return nil
+	// Logged here, once: most callers (the alerts' Raise, Core, New)
+	// drop the error, so it is never left to them. The same failure
+	// again, as each minute's Refresh meets until Matter declares the
+	// bulb's ops, is not logged again until the bulb answers or fails
+	// otherwise; Show then answers nil, so no caller logs it either.
+	why := fmt.Sprintf("bulb %s: %v", l.device, err)
+	if why != l.st.failed {
+		l.st.failed = why
+		l.l.Printf("light: %s", why)
 	}
-	l.st.failed = err.Error()
-	return err
+	return nil
 }
 
 // newLogLight is the light with no bulb: each change of colour to the log.

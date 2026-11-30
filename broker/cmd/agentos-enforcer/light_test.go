@@ -7,11 +7,14 @@ import (
 	"context"
 	"errors"
 	"log"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ghbmrk/agentos/broker/enforcer/alert"
 	"github.com/ghbmrk/agentos/broker/enforcer/radio"
+	"github.com/ghbmrk/agentos/broker/enforcer/wire"
 )
 
 type fakeBulb struct {
@@ -66,25 +69,53 @@ func TestBulbMapsColourByName(t *testing.T) {
 		}
 	}
 	b.err = radio.ErrNoStack
-	err := l.Show(alert.Off)
-	if !errors.Is(err, radio.ErrNoStack) || strings.HasPrefix(err.Error(), "light:") {
-		t.Fatalf("a bulb that failed answered %v (the caller adds \"light: \")", err)
+	// A failure is logged by Show itself, once, and answered nil, so a
+	// caller that logs Show's error does not log it again.
+	buf.Reset()
+	for range 2 {
+		if err := l.Show(alert.Off); err != nil {
+			t.Fatalf("a bulb failure answered %v: Show logs it", err)
+		}
 	}
-	// The same failure each minute is reported once, until the bulb answers.
-	if err := l.Show(alert.Off); err != nil {
-		t.Fatalf("a repeated bulb failure reported again: %v", err)
+	if got := buf.String(); strings.Count(got, "light: bulb lamp: "+radio.ErrNoStack.Error()+"\n") != 1 || strings.Count(got, "bulb") != 1 {
+		t.Fatalf("a bulb failure logged %q, want it once", got)
 	}
 	b.err = nil
-	if err := l.Show(alert.Off); err != nil {
-		t.Fatal(err)
-	}
+	l.Show(alert.Off)
 	b.err = radio.ErrNoStack
-	if err := l.Show(alert.Off); !errors.Is(err, radio.ErrNoStack) {
-		t.Fatalf("a failure after the bulb answered not reported: %v", err)
+	buf.Reset()
+	l.Show(alert.Off)
+	if !strings.Contains(buf.String(), "bulb lamp") {
+		t.Fatalf("a failure after the bulb answered not logged: %q", buf.String())
+	}
+	if err := l.Show(alert.Red + 1); err == nil || strings.HasPrefix(err.Error(), "light:") {
+		t.Fatalf("an unnamed colour answered %v (the caller adds \"light: \")", err)
 	}
 	// No bulb configured: the log alone.
 	buf.Reset()
 	if err := newLight(log.New(&buf, "", 0), b, "").Show(alert.Red); err != nil || len(b.sent) != 8 || buf.String() != "light: red\n" {
 		t.Fatalf("no bulb: %v, %d sent, %q", err, len(b.sent), buf.String())
+	}
+}
+
+// TestBulbFailureLoggedThroughAlerts: a refused bulb is logged once even
+// when its first failure comes through a call that drops the error
+// (alert.New's first show), as before Matter declares the bulb's ops
+// (ENF-l-27; UX fix-list on #6955 at 28543cb).
+func TestBulbFailureLoggedThroughAlerts(t *testing.T) {
+	var buf bytes.Buffer
+	l := newLight(log.New(&buf, "", 0), &fakeBulb{err: radio.ErrNoStack}, "lamp")
+	a, err := alert.New(alert.Config{Send: func(wire.Alert) error { return nil }, Light: l,
+		Journal: fileJournal{filepath.Join(t.TempDir(), "alerts.jsonl")}, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := a.Refresh(); err != nil {
+			buf.WriteString("light: " + err.Error() + "\n") // as the daemon's Tick logs it
+		}
+	}
+	if n := strings.Count(buf.String(), "bulb lamp"); n != 1 {
+		t.Fatalf("the refused bulb was logged %d times, want once:\n%s", n, buf.String())
 	}
 }

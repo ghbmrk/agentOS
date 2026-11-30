@@ -345,10 +345,13 @@ func TestStackRestartBacksOff(t *testing.T) {
 		if runs == 3 {
 			return nil, nil, errors.New("no radio")
 		}
-		f := &fakeStack{exited: make(chan struct{})}
-		if runs == 8 { // stays up a stable spell
-			f.up = func() { mu.Lock(); now = now.Add(stackStable); mu.Unlock() }
+		// Each crash comes just short of a stable spell, which pins the
+		// threshold; run 8 stays up exactly one.
+		up := stackStable - time.Nanosecond
+		if runs == 8 {
+			up = stackStable
 		}
+		f := &fakeStack{exited: make(chan struct{}), up: func() { mu.Lock(); now = now.Add(up); mu.Unlock() }}
 		close(f.exited)
 		return f, nil, nil
 	}
