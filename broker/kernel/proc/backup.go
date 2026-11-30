@@ -670,18 +670,6 @@ func (h *Kernel) Backup(now int64) ([]Taken, error) {
 	if snap.dir != "" {
 		defer os.RemoveAll(snap.dir)
 	}
-	// over ends the writes: it runs once the write loop below returns,
-	// before the closing re-seal. Nothing defers it, so a panic in writeOne
-	// leaves bk.writing set, and an erase would wait on it; the panic
-	// stops the process anyway.
-	over := sync.OnceFunc(func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if w := bk.writing; w != nil {
-			bk.writing = nil
-			close(w.done)
-		}
-	})
 	done := map[int]string{} // out's index: the backup ID written there
 	for _, t := range write {
 		id, err := h.writeOne(t, snap, now)
@@ -694,7 +682,15 @@ func (h *Kernel) Backup(now int64) ([]Taken, error) {
 		}
 		out = append(out, tk)
 	}
-	over()
+	// The writes are over: an erase waiting on them goes on, before the
+	// closing re-seal. A panic in writeOne leaves bk.writing set, and an
+	// erase would wait on it; the panic stops the process anyway.
+	h.mu.Lock()
+	if w := bk.writing; w != nil {
+		bk.writing = nil
+		close(w.done)
+	}
+	h.mu.Unlock()
 	// Each Taken shows its backup as kept now: a re-seal during the
 	// write, or a finish that did not land, shows as it is. With fails
 	// only on a closed kernel, which the re-seal returns too.
