@@ -96,11 +96,42 @@ class UsermodeHelperTest(unittest.TestCase):
                 write(self.root, HELPER_BLOCK, shipped)
                 self.assertEqual(got, ["modprobe.d: %s is not blocked (install %s /bin/false); %s"
                                        % (m, m, check.BLOCKED_MODULES[m])])
+        for m in sorted(HELPERS):
+            self.assertIn("softdep %s pre:\n" % m, shipped)
         # An earlier install line wins in kmod, so a drop-in sorted first undoes the block.
         f = write(self.root, "etc/modprobe.d/00-x.conf", "install nfsd /sbin/modprobe --ignore-install nfsd\n")
         self.assertIn("nfsd is not blocked", " ".join(check.violations(self.root)))
         f.unlink()
         self.assertEqual(check.violations(self.root), [])
+
+    def test_a_softdep_that_names_a_module_unblocks_it(self):
+        # kmod ignores the install line of a module whose first softdep entry names any module: nfsd's own
+        # (depmod copies it into modules.softdep) loaded it past its block on a boot (hostcheck on #6903).
+        shipped = (MK / "mkosi.extra" / HELPER_BLOCK).read_text()
+        dep = write(self.root, "usr/lib/modules/6.12.0-x/modules.softdep",
+                    "# Soft dependencies extracted from modules themselves.\nsoftdep nfsd pre: crypto-md5\n")
+        self.assertEqual(check.softdep_violations(self.root), [])
+        self.assertEqual(check.violations(self.root), [])
+        why = lambda rel, n: ("%s: softdep nfsd names %d module(s), so kmod ignores its install line and loads it; add "
+                              "\"softdep nfsd pre:\" to a modprobe.d file sorted before modules.softdep (#6897)" % (rel, n))
+        write(self.root, HELPER_BLOCK, shipped.replace("softdep nfsd pre:\n", ""))
+        self.assertEqual(check.softdep_violations(self.root), [why("usr/lib/modules/6.12.0-x/modules.softdep", 1)])
+        self.assertIn(why("usr/lib/modules/6.12.0-x/modules.softdep", 1), check.violations(self.root))
+        # kmod sorts every file by name, modules.softdep among them: an empty softdep sorted after it is too late,
+        # and one sorted first that names a module unblocks it too.
+        late = write(self.root, "usr/lib/modprobe.d/zz-x.conf", "softdep nfsd pre:\n")
+        self.assertEqual(check.softdep_violations(self.root), [why("usr/lib/modules/6.12.0-x/modules.softdep", 1)])
+        late.unlink()
+        write(self.root, HELPER_BLOCK, shipped)
+        early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep nf*  post:  sunrpc lockd\n")
+        self.assertEqual(check.softdep_violations(self.root), [why("etc/modprobe.d/00-x.conf", 2)])
+        early.unlink()
+        # A modules.softdep the tree check cannot read (here a link) is refused, not skipped.
+        dep.unlink()
+        (self.root / "usr/lib/modules/6.12.0-x/modules.softdep").symlink_to("/tmp/x")
+        got = check.softdep_violations(self.root)
+        self.assertEqual(len(got), 1, got)
+        self.assertTrue(got[0].startswith("usr/lib/modules/6.12.0-x/modules.softdep: unreadable ("), got)
 
 
 class CgroupV1Test(unittest.TestCase):

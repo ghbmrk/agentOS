@@ -4123,7 +4123,58 @@ def bluetooth_violations(root):
                 if fnmatch.fnmatchcase(m.encode(), name):
                     first.setdefault(m, command.strip(b"\t ").decode(errors="replace"))
     return out + ["modprobe.d: %s is not blocked (install %s %s); %s"
-                  % (m, m, REFUSE[0], why) for m, why in BLOCKED_MODULES.items() if first.get(m) not in REFUSE]
+                  % (m, m, REFUSE[0], why) for m, why in BLOCKED_MODULES.items() if first.get(m) not in REFUSE] \
+        + softdep_violations(root)
+
+
+def softdep_count(rest):
+    """How many modules a softdep line's text after its module names, as kmod 34's kmod_config_add_softdep
+    counts them: words split on whitespace; "pre:" and "post:" set the mode; any other word after one counts."""
+    mode, n = False, 0
+    for w in rest.split():
+        if w in (b"pre:", b"post:"):
+            mode = True
+        elif mode:
+            n += 1
+    return n
+
+
+def softdep_violations(root):
+    """#6897 (hostcheck on #6903): kmod 34 ignores a module's install line when the first softdep entry
+    matching it names any module (__kmod_module_fill_softdep sets ignorecmd), so a blocked module with a
+    softdep loads past its block, as nfsd (softdep=pre: crypto-md5) did. kmod reads softdep lines from
+    modprobe.d and from each kernel's modules.softdep (depmod's copy of every module's own softdeps),
+    all sorted by file name (conf_files_insert_sorted), and takes the first entry that fnmatch()es the
+    module (kmod_module_get_softdeps). That entry must name none: "softdep <module> pre:" before
+    modules.softdep holds it."""
+    confs = [(f.name.encode(), f) for f in conf_files(root, MODPROBE_DIRS, kmod=True)]
+    kernels, out = [], []
+    st = tree_lstat(str(root), "usr/lib/modules")
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        kernels = sorted(tree_listdir(str(root), "usr/lib/modules"))
+    for ver in kernels or [None]:
+        files = list(confs)
+        if ver is not None and tree_lstat(str(root), "usr/lib/modules/%s/modules.softdep" % ver) is not None:
+            files.append((b"modules.softdep", Conf(str(root), "usr/lib/modules/%s/modules.softdep" % ver)))
+        first = {}
+        for _, f in sorted(files, key=lambda x: x[0]):
+            try:
+                data = f.content()
+            except OSError as e:
+                if f.name == "modules.softdep":
+                    out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e))
+                continue  # bluetooth_violations refuses an unreadable modprobe.d file
+            for name, rest in kmod_installs(data, (b"softdep",)):
+                for m in BLOCKED_MODULES:
+                    if m not in first and fnmatch.fnmatchcase(m.encode(), name):
+                        first[m] = (f.rel, softdep_count(rest))
+        for m in BLOCKED_MODULES:
+            rel, n = first.get(m, (None, 0))
+            if n:
+                out.append("%s: softdep %s names %d module(s), so kmod ignores its install line and loads it; add "
+                           "\"softdep %s pre:\" to a modprobe.d file sorted before modules.softdep (#6897)"
+                           % (rel, m, n, m))
+    return out
 
 
 # tmpfiles.d as systemd-tmpfiles 257.13 lists it (conf_files, highest precedence first), with a
