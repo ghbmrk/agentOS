@@ -47,7 +47,8 @@ diag() {
 # execs the unit's command, and the filter, once loaded, never goes. A unit's processes are judged only while it
 # runs: one that restarted (another InvocationID) or left the running state since is reported as such, since
 # its group then holds start, stop or reload commands, and a "+" one runs without the filter by design (the
-# build check lists each, #6836). /run/hostcheck-seccomp.done is made at the end and removed at the start,
+# build check lists each, #6836). Not agentosd.service: it runs no "+" command, so nothing in its group may lack
+# the filter, and its bad processes fail whatever its state. /run/hostcheck-seccomp.done is made at the end and removed at the start,
 # for a probe that stops units (the image test's isolate).
 # HOSTCHECK_SECCOMP_ROOT is for tests/test_hostcheck.py.
 mode() { sed -n 's/^Seccomp:[[:space:]]*//p' "$r/proc/$1/status" 2>/dev/null; }
@@ -74,13 +75,13 @@ seccomp() {
 			done
 			[ -n "$s" ] || [ -e "$r/proc/$pid" ] || continue
 			n=$((n + 1))
-			[ "$s" = 2 ] || bad="$bad pid $pid Seccomp ${s:-unread};"
+			[ "$s" = 2 ] || bad="$bad $pid:${s:-unread}"
 		done
 		[ "$n" -gt 0 ] || echo "HOSTCHECK-SECCOMP-FAILED $u has no process"
 		if [ -n "$bad" ]; then
 			now=$(systemctl show -p InvocationID --value "$u")/$(systemctl show -p SubState --value "$u")
-			if [ "$now" = "$inv/running" ]; then
-				printf '%s\n' "${bad%;}" | tr ';' '\n' | sed "s/^ /HOSTCHECK-SECCOMP-FAILED $u /"
+			if [ "$u" = agentosd.service ] || [ "$now" = "$inv/running" ]; then
+				for b in $bad; do echo "HOSTCHECK-SECCOMP-FAILED $u pid ${b%%:*} Seccomp ${b#*:}"; done
 			else
 				echo "HOSTCHECK-SECCOMP restarted: $u $now, not $inv/running:$bad"
 			fi
