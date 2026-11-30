@@ -30,4 +30,4 @@ the extra reading to take while S2 runs, and the change if it fails.
 Recordings stay in the kit's `private/` folder and never leave the drive;
 C10 is run on the drive or by Mark, not uploaded.
 
-The S2 kit (`spikes/S1S2-testkit`, `s2.py`) takes the readings for C3, C7, C9, C10 and C11 to C15 in the same run, so Mark only inserts the SIM, makes the one call and sends the one text. C16, C17 and C18 stay separate runs.
+The S2 kit (`spikes/S1S2-testkit`, `s2.py`) takes the readings for C3, C7, C9 and C11 to C15 in the same run, so Mark only inserts the SIM, replies to one text, answers one call and makes one call. C10's speech part is in the run; its gate check on the recordings stays offline, and C16, C17 and C18 stay separate runs.
