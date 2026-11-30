@@ -125,7 +125,13 @@ func k8HomeKitPage(t *testing.T) {
 	}
 	one := func(t *testing.T, w *k9Writer, code int) string {
 		t.Helper()
-		if w.Code != code || w.heads > 1 || w.pages() > 1 {
+		// A page is rendered with no explicit status; an error is one
+		// status and no page.
+		heads, pages := 1, 0
+		if code == http.StatusOK {
+			heads, pages = 0, 1
+		}
+		if w.Code != code || w.heads != heads || w.pages() != pages {
 			t.Fatalf("status %d (want %d), %d headers, %d pages: %s", w.Code, code, w.heads, w.pages(), w.Body)
 		}
 		return w.Body.String()
@@ -233,7 +239,13 @@ func k8ConnectPage(t *testing.T) {
 	}
 	one := func(t *testing.T, w *k9Writer, code int) string {
 		t.Helper()
-		if w.Code != code || w.heads > 1 || w.pages() > 1 {
+		// A page is rendered with no explicit status; an error is one
+		// status and no page.
+		heads, pages := 1, 0
+		if code == http.StatusOK {
+			heads, pages = 0, 1
+		}
+		if w.Code != code || w.heads != heads || w.pages() != pages {
 			t.Fatalf("status %d (want %d), %d headers, %d pages: %s", w.Code, code, w.heads, w.pages(), w.Body)
 		}
 		return w.Body.String()
