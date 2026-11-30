@@ -1,7 +1,5 @@
 package sipline_test
 
-// REQ: ADP-12
-//
 // From the Security verdict on #6931 (comment 7286281251): kill the
 // TLS ServerName (sipline.go) and dialog-context (call.go) mutants a
 // provider's Record-Route reaches.

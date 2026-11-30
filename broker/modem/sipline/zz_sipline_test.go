@@ -22,8 +22,6 @@ import (
 	"github.com/ghbmrk/agentos/broker/smsapi"
 )
 
-// REQ: ADP-12, CRED-1, CH-1
-//
 // MUT-kill-6679-sipline (#6913): tests that pin sipline.go's own rules,
 // each named for the rule; the survivors they kill are listed in the PR.
 

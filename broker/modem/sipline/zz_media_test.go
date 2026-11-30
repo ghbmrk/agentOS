@@ -12,8 +12,6 @@ import (
 	"github.com/ghbmrk/agentos/broker/modem/sipline"
 )
 
-// REQ: ADP-12
-
 // Each test below pins one media.go or g711.go behaviour that the suite left
 // open to mutation (#6913, from #6679's mutgate run).
 
