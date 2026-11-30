@@ -126,6 +126,21 @@ def noise(bodies):
     return out
 
 
+TAGS = ("mutation", "ci", "claim", "corpus", "judgment")
+# A fix-list point `1. blocker (defect, judgment, DOC-4.2) path:line: ...`: its tag sits in the parentheses (OPERATING §4).
+BLOCKER_LINE = re.compile(r"^[ \t*_]*(?:\d+[.)][ \t*_]*)?blocker[ \t*_]*\(([^)\n]*)\)", re.I | re.M)
+
+
+def blocker_tags(bodies):
+    """The evidence tag of each blocker point in the given verdicts; `none` for a blocker without one."""
+    out = []
+    for b in bodies:
+        for m in BLOCKER_LINE.finditer(b or ""):
+            parts = [x.strip().lower() for x in m.group(1).split(",")]
+            out.append(next((x for x in parts if x in TAGS), "none"))
+    return out
+
+
 def is_l3(body):
     """Only L3 reviews carry the verdict; lens, correction or bot reviews do not count."""
     return bool(body) and re.search(r"\bL3\b", body) is not None
@@ -370,7 +385,7 @@ def collect_github(repo, token, since=None, root=None):
     the PR commits), each merged PR also gets `rebase_deltas` (see there); without it the key is absent."""
     pulls = []
     for p in _pages(repo, "pulls?state=all", token):
-        verdicts = causes = rounds = notes_noise = deltas = None
+        verdicts = causes = rounds = notes_noise = deltas = tags = None
         if p.get("merged_at") and (since is None or p["merged_at"] >= since):
             reviews = list(_pages(repo, f"pulls/{p['number']}/reviews", token))
             # A verdict posted as a conversation comment counts too, but only with a
@@ -398,6 +413,9 @@ def collect_github(repo, token, since=None, root=None):
             verdicts = [v for v in map(verdict, l3) if v]
             rounds = count_rounds([b for b in l3 if verdict(b)])
             notes_noise = noise([r.get("body") for r in reviews if trusted_review(r)])
+            # Every lens's verdicts, a review and its comment copy once; a builder reply has no `Verdict:` line.
+            tags = blocker_tags(dict.fromkeys(r["body"].strip() for r in reviews
+                                              if trusted_review(r) and COMMENT_VERDICT.search(r.get("body") or "")))
             if root is not None and p.get("merge_commit_sha"):
                 heads = []  # [sha, accepted] per distinct verdict head, oldest first
                 for b in l3:
@@ -415,7 +433,7 @@ def collect_github(repo, token, since=None, root=None):
                       "state": p.get("state"), "draft": bool(p.get("draft")), "updated_at": p.get("updated_at"),
                       "body": p.get("body") or "", "verdicts": verdicts,
                       "labels": [l["name"] for l in p.get("labels") or []],
-                      "causes": causes, "rounds": rounds, "noise": notes_noise}
+                      "causes": causes, "rounds": rounds, "noise": notes_noise, "tags": tags}
                      | ({"rebase_deltas": deltas} if deltas is not None else {}))
     runs = []
     # The unfiltered runs listing stops at page 400 (page 401 is a 422), which this repo now
@@ -604,6 +622,9 @@ def compute(raw):
             # D-320 rule 5. Pulls collected before the count existed carry no key: n/a, never 0.
             "rebase_deltas": sum(p["rebase_deltas"] for p in merged if "rebase_deltas" in p)
                              if any("rebase_deltas" in p for p in merged) or not merged else None,
+            # #6008. Pulls collected before tags were parsed carry none: n/a, never 0.
+            "tags": sorted(t for p in merged for t in p.get("tags") or [])
+                    if any(p.get("tags") is not None for p in merged) or not merged else None,
         })
         if out[-1]["current"] and out[-1]["newest_input"]:
             out[-1]["age_hours"] = (_when(raw["now"], tz) - _when(out[-1]["newest_input"], tz)).total_seconds() / 3600
@@ -626,13 +647,14 @@ def compute(raw):
 
 # Columns sourced from the GitHub API: frozen once a closed week has been recorded, so
 # later edits, deleted reviews or expired runs cannot rewrite a finished week.
-FROZEN = (5, 7, 8, 9, 11, 16, 17, 19)
+FROZEN = (5, 7, 8, 9, 11, 16, 17, 19, 20)
 COLUMNS = [
     "Week starting", "Usage all / Fable", "On-pace mark", "Reqs newly covered", "Usage per req",
     "First-pass L3 accept", "Escalation rate (cum.)", "Defects after merge", "CI flake rate",
     "L3 rounds per merged PR", "Usage per merged PR", "L3 causes",
     "Open BOARD rows", "Follow-up rows added", "Follow-ups per merged PR", "Promotions later to release",
     "Stale PRs (48 h)", "Open PRs by lane", "Defects per merged PR", "Rebases needing a delta review",
+    "Blocker tags",
 ]
 
 
@@ -676,6 +698,8 @@ def _cells(w):
         NONE if w["defects_per_pr"] is None else
         f"{w['defects_per_pr']:.2f} ({len(w['defects'])}/{w['merged']})" + red("defects_per_pr"),
         NA if w["rebase_deltas"] is None else (str(w["rebase_deltas"]) if w["merged"] else NONE),
+        NA if w["tags"] is None else (", ".join(f"{t} {w['tags'].count(t)}" for t in sorted(set(w["tags"])))
+                                      or ("0" if w["merged"] else NONE)),
     ]
 
 
@@ -897,6 +921,10 @@ def render(weeks, raw, previous_md=None):
         "against the last accepted head, which a later L3 delta-review verdict followed; a head change "
         "after a fix-list or reject, a `same` reading and a fix push on an unmoved base do not count. "
         "Counted once per such head change.",
+        "- **Blocker tags** (#6008): the evidence tags (mutation, ci, claim, corpus, judgment) of blocker points in "
+        "collaborators' verdicts on PRs merged that week, from the parentheses of `1. blocker (defect, judgment, DOC-4.2) "
+        "path:line:` (docs/OPERATING.md §4); a review and its comment copy count once, and a blocker re-listed in a later round counts again (per posted point). "
+        "`none` is a blocker without a tag.",
         "- **red** / **n/a**: red marks a week above the D-086 baseline; `n/a` means the data to compute a column is "
         "absent (never printed as 0).",
         "- **Closed weeks**: once a finished week is recorded, its L3, defect and flake cells are kept as "

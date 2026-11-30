@@ -152,29 +152,42 @@ via /usr/lib/x86_64-linux-gnu/libpopt.so.0.*
 # entry pins the bytes whose dlsym calls were read, as [glob] entries do; a file's own dlsym import always
 # counts, and an entry that a lookup's sources do not include fails.
 
-# libsystemd-shared (systemd 257): dlsym_many_or_warn (src/basic/dlfcn-util.c) resolves the
-# DLSYM_ARG(name) list its callers spell (idn-util.c, bpf-dlopen.c, cryptsetup-util.c and the other
-# *-util.c loaders), userdb.c looks up "_nss_systemd_block", and tpm2-util.c TSS2_TCTI_INFO_SYMBOL.
+# libsystemd-shared (systemd 257.13): its dlsym calls are userdb.c's "_nss_systemd_block", tpm2-util.c's
+# TSS2_TCTI_INFO_SYMBOL and dlfcn-util.c's dlsym_many_or_warnv, which resolves the DLSYM_ARG(name) list
+# the library's own loaders spell (idn-util.c, bpf-dlopen.c, cryptsetup-util.c and the other *-util.c).
+# A caller's names reach dlsym_many_or_warnv only through the exports dlsym_many_or_warn_sentinel and
+# dlopen_many_sym_or_warn_sentinel (libshared.sym exports every symbol), which the sweep counts as lookup
+# functions of their own (LOOKUP_FUNCS; #6484), as it does libcrypto's DSO exports below.
 /usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-*.so sha256=9f6f06ff4883d23eee5e628c625878e8bc7f60613e945e04ead7793ae969f37c
 
-# libpam (Linux-PAM 1.7.0): pam_handlers.c _load_module resolves the pam_sm_* names its switch spells
-# through _pam_dlsym (pam_dynamic.c), which libpam does not export.
+# Each library below was read at its pinned bytes (#6832): the functions holding a direct dlsym or
+# dlvsym call, from Debian's -dbgsym symbols for that build, and where each call's name comes from in the
+# source at that version. The exports reaching those calls are listed; none passes on a caller's name
+# unless LOOKUP_FUNCS counts it.
+
+# libpam (Linux-PAM 1.7.0): pam_dynamic.c _pam_dlsym, which libpam does not export, is the one dlsym
+# caller; its one caller, pam_handlers.c _pam_add_handler, passes the pam_sm_* names its switch spells.
+# Reached from pam_start, pam_start_confdir, pam_authenticate, pam_setcred, pam_acct_mgmt,
+# pam_open_session, pam_close_session and pam_chauthtok: none forwards.
 /usr/lib/x86_64-linux-gnu/libpam.so.0.* sha256=7e61037c89b06382c9d22518174914fef77b9e473962f49ab1c90c55c9b5bca2
 
-# libselinux (3.8.1): load_policy.c resolves ten sepol_* names it spells from libsepol; nothing else
-# calls dlsym, and it exports no wrapper.
+# libselinux (3.8.1): load_policy.c selinux_mkload_policy is the one dlsym caller and spells its ten
+# sepol_* names. Reached from selinux_mkload_policy and selinux_init_load_policy: none forwards.
 /usr/lib/x86_64-linux-gnu/libselinux.so.1 sha256=5cb5293b4e7590463b94f7b23152d54807a6a2ccaf8cac9e343908c6692c086c
 
-# libmount (util-linux 2.41.5): hook_veritydev.c resolves the crypt_* names of its static
-# verity_symbols table from libcryptsetup; it exports no wrapper.
+# libmount (util-linux 2.41.5): hook_veritydev.c hook_prepare_source is the one dlsym caller and
+# resolves the crypt_* names of its static verity_symbols table from libcryptsetup. Reached, through the
+# hookset table, from mnt_context_prepare_mount, mnt_context_do_mount, mnt_context_mount, the
+# mnt_context_next_* calls, mnt_reset_context and mnt_free_context: none forwards.
 /usr/lib/x86_64-linux-gnu/libmount.so.1.* sha256=1654d2cf948e3608cc0d38340807d4ddac1114315a3a77f7b274c4c859cb2181
 
 # libcrypto (OpenSSL 3.5.9): dlfcn_bind_func and dlfcn_globallookup (crypto/dso/dso_dlfcn.c) are its
-# only dlsym calls. A caller's name reaches them only through the exports DSO_bind_func,
-# DSO_global_lookup and DSO_METHOD_openssl, which the sweep counts as lookup functions of their own
-# (LOOKUP_FUNCS); libcrypto's own callers spell fixed names (provider_core.c OSSL_provider_init,
-# eng_dyn.c v_check and bind_engine, conf_mod.c OPENSSL_init and OPENSSL_finish, the comp/ loaders,
-# rand_unix.c getentropy).
+# only dlsym calls, reached only through the dso_meth_dlfcn table. A caller's name reaches them only
+# through the exports DSO_bind_func, DSO_global_lookup and DSO_METHOD_openssl (the table), which the sweep
+# counts as lookup functions of their own (LOOKUP_FUNCS); the DSO structures are not public, and the
+# other DSO_* exports load, free or name files. Its own callers of DSO_bind_func spell fixed names
+# (provider_core.c OSSL_provider_init, eng_dyn.c v_check and bind_engine, conf_mod.c OPENSSL_init and
+# OPENSSL_finish); this build holds no caller of DSO_global_lookup and no comp/ loader.
 /usr/lib/x86_64-linux-gnu/libcrypto.so.3 sha256=a4e00ad0bb09d820ba5c41672567e965d4ca03153f7842751ef243355a569805
 
 [unresolved]
@@ -256,33 +269,43 @@ via /usr/lib/x86_64-linux-gnu/libpopt.so.0.*
 /usr/lib/agentos/images/codex/opt/codex/vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host sha256=ec71830690a7c0024916ee0c99fbdc635bc6e747ff665ea4f03a8389bbcb6b30 GCM-SIV=3 KRB5KDF=6
 
 [quic]
-# The files of the built image (main tree and initrds) that may import OpenSSL's QUIC entry points
-# (OSSL_QUIC_client_method, OSSL_QUIC_client_thread_method, OSSL_QUIC_server_method, SSL_new_listener), or
-# import dlsym or dlvsym and hold one's name (#6671): one glob per line. The openssl QUIC records in
-# assurance/vulncheck.json (DEBIAN-CVE-2026-88822, -95691, -124709, -107494 and -84785) accept their
-# advisories because nothing on the box reaches OpenSSL's QUIC stack, so a file no entry accepts fails the
-# step, and so does an entry that accepts no file. libssl defines the names and is not counted.
+# The files of the built image (main tree and initrds) that may hold the name of an OpenSSL QUIC entry
+# point (OSSL_QUIC_client_method, OSSL_QUIC_client_thread_method, OSSL_QUIC_server_method,
+# SSL_new_listener) at the end of a string, whatever they import (#6671, #6673): one glob per line. The
+# openssl QUIC records in assurance/vulncheck.json (DEBIAN-CVE-2026-88822, -95691, -124709, -107494 and
+# -84785) accept their advisories because nothing on the box reaches OpenSSL's QUIC stack, so a file no
+# entry accepts fails the step, and so does an entry that accepts no file. libssl, which defines the
+# names, is not counted: by its SONAME libssl.so.3 at /usr/lib/x86_64-linux-gnu (or a guest root's), no
+# other file.
 
 # The openssl CLI, whose QUIC use is s_client -quic (apps/s_client.c, 3.5.9); nothing on the box runs
 # s_client. It is also the sweep's control that the QUIC scan still reads, as an entry accepting no file
 # fails.
 /usr/bin/openssl
+# The openclaw guest's node (nodejs.org v24) links its own OpenSSL statically and exports its symbols, so
+# it holds every name (#6673). That copy is not libssl3t64 and is outside these records: the node record in
+# assurance/vulncheck.json (#6075) reads its reach for the same advisories (node creates no OpenSSL QUIC
+# object; node:quic is ngtcp2, off by default, and nothing in the OpenClaw install imports it).
+/usr/lib/agentos/images/openclaw/usr/local/bin/node
 
 [dgram]
-# The files of the built image (main tree and initrds) that may import OpenSSL's datagram BIO constructors
-# (BIO_s_datagram, BIO_new_dgram, BIO_s_datagram_sctp, BIO_new_dgram_sctp, BIO_s_dgram_pair,
+# The files of the built image (main tree and initrds) that may hold the name of OpenSSL's datagram BIO
+# constructors (BIO_s_datagram, BIO_new_dgram, BIO_s_datagram_sctp, BIO_new_dgram_sctp, BIO_s_dgram_pair,
 # BIO_new_bio_dgram_pair) or its connect BIO's (BIO_s_connect, BIO_new_connect, BIO_new_ssl_connect,
-# BIO_new_buffer_ssl_connect), which makes a datagram BIO when set to SOCK_DGRAM and hands it out, or
-# import dlsym or dlvsym and hold one's name (#6671, L3 7157966663 and 7158175373). The
+# BIO_new_buffer_ssl_connect), which makes a datagram BIO when set to SOCK_DGRAM and hands it out, whatever
+# they import (#6671, #6673, L3 7157966663 and 7158175373). The
 # DEBIAN-CVE-2026-88822 records' flaw is the datagram BIO's peer detection (BIO_dgram_detect_peer_addr),
 # which a file can ask of any datagram BIO it holds, QUIC or not. As in [quic], a file no entry accepts
-# fails the step, and so does an entry that accepts no file. libcrypto and libssl's definitions are not
-# counted.
+# fails the step, and so does an entry that accepts no file. libcrypto, which defines all but libssl's two,
+# is not counted, by its SONAME libcrypto.so.3 at the same path.
 
 # The openssl CLI: every datagram BIO it makes, its own or a connect BIO's, can reach the peer detection,
 # and nothing on the box runs it with a network subcommand.
 /usr/bin/openssl
 # libssl makes a datagram BIO only in fd_method for a QUIC object (SSL_set_fd, SSL_set_rfd, SSL_set_wfd;
 # ssl/ssl_lib.c, read at 3.5.4), so it reaches the peer detection only for a caller [quic] holds. Its
-# BIO_new_ssl_connect (ssl/bio_ssl.c) builds a connect BIO for its caller, who is counted as importing it.
+# BIO_new_ssl_connect (ssl/bio_ssl.c) builds a connect BIO for its caller, who is counted as holding it.
 /usr/lib/x86_64-linux-gnu/libssl.so.3
+# The openclaw guest's node, as in [quic]: its own static OpenSSL, held to the node record (#6075), which
+# reads that node makes no datagram BIO (no DTLS, no OpenSSL QUIC).
+/usr/lib/agentos/images/openclaw/usr/local/bin/node
