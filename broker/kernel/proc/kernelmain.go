@@ -370,7 +370,7 @@ func RunKernel(ctx context.Context, cfg MainConfig, keys handoff.KernelKeys, anc
 		sides = append(sides, served{r.Socket, r.UID, ContentSide(store)})
 	}
 	errs := make(chan error, len(sides)+len(cfg.ClerkKeys))
-	root := keys.ClerkRoot.Get() // the kernel's copy, for its whole life
+	root := clerkRoot(cfg.ClerkKeys, &keys) // the kernel's copy, for its whole life
 	// Cleared only once every key socket's server, and so every hand-off,
 	// has returned; the listeners close first (defers run last-in,
 	// first-out).
@@ -423,6 +423,17 @@ func RunKernel(ctx context.Context, cfg MainConfig, keys handoff.KernelKeys, anc
 
 // listenClerkKey is ListenClerkKey, or a test's.
 var listenClerkKey = ListenClerkKey
+
+// clerkRoot is the kernel's own copy of the hand-off's clerk root, taken
+// only when it hands clerks their keys: a run with no clerk-key socket
+// derives no clerk key, so it keeps no second copy of the root (#6427).
+// The hand-off's own copy is its caller's to wipe.
+func clerkRoot(clerks map[string]KeyClerk, keys *handoff.KernelKeys) [32]byte {
+	if len(clerks) == 0 {
+		return [32]byte{}
+	}
+	return keys.ClerkRoot.Get()
+}
 
 // checkLogKey refuses a log whose first whole frame does not open under
 // key. kernel.Open trims a final frame it cannot open as torn, so a log of
