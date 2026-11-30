@@ -65,6 +65,7 @@ type fakeHooks struct {
 	now          func() time.Time
 	seed         []byte // the vault's sealed code-generator seed
 	pending      []byte // the newest seed waiting for a code
+	forcedSeed   []byte // when set, EnrollCode issues it instead of a random seed
 	enrolls      int
 	trusted      *bool
 	trustErr     error // returned by TrustHost, which then saves nothing
@@ -136,7 +137,9 @@ func (f *fakeHooks) EnrollCode() (string, error) {
 		return "", ErrCodesEnrolled
 	}
 	f.pending = make([]byte, 20)
-	if _, err := crand.Read(f.pending); err != nil {
+	if f.forcedSeed != nil {
+		f.pending = append([]byte(nil), f.forcedSeed...)
+	} else if _, err := crand.Read(f.pending); err != nil {
 		return "", err
 	}
 	secret := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(f.pending)
@@ -466,7 +469,7 @@ func (r *rig) runSetupToHost() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.post("/setup/codes", url.Values{"code": {"000000"}})
+	r.post("/setup/codes", url.Values{"code": {missCode(seed, r.clock())}})
 	if !strings.Contains(r.setupErr(), "did not match") {
 		t.Fatal("wrong enrollment code accepted")
 	}

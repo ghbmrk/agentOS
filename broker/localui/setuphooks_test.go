@@ -58,7 +58,7 @@ func TestTheCodesStepAsksTheVaultAndHoldsNoSeed(t *testing.T) {
 	if m == nil || r.hooks.enrolls != 1 {
 		t.Fatalf("no key from the vault (%d): %s", r.hooks.enrolls, page)
 	}
-	r.post("/setup/codes", url.Values{"code": {"000000"}})
+	r.post("/setup/codes", url.Values{"code": {missCode(decodeSecret(t, m[1]), r.clock())}})
 	page = r.get("/setup")
 	if !strings.Contains(page, "did not match") || strings.Contains(page, "secret=") || !strings.Contains(page, "Show a new key") {
 		t.Fatalf("after a wrong code: %s", page)
