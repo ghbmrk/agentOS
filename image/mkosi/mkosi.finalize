@@ -4146,7 +4146,8 @@ def softdep_violations(root):
     modprobe.d and from each kernel's modules.softdep (depmod's copy of every module's own softdeps),
     all sorted by file name (conf_files_insert_sorted), and takes the first entry that fnmatch()es the
     module (kmod_module_get_softdeps). That entry must name none: "softdep <module> pre:" before
-    modules.softdep holds it."""
+    modules.softdep holds it. A pattern holding [ is refused, as for install lines: glibc's fnmatch and
+    Python's differ there."""
     confs = [(f.name.encode(), f) for f in conf_files(root, MODPROBE_DIRS, kmod=True)]
     kernels, out = [], []
     st = tree_lstat(str(root), "usr/lib/modules")
@@ -4164,7 +4165,19 @@ def softdep_violations(root):
                 if f.name == "modules.softdep":
                     out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e))
                 continue  # bluetooth_violations refuses an unreadable modprobe.d file
+            # glibc's fnmatch, which kmod uses, reads [^x], [!x] and [[:alpha:]] as sets and classes; Python's
+            # does not (Security on #6903). So a softdep name holding [ is refused, not modelled, read raw (before
+            # kmod_underscores, which drops some such lines as kmod does): this errs safe. kmod_lines has already
+            # dropped every backslash as kmod does, so none reaches the name.
+            for ln in kmod_lines(data):
+                cmd, pos = kmod_token(ln, 0)
+                raw = kmod_token(ln, pos)[0] if cmd == b"softdep" and ln[:1] != b"#" else None
+                if raw is not None and b"[" in raw:
+                    out.append("%s: softdep %s: a pattern with [ is not modelled; name the module"
+                               % (f.rel, raw.decode(errors="backslashreplace")))
             for name, rest in kmod_installs(data, (b"softdep",)):
+                if b"[" in name:
+                    continue  # refused above
                 for m in BLOCKED_MODULES:
                     if m not in first and fnmatch.fnmatchcase(m.encode(), name):
                         first[m] = (f.rel, softdep_count(rest))

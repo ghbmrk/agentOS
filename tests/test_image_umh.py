@@ -126,6 +126,20 @@ class UsermodeHelperTest(unittest.TestCase):
         early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep nf*  post:  sunrpc lockd\n")
         self.assertEqual(check.softdep_violations(self.root), [why("etc/modprobe.d/00-x.conf", 2)])
         early.unlink()
+        # glibc's fnmatch (kmod's) reads [^x] and [[:alpha:]] as a negated set and a class, Python's does not,
+        # so any softdep pattern with [ is refused rather than modelled (Security on #6903), whether or not kmod
+        # would take the line.
+        for pat in ("[^x]fsd", "[[:alpha:]]fsd", "[!x]fsd", "nfs[d]", "[a-z]*", "[x"):
+            with self.subTest(pat=pat):
+                early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep %s pre: crypto-md5\n" % pat)
+                got = check.softdep_violations(self.root)
+                early.unlink()
+                self.assertIn("etc/modprobe.d/00-x.conf: softdep %s: a pattern with [ is not modelled; name the module"
+                              % pat, got)
+        # kmod drops a backslash before any other byte as it reads the line, so nf\sd is nfsd, and caught as it.
+        early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep nf\\sd pre: crypto-md5\n")
+        self.assertEqual(check.softdep_violations(self.root), [why("etc/modprobe.d/00-x.conf", 1)])
+        early.unlink()
         # A modules.softdep the tree check cannot read (here a link) is refused, not skipped.
         dep.unlink()
         (self.root / "usr/lib/modules/6.12.0-x/modules.softdep").symlink_to("/tmp/x")
