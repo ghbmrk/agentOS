@@ -97,7 +97,7 @@ func (v *rot5Vault) ConfirmEnrollment(ctx context.Context, _ string) (bool, erro
 
 func (v *rot5Vault) ShowEnrollment(ctx context.Context, _ string) (string, error) {
 	v.keep(ctx)
-	return "otpauth://totp/AgentOS?secret=CANARYSEEDAAAAAA", v.showErr
+	return "otpauth://totp/agentOS?secret=CANARYSEEDAAAAAA", v.showErr
 }
 
 // allDone reports whether every context the vault was given has ended.
