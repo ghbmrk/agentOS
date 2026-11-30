@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -111,8 +112,9 @@ var (
 	// ErrCallFailed wraps a call the far end or provider refused, or that
 	// was not answered. Calls are not retried.
 	ErrCallFailed = errors.New("sipline: call not connected")
-	// ErrRoute is returned when the provider's answer to a call routes
-	// the call's later requests through a host other than the provider.
+	// ErrRoute is returned when the line would connect anywhere but the
+	// provider: a route the provider gave (Record-Route, Contact) names
+	// another host or port.
 	ErrRoute = errors.New("sipline: the provider routed the call through another host")
 )
 
@@ -180,48 +182,28 @@ const (
 	maxName = 32   // characters of a named (alphanumeric) sender
 )
 
-// pinned refuses a route set that would send the line's in-dialog requests
-// anywhere but the provider: each Record-Route entry of m must name the
-// provider, by Server's host or by the address of the connection m came
-// over, at Server's port (ASSUMPTIONS SL15). Without one, sipgo sends them
-// to the address m came from.
-func (l *Line) pinned(m interface {
-	GetHeaders(string) []sip.Header
-	Source() string
-}) error {
-	src, _ := netip.ParseAddrPort(m.Source())
-	for _, h := range m.GetHeaders("Record-Route") {
-		rr, ok := h.(*sip.RecordRouteHeader)
-		if !ok || !l.names(rr.Address, src.Addr()) {
-			return ErrRoute
+// toProvider refuses a connect to address unless it is the provider's:
+// Server's port, on Server's host or an address that host resolves to
+// through the guard's resolver. It runs on every connect the line makes,
+// so whatever header chose the destination (a Record-Route entry, a
+// Contact, a Via), the line reaches only the provider (ASSUMPTIONS SL15).
+func toProvider(ctx context.Context, r *net.Resolver, host, port, address string) error {
+	to, err := netip.ParseAddrPort(address)
+	if err != nil || strconv.Itoa(int(to.Port())) != port {
+		return ErrRoute
+	}
+	ips, _ := r.LookupNetIP(ctx, "ip", host) // an address literal is itself
+	for _, ip := range ips {
+		if ip.Unmap() == to.Addr().Unmap() {
+			return nil
 		}
 	}
-	return nil
-}
-
-// names reports whether u names the provider: Server's host, or src, the
-// address the provider's message came from, at Server's port (the TLS
-// default when u has none, as sipgo dials it).
-func (l *Line) names(u sip.Uri, src netip.Addr) bool {
-	port := u.Port
-	if port == 0 {
-		port = int(sip.DefaultPort("TLS"))
-	}
-	if strconv.Itoa(port) != l.port {
-		return false
-	}
-	if strings.EqualFold(u.Host, l.host) {
-		return true
-	}
-	a, err := netip.ParseAddr(strings.Trim(u.Host, "[]"))
-	return err == nil && a.Unmap() == src.Unmap()
+	return ErrRoute
 }
 
 // Line is a registered SIP account.
 type Line struct {
 	cfg   Config
-	host  string // Server's host and port: the provider, the only peer
-	port  string
 	ua    *sipgo.UserAgent
 	cli   *sipgo.Client
 	srv   *sipgo.Server
@@ -306,9 +288,20 @@ func Open(ctx context.Context, cfg Config) (*Line, error) {
 	// WS dials through the guard too. sipgo's UDP and WSS transports have
 	// no dial hook, which is why nothing the line sends selects them
 	// (ASSUMPTIONS SL15).
+	// On top of the guard, every connect is pinned to the provider
+	// (toProvider), so no header the provider sends can point the line at
+	// another host (ASSUMPTIONS SL15).
+	resolver := cfg.Guard.Resolver()
 	dial := func(laddr net.Addr) net.Dialer {
 		d := *guardDialer(cfg.Guard)
 		d.LocalAddr = laddr
+		guard := d.ControlContext
+		d.ControlContext = func(ctx context.Context, network, address string, c syscall.RawConn) error {
+			if err := toProvider(ctx, resolver, host, port, address); err != nil {
+				return err
+			}
+			return guard(ctx, network, address, c)
+		}
 		return d
 	}
 	tlOpts := []sip.TransportLayerOption{sip.WithTransportLayerLogger(quiet), sip.WithTransportLayerTransports(sip.TransportsConfig{
@@ -325,7 +318,7 @@ func Open(ctx context.Context, cfg Config) (*Line, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Line{cfg: cfg, host: host, port: port, ua: ua, inbox: make(chan modem.SMS, 64), done: make(chan struct{})}
+	l := &Line{cfg: cfg, ua: ua, inbox: make(chan modem.SMS, 64), done: make(chan struct{})}
 	if l.cli, err = sipgo.NewClient(ua, sipgo.WithClientLogger(quiet)); err == nil {
 		l.srv, err = sipgo.NewServer(ua, sipgo.WithServerLogger(quiet))
 	}
@@ -732,7 +725,7 @@ var (
 // within ackWait or send authenticated audio within latchWait.
 func (l *Line) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	decline := func() { _ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusGlobalDecline, "Decline", nil)) }
-	if len(l.cfg.NoCallsClip) == 0 || l.pinned(req) != nil {
+	if len(l.cfg.NoCallsClip) == 0 {
 		decline()
 		return
 	}

@@ -4,9 +4,8 @@ package sipline_test
 
 // REQ: ADP-12
 //
-// SIP-route-pin (#6932, Security R1 on #6931): every route the provider
-// gives a call must name the provider, so the line never connects to
-// another host for it (ASSUMPTIONS SL15). Also kills the TLS ServerName
+// SIP-route-pin (#6932, Security R1 on #6931): the line connects only to
+// the provider, whatever route a message names (ASSUMPTIONS SL15). Also kills the TLS ServerName
 // (sipline.go) and dialog-context (call.go) mutants #6931 found.
 
 import (
@@ -27,10 +26,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emiago/sipgo/sip"
-
+	"github.com/ghbmrk/agentos/broker/modem/secondline"
 	"github.com/ghbmrk/agentos/broker/modem/sipline"
 	"github.com/ghbmrk/agentos/broker/modem/sipsim"
+	"github.com/ghbmrk/agentos/broker/netguard"
 )
 
 // certFor is a self-signed server certificate for names and ips.
@@ -81,49 +80,66 @@ func otherHost(t *testing.T) (addr string, dials *atomic.Int32) {
 	return ln.Addr().String(), dials
 }
 
-// withRecordRoute adds rr to every message m of method (status 0 for the
-// request itself) on its way to the line.
+// withRecordRoute puts the Record-Route headers rr, in order, on every
+// message of method (status 0 for the request itself) on its way to the
+// line.
 func withRecordRoute(method string, status int, rr ...string) func(sipMsg) (sipMsg, bool) {
 	return func(m sipMsg) (sipMsg, bool) {
 		if m.method() == method && m.status() == status {
+			hs := make([]string, 0, len(m.lines)+len(rr))
+			hs = append(hs, m.lines[0])
 			for _, r := range rr {
-				m.lines = append(m.lines[:1], append([]string{"Record-Route: " + r}, m.lines[1:]...)...)
+				hs = append(hs, "Record-Route: "+r)
 			}
+			m.lines = append(hs, m.lines[1:]...)
 		}
 		return m, true
 	}
 }
 
-// A provider's answer that routes the call through another host is
-// refused: the line ACKs and hangs up with the provider itself, never
-// connects to the routed host, and the call ends with ErrRoute. Each
-// route shape is a separate case: one header per hop, several hops in one
-// header, a strict route (no lr) and the provider's own host at another
-// port.
+// routes fills PROVIDER (the tap's host:port), HOST (its host) and OTHER
+// into a route set.
+func routes(rr []string, tap, other string) []string {
+	host, _, _ := net.SplitHostPort(tap)
+	out := make([]string, len(rr))
+	for i, r := range rr {
+		out[i] = strings.NewReplacer("PROVIDER", tap, "HOST", host, "OTHER", other).Replace(r)
+	}
+	return out
+}
+
+// dialCall dials a call through tp, which the far end answers.
+func dialCall(t *testing.T, p *sipsim.Provider, tp *sipTap) (secondline.Call, <-chan *sipsim.Call) {
+	t.Helper()
+	l := open(t, p, tapConfig(p, tp))
+	answered := make(chan *sipsim.Call, 1)
+	go func() { far := nextCall(t, p); _ = far.Answer(sipline.PCMU); answered <- far }()
+	c, err := l.Dial(context.Background(), shopNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, answered
+}
+
+// An answer whose route the line would follow to another host (sipgo
+// dials only the last Record-Route entry of the answer, its top Route)
+// ends the call: the connect is refused before any packet, the line ends
+// the call with the provider itself, and the call ends with ErrRoute. Shapes: another host, loose or strict, alone or
+// last of two hops, and the provider's host at another port.
 func TestSiplineAnAnswerRoutedThroughAnotherHostIsRefused(t *testing.T) {
 	other, dials := otherHost(t)
 	for name, rr := range map[string][]string{
-		"another host":         {"<sip:" + other + ";transport=tls;lr>"},
-		"another host, strict": {"<sip:" + other + ";transport=tls>"},
-		"second of two hops":   {"<sip:" + other + ";lr>", "<sip:PROVIDER;lr>"},
-		"one header, two hops": {"<sip:PROVIDER;lr>, <sip:" + other + ";lr>"},
-		"provider, other port": {"<sip:PORTLESS:1;lr>"},
+		"another host":         {"<sip:OTHER;transport=tls;lr>"},
+		"another host, strict": {"<sip:OTHER;transport=tls>"},
+		"last of two hops":     {"<sip:PROVIDER;lr>", "<sip:OTHER;lr>"},
+		"one header, last hop": {"<sip:PROVIDER;lr>, <sip:OTHER;lr>"},
+		"provider, other port": {"<sip:HOST:1;lr>"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := provider(t)
 			tp := startTap(t, p)
-			host, _, _ := net.SplitHostPort(tp.addr)
-			for i := range rr {
-				rr[i] = strings.NewReplacer("PROVIDER", tp.addr, "PORTLESS", host).Replace(rr[i])
-			}
-			tp.down = withRecordRoute("INVITE", 200, rr...)
-			l := open(t, p, tapConfig(p, tp))
-			ended := make(chan *sipsim.Call, 1)
-			go func() { far := nextCall(t, p); _ = far.Answer(sipline.PCMU); ended <- far }()
-			c, err := l.Dial(context.Background(), shopNum)
-			if err != nil {
-				t.Fatal(err)
-			}
+			tp.down = withRecordRoute("INVITE", 200, routes(rr, tp.addr, other)...)
+			c, answered := dialCall(t, p, tp)
 			select {
 			case <-c.Ended():
 			case <-time.After(5 * time.Second):
@@ -138,11 +154,12 @@ func TestSiplineAnAnswerRoutedThroughAnotherHostIsRefused(t *testing.T) {
 			if n := dials.Load(); n != 0 {
 				t.Fatalf("the line connected to the routed host %d times", n)
 			}
+			// It ended the call with the provider itself.
 			if len(tp.requests("ACK")) == 0 || len(tp.requests("BYE")) == 0 {
 				t.Fatalf("the provider got %d ACKs and %d BYEs", len(tp.requests("ACK")), len(tp.requests("BYE")))
 			}
 			select {
-			case far := <-ended:
+			case far := <-answered:
 				select {
 				case <-far.Done():
 				case <-time.After(3 * time.Second):
@@ -155,103 +172,60 @@ func TestSiplineAnAnswerRoutedThroughAnotherHostIsRefused(t *testing.T) {
 	}
 }
 
-// A call to the line that routes its dialog through another host is
-// declined before it is answered.
-func TestSiplineACallToTheLineRoutedThroughAnotherHostIsDeclined(t *testing.T) {
-	other, dials := otherHost(t)
-	p := provider(t)
-	tp := startTap(t, p)
-	tp.down = withRecordRoute("INVITE", 0, "<sip:"+other+";transport=tls;lr>")
-	cfg := tapConfig(p, tp)
-	cfg.NoCallsClip = clip(2)
-	open(t, p, cfg)
-	c, err := p.RingLine(context.Background(), shopNum, user, sipsim.Ring{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Status != 603 {
-		t.Fatalf("status %d, want 603", c.Status)
-	}
-	time.Sleep(200 * time.Millisecond)
-	if n := dials.Load(); n != 0 {
-		t.Fatalf("the line connected to the routed host %d times", n)
-	}
-}
-
-// A route that names the provider, by Server's host or by the address
-// its message came from, is followed: the call connects.
+// Hops the line does not dial may be anything (a proxy's inner hop at
+// 5060, a carrier's proxy): the call connects through the provider and
+// nothing else is connected to.
 func TestSiplineAnAnswerRoutedThroughTheProviderConnects(t *testing.T) {
-	p := provider(t)
-	tp := startTap(t, p)
-	tp.down = withRecordRoute("INVITE", 200, "<sip:"+tp.addr+";transport=tls;lr>")
-	l := open(t, p, tapConfig(p, tp))
-	go func() { far := nextCall(t, p); _ = far.Answer(sipline.PCMU) }()
-	c, err := l.Dial(context.Background(), shopNum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-c.Active():
-	case <-c.Ended():
-		t.Fatalf("ended: %v", callErr(c))
-	case <-time.After(5 * time.Second):
-		t.Fatal("never active")
-	}
-	if err := c.Hangup(context.Background()); err != nil {
-		t.Fatal(err)
+	other, dials := otherHost(t)
+	for name, rr := range map[string][]string{
+		"the provider":                 {"<sip:PROVIDER;transport=tls;lr>"},
+		"another host, then provider":  {"<sip:OTHER;lr>", "<sip:HOST:5060;lr>", "<sip:PROVIDER;lr>"},
+		"one header, provider is last": {"<sip:OTHER;lr>, <sip:PROVIDER;lr>"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := provider(t)
+			tp := startTap(t, p)
+			tp.down = withRecordRoute("INVITE", 200, routes(rr, tp.addr, other)...)
+			c, _ := dialCall(t, p, tp)
+			select {
+			case <-c.Active():
+			case <-c.Ended():
+				t.Fatalf("ended: %v", callErr(c))
+			case <-time.After(5 * time.Second):
+				t.Fatal("never active")
+			}
+			if err := c.Hangup(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if n := dials.Load(); n != 0 {
+				t.Fatalf("the line connected to another host %d times", n)
+			}
+		})
 	}
 }
 
-// pinned's reading of each route shape, on a line whose Server is
-// voip.test:5061 and a message from 192.0.2.7:5061.
-func TestSiplineRouteEntriesMustNameTheProvider(t *testing.T) {
-	route := func(src string, rr ...string) *sip.Response {
-		raw := "SIP/2.0 200 OK\r\nVia: SIP/2.0/TLS 192.0.2.1;branch=z9hG4bKroute\r\n"
-		for _, r := range rr {
-			raw += "Record-Route: " + r + "\r\n"
-		}
-		m, err := sip.ParseMessage([]byte(raw + "CSeq: 1 INVITE\r\nCall-ID: route\r\nContent-Length: 0\r\n\r\n"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		res := m.(*sip.Response)
-		res.SetSource(src)
-		return res
-	}
-	const src = "192.0.2.7:5061"
+// toProvider's verdict on each connect address.
+func TestSiplineOnlyTheProvidersAddressIsConnected(t *testing.T) {
+	g := netguard.New(netguard.Config{}) // no learned resolver: names other than hosts-file ones fail
 	for _, c := range []struct {
-		name   string
-		server string
-		res    *sip.Response
-		ok     bool
+		server, addr string
+		ok           bool
 	}{
-		{"no route", "voip.test:5061", route(src), true},
-		{"Server's host", "voip.test:5061", route(src, "<sip:voip.test:5061;lr>"), true},
-		{"Server's host, any case", "voip.test:5061", route(src, "<sip:VoIP.Test:5061;lr>"), true},
-		{"Server's host, default port", "voip.test:5061", route(src, "<sip:voip.test;lr>"), true},
-		{"default port, Server elsewhere", "voip.test:5062", route(src, "<sip:voip.test;lr>"), false},
-		{"Server's host, another port", "voip.test:5061", route(src, "<sip:voip.test:5062;lr>"), false},
-		{"the message's address", "voip.test:5061", route(src, "<sip:192.0.2.7:5061;lr>"), true},
-		{"the message's address, mapped", "voip.test:5061", route(src, "<sip:[::ffff:192.0.2.7]:5061;lr>"), true},
-		{"the message's address, mapped source", "voip.test:5061", route("[::ffff:192.0.2.7]:5061", "<sip:192.0.2.7:5061;lr>"), true},
-		{"the message's IPv6 address", "voip.test:5061", route("[2001:db8::7]:5061", "<sip:[2001:db8::7]:5061;lr>"), true},
-		{"another address", "voip.test:5061", route(src, "<sip:192.0.2.8:5061;lr>"), false},
-		{"another name", "voip.test:5061", route(src, "<sip:edge.voip.test:5061;lr>"), false},
-		{"an address, no source", "voip.test:5061", route("", "<sip:192.0.2.7:5061;lr>"), false},
-		{"provider then another", "voip.test:5061", route(src, "<sip:voip.test;lr>", "<sip:evil.test;lr>"), false},
-		{"another then provider", "voip.test:5061", route(src, "<sip:evil.test;lr>", "<sip:voip.test;lr>"), false},
-		{"one header, two hops", "voip.test:5061", route(src, "<sip:voip.test;lr>, <sip:evil.test;lr>"), false},
+		{"127.0.0.1:5061", "127.0.0.1:5061", true},
+		{"127.0.0.1:5061", "[::ffff:127.0.0.1]:5061", true},
+		{"[::ffff:127.0.0.1]:5061", "127.0.0.1:5061", true},
+		{"[2001:db8::7]:5061", "[2001:db8::7]:5061", true},
+		{"127.0.0.1:5061", "127.0.0.2:5061", false},
+		{"127.0.0.1:5061", "127.0.0.1:5060", false},
+		{"127.0.0.1:5061", "not an address", false},
+		{"localhost:5061", "127.0.0.1:5061", true},
+		{"localhost:5061", "127.0.0.2:5061", false},
+		{"voip.test:5061", "127.0.0.1:5061", false},
 	} {
-		err := sipline.Pinned(c.server, c.res)
+		err := sipline.ToProvider(g, c.server, c.addr)
 		if (err == nil) != c.ok || (err != nil && !errors.Is(err, sipline.ErrRoute)) {
-			t.Errorf("%s: %v", c.name, err)
+			t.Errorf("%s to %s: %v", c.server, c.addr, err)
 		}
-	}
-	// A Record-Route the parser did not read is refused, not guessed at.
-	res := route(src)
-	res.AppendHeader(sip.NewHeader("Record-Route", "<sip:voip.test;lr>"))
-	if err := sipline.Pinned("voip.test:5061", res); !errors.Is(err, sipline.ErrRoute) {
-		t.Errorf("an unread Record-Route: %v", err)
 	}
 	if got := sipline.OwnerText(sipline.ErrRoute); !strings.Contains(got, "another server") {
 		t.Errorf("owner text %q", got)

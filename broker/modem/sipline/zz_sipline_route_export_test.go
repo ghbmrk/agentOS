@@ -8,8 +8,6 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/emiago/sipgo/sip"
-
 	"github.com/ghbmrk/agentos/broker/netguard"
 )
 
@@ -44,9 +42,8 @@ func Connected(l *Line, address string) bool {
 	return err == nil
 }
 
-// Pinned runs pinned on m for a line whose Server is server.
-func Pinned(server string, m *sip.Response) error {
+// ToProvider runs toProvider with the guard g's resolver.
+func ToProvider(g *netguard.Policy, server, address string) error {
 	host, port, _ := net.SplitHostPort(server)
-	l := &Line{host: host, port: port}
-	return l.pinned(m)
+	return toProvider(context.Background(), g.Resolver(), host, port, address)
 }
