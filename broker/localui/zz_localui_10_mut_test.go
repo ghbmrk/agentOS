@@ -53,7 +53,7 @@ func mut10ClaimRig(t *testing.T, c BoxClaim) *rig {
 
 // A setup post before the claim is refused, and only refused: no redirect
 // rides on the refusal.
-func TestMut10SetupPostBeforeTheClaimIsOnlyRefused(t *testing.T) {
+func mut10SetupPostBeforeTheClaimIsOnlyRefused(t *testing.T) {
 	r := newClaimRig(t)
 	w := r.post("/setup/number", url.Values{"number": {ownerNum}})
 	if w.Code != http.StatusForbidden || w.Header().Get("Location") != "" {
@@ -63,7 +63,7 @@ func TestMut10SetupPostBeforeTheClaimIsOnlyRefused(t *testing.T) {
 
 // Once claimed, the home path is not setup's: another phone is not told
 // setup continues elsewhere there.
-func TestMut10TheRootIsNotGatedOnceClaimed(t *testing.T) {
+func mut10TheRootIsNotGatedOnceClaimed(t *testing.T) {
 	r := newClaimRig(t)
 	if w := r.post("/claim", url.Values{"code": {claimCode}}); w.Code != http.StatusSeeOther {
 		t.Fatalf("claim: %d", w.Code)
@@ -75,7 +75,7 @@ func TestMut10TheRootIsNotGatedOnceClaimed(t *testing.T) {
 }
 
 // A claim post's body is bounded: a code behind 4 KiB of form is not read.
-func TestMut10AClaimPostsBodyIsBounded(t *testing.T) {
+func mut10AClaimPostsBodyIsBounded(t *testing.T) {
 	r := newClaimRig(t)
 	w := r.post("/claim", url.Values{"code": {claimCode}, "pad": {strings.Repeat("a", 5<<10)}})
 	if w.Code == http.StatusSeeOther || r.srv.cfg.Claim.Status().Claimed {
@@ -84,7 +84,7 @@ func TestMut10AClaimPostsBodyIsBounded(t *testing.T) {
 }
 
 // A busy answer says when to try again and why.
-func TestMut10ABusyClaimSaysSo(t *testing.T) {
+func mut10ABusyClaimSaysSo(t *testing.T) {
 	r, c := newFloodRig(t)
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -100,7 +100,7 @@ func TestMut10ABusyClaimSaysSo(t *testing.T) {
 
 // A claim that succeeds goes to setup and nowhere else, with or without a
 // token; a claimed box whose card step failed goes to setup too.
-func TestMut10AClaimGoesToSetup(t *testing.T) {
+func mut10AClaimGoesToSetup(t *testing.T) {
 	for _, c := range []*mut10Claim{new(mut10Claim).set("", nil), new(mut10Claim).set("t0k", nil), new(mut10Claim).set("t0k", errors.New("card step"))} {
 		r := mut10ClaimRig(t, c)
 		w := r.post("/claim", url.Values{"code": {claimCode}})
@@ -114,7 +114,7 @@ func TestMut10AClaimGoesToSetup(t *testing.T) {
 }
 
 // A refused code shows the claim page once.
-func TestMut10ARefusedCodeShowsThePageOnce(t *testing.T) {
+func mut10ARefusedCodeShowsThePageOnce(t *testing.T) {
 	r := newClaimRig(t)
 	w := r.post("/claim", url.Values{"code": {"AAAA-BBBB-CCCC-DDDD"}})
 	if n := strings.Count(w.Body.String(), `name="code"`); w.Code != http.StatusUnprocessableEntity || n != 1 {
@@ -123,7 +123,7 @@ func TestMut10ARefusedCodeShowsThePageOnce(t *testing.T) {
 }
 
 // Another method is refused with no page after the refusal.
-func TestMut10TheClaimPageTakesOnlyGetAndPost(t *testing.T) {
+func mut10TheClaimPageTakesOnlyGetAndPost(t *testing.T) {
 	r := newClaimRig(t)
 	w := r.do("PUT", "/claim", nil)
 	if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET, POST" || strings.Contains(w.Body.String(), `name="code"`) {
@@ -132,7 +132,7 @@ func TestMut10TheClaimPageTakesOnlyGetAndPost(t *testing.T) {
 }
 
 // The plan screen is its mount's root only, and takes GET and POST only.
-func TestMut10ThePlanScreenIsOnlyItsRoot(t *testing.T) {
+func mut10ThePlanScreenIsOnlyItsRoot(t *testing.T) {
 	r, c := accountPlanRig(t, GmailConnect)
 	r.signIn()
 	if w := r.do("GET", "/account-plan/other", nil); w.Code != http.StatusNotFound || c.plans != 0 {
@@ -145,7 +145,7 @@ func TestMut10ThePlanScreenIsOnlyItsRoot(t *testing.T) {
 }
 
 // A plan post's body is bounded: a choice behind 4 KiB of form is not read.
-func TestMut10APlanPostsBodyIsBounded(t *testing.T) {
+func mut10APlanPostsBodyIsBounded(t *testing.T) {
 	r, _ := accountPlanRig(t, GmailConnect)
 	r.signIn()
 	w := r.post("/account-plan/", url.Values{"id": {"electric-utility"}, "choice": {"later"}, "pad": {strings.Repeat("a", 5<<10)}})
@@ -158,7 +158,7 @@ func TestMut10APlanPostsBodyIsBounded(t *testing.T) {
 }
 
 // Set up with a link only redirects: no screen follows the redirect.
-func TestMut10SetUpWithALinkOnlyRedirects(t *testing.T) {
+func mut10SetUpWithALinkOnlyRedirects(t *testing.T) {
 	r, _ := accountPlanRig(t, GmailConnect)
 	r.signIn()
 	w := r.post("/account-plan/", url.Values{"id": {"gmail"}, "choice": {"setup"}})
@@ -169,7 +169,7 @@ func TestMut10SetUpWithALinkOnlyRedirects(t *testing.T) {
 
 // An item the table gives no oauth route is listed, even when the box
 // declares a Connect step under its ID: the step is not its route.
-func TestMut10AConnectStepIsNotARouteTheTableLacks(t *testing.T) {
+func mut10AConnectStepIsNotARouteTheTableLacks(t *testing.T) {
 	d := GmailConnect
 	d.ID, d.Name = "payment-wallet", "Payment wallet"
 	r, _ := accountPlanRig(t, d)
@@ -189,7 +189,7 @@ func mut10PlanStart(r *rig, p *pagePlan, answer func() (any, error)) {
 
 // The vault unlock's proof, or a code past MaxCode, is a wrong code here:
 // it never reaches agentosd.
-func TestMut10APlanSignInTakesNoUnlockProof(t *testing.T) {
+func mut10APlanSignInTakesNoUnlockProof(t *testing.T) {
 	p := &pagePlan{ready: true}
 	r := planRig(t, p)
 	r.post("/unlock", url.Values{"code": {r.code()}})
@@ -202,7 +202,7 @@ func TestMut10APlanSignInTakesNoUnlockProof(t *testing.T) {
 
 // A start whose call fails says so, even where part of its answer decoded,
 // and so does one that answers no link.
-func TestMut10APlanSignInWithoutALinkFailed(t *testing.T) {
+func mut10APlanSignInWithoutALinkFailed(t *testing.T) {
 	for name, answer := range map[string]func() (any, error){
 		// The refusal decodes, the link does not: the call fails.
 		"a failed call": func() (any, error) {
@@ -232,7 +232,7 @@ func mut10Fds(t *testing.T) int {
 }
 
 // boxAddrs closes its socket.
-func TestMut10BoxAddrsClosesItsSocket(t *testing.T) {
+func mut10BoxAddrsClosesItsSocket(t *testing.T) {
 	before := mut10Fds(t)
 	for i := 0; i < 32; i++ {
 		if _, err := boxAddrs(); err != nil {
@@ -255,7 +255,7 @@ func mut10Ifreq(fam uint16, a [4]byte) []byte {
 
 // ifconfAddrs reports the ioctl's error, asks again while the answer fills
 // the room given, and lists only IPv4 entries.
-func TestMut10IfconfAddrsReadsTheKernelsAnswer(t *testing.T) {
+func mut10IfconfAddrsReadsTheKernelsAnswer(t *testing.T) {
 	if _, err := ifconfAddrs(func(*ifconf) syscall.Errno { return syscall.EPERM }); !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("a refused ioctl: %v", err)
 	}
@@ -273,4 +273,24 @@ func TestMut10IfconfAddrsReadsTheKernelsAnswer(t *testing.T) {
 	if err != nil || calls != 2 || len(as) != 1 || as[0] != netip.AddrFrom4([4]byte{10, 42, 0, 1}) {
 		t.Fatalf("ifconfAddrs: %v %v after %d calls", as, err, calls)
 	}
+}
+
+// localui10Kills runs the kills above as subtests of an existing test, so the
+// package's run list, and with it mutgate's targets, stays unchanged.
+func localui10Kills(t *testing.T) {
+	t.Run("SetupPostBeforeTheClaimIsOnlyRefused", mut10SetupPostBeforeTheClaimIsOnlyRefused)
+	t.Run("TheRootIsNotGatedOnceClaimed", mut10TheRootIsNotGatedOnceClaimed)
+	t.Run("AClaimPostsBodyIsBounded", mut10AClaimPostsBodyIsBounded)
+	t.Run("ABusyClaimSaysSo", mut10ABusyClaimSaysSo)
+	t.Run("AClaimGoesToSetup", mut10AClaimGoesToSetup)
+	t.Run("ARefusedCodeShowsThePageOnce", mut10ARefusedCodeShowsThePageOnce)
+	t.Run("TheClaimPageTakesOnlyGetAndPost", mut10TheClaimPageTakesOnlyGetAndPost)
+	t.Run("ThePlanScreenIsOnlyItsRoot", mut10ThePlanScreenIsOnlyItsRoot)
+	t.Run("APlanPostsBodyIsBounded", mut10APlanPostsBodyIsBounded)
+	t.Run("SetUpWithALinkOnlyRedirects", mut10SetUpWithALinkOnlyRedirects)
+	t.Run("AConnectStepIsNotARouteTheTableLacks", mut10AConnectStepIsNotARouteTheTableLacks)
+	t.Run("APlanSignInTakesNoUnlockProof", mut10APlanSignInTakesNoUnlockProof)
+	t.Run("APlanSignInWithoutALinkFailed", mut10APlanSignInWithoutALinkFailed)
+	t.Run("BoxAddrsClosesItsSocket", mut10BoxAddrsClosesItsSocket)
+	t.Run("IfconfAddrsReadsTheKernelsAnswer", mut10IfconfAddrsReadsTheKernelsAnswer)
 }

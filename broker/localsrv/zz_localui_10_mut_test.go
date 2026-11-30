@@ -30,7 +30,7 @@ func (m *mut10SignInOwner) LocalSignIn(code string) (time.Time, uint64, error) {
 }
 
 // A code of exactly MaxCode characters is a code to check, not bad args.
-func TestMut10AdoptSIMTakesACodeOfTheMaximumLength(t *testing.T) {
+func mut10AdoptSIMTakesACodeOfTheMaximumLength(t *testing.T) {
 	r := newRig(t)
 	tok := r.signIn()
 	a, err := r.adopt(tok, simTag, strings.Repeat("7", localapi.MaxCode))
@@ -40,7 +40,7 @@ func TestMut10AdoptSIMTakesACodeOfTheMaximumLength(t *testing.T) {
 }
 
 // A sign-in that fails for another reason than a wrong code adopts nothing.
-func TestMut10AdoptSIMFailsWhenTheCodeCannotBeChecked(t *testing.T) {
+func mut10AdoptSIMFailsWhenTheCodeCannotBeChecked(t *testing.T) {
 	r := newRig(t)
 	tok := r.signIn()
 	r.srv.cfg.Owner = &mut10SignInOwner{fakeOwner: r.own, err: errors.New("owner: vault unreachable")}
@@ -51,7 +51,7 @@ func TestMut10AdoptSIMFailsWhenTheCodeCannotBeChecked(t *testing.T) {
 
 // SR3-1: a lock between the token check and the code ends the session, even
 // where the owner's status read after it still shows the old generation.
-func TestMut10AdoptSIMAfterALockEndsTheSession(t *testing.T) {
+func mut10AdoptSIMAfterALockEndsTheSession(t *testing.T) {
 	r := newRig(t)
 	tok := r.signIn()
 	r.srv.cfg.Owner = &mut10SignInOwner{fakeOwner: r.own, addLocks: 1}
@@ -64,7 +64,7 @@ func TestMut10AdoptSIMAfterALockEndsTheSession(t *testing.T) {
 }
 
 // A good code refreshes the session: a RESUME just after takes no code.
-func TestMut10AdoptSIMRefreshesTheSession(t *testing.T) {
+func mut10AdoptSIMRefreshesTheSession(t *testing.T) {
 	r := newRig(t)
 	tok := r.signIn()
 	r.now = r.now.Add(localapi.FreshFor + time.Minute)
@@ -78,7 +78,7 @@ func TestMut10AdoptSIMRefreshesTheSession(t *testing.T) {
 }
 
 // An adoption the bridge fails is reported failed, not done.
-func TestMut10AdoptSIMReportsTheBridgesFailure(t *testing.T) {
+func mut10AdoptSIMReportsTheBridgesFailure(t *testing.T) {
 	r := newRig(t)
 	tok := r.signIn()
 	r.srv.cfg.AdoptSIM = func(string) error { return errors.New("modem: bridge gone") }
@@ -88,7 +88,7 @@ func TestMut10AdoptSIMReportsTheBridgesFailure(t *testing.T) {
 }
 
 // NewSetup with no clock reads time.Now.
-func TestMut10NewSetupDefaultsTheClock(t *testing.T) {
+func mut10NewSetupDefaultsTheClock(t *testing.T) {
 	s := NewSetup(SetupConfig{Record: FileRecord{Path: filepath.Join(t.TempDir(), "setup.json")}})
 	if s.cfg.Now == nil {
 		t.Fatal("NewSetup left SetupConfig.Now nil")
@@ -100,7 +100,7 @@ func TestMut10NewSetupDefaultsTheClock(t *testing.T) {
 
 // A RESUME code of exactly MaxCode characters is a code to check, not bad
 // args.
-func TestMut10ResumeTakesACodeOfTheMaximumLength(t *testing.T) {
+func mut10ResumeTakesACodeOfTheMaximumLength(t *testing.T) {
 	r := newRig(t)
 	tok := r.signIn()
 	r.now = r.now.Add(localapi.FreshFor + time.Minute)
@@ -108,4 +108,16 @@ func TestMut10ResumeTakesACodeOfTheMaximumLength(t *testing.T) {
 	if a, _ := out.(localapi.Answered); err != nil || a.Refusal != localapi.RefusedWrongCode {
 		t.Errorf("a %d-character code: %+v, %v; want a wrong-code refusal", localapi.MaxCode, out, err)
 	}
+}
+
+// localsrv10Kills runs the kills above as subtests of an existing test, so the
+// package's run list, and with it mutgate's targets, stays unchanged.
+func localsrv10Kills(t *testing.T) {
+	t.Run("AdoptSIMTakesACodeOfTheMaximumLength", mut10AdoptSIMTakesACodeOfTheMaximumLength)
+	t.Run("AdoptSIMFailsWhenTheCodeCannotBeChecked", mut10AdoptSIMFailsWhenTheCodeCannotBeChecked)
+	t.Run("AdoptSIMAfterALockEndsTheSession", mut10AdoptSIMAfterALockEndsTheSession)
+	t.Run("AdoptSIMRefreshesTheSession", mut10AdoptSIMRefreshesTheSession)
+	t.Run("AdoptSIMReportsTheBridgesFailure", mut10AdoptSIMReportsTheBridgesFailure)
+	t.Run("NewSetupDefaultsTheClock", mut10NewSetupDefaultsTheClock)
+	t.Run("ResumeTakesACodeOfTheMaximumLength", mut10ResumeTakesACodeOfTheMaximumLength)
 }

@@ -30,4 +30,6 @@ func TestOpenReleasesEachAsk(t *testing.T) {
 		t.Fatalf("Open left an ask's bound running: %d goroutines, was %d", n, before)
 	}
 	localui4Kills(t) // MUT-kill-localui-4 (#6768): subtests, so mutgate's targets stay theirs
+	// MUT-kill-localui-10 (#6774): subtests, so mutgate's targets stay theirs
+	localui10Kills(t)
 }
