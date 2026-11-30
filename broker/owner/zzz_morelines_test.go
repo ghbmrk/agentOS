@@ -76,3 +76,36 @@ func TestMoreTextLockedBounds(t *testing.T) {
 		t.Fatalf("over-long page: %q (%d)", p, n)
 	}
 }
+
+// The request text's pointer names the one item left out in the singular
+// and, when no item fits, every item from 1; a MORE page ends each item
+// line with a stop before its expiry (CH-12; mutgate on #6625: approvals.go
+// 328, 332 and 486).
+func TestMoreTextPointerFormsAndPageStops(t *testing.T) {
+	batch := func(n int, worst bool) (*rig, string, string) {
+		r := newRig(t, nil)
+		var items []Item
+		for i := 1; i <= n; i++ {
+			items = append(items, longItem(i, worst))
+		}
+		id, err := r.ch.Request(items, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, id, r.inbox()
+	}
+	r, id, sms := batch(2, false)
+	if want := ", cannot be undone. Item 2: MORE " + id + " 2. Expires "; !strings.Contains(sms, want) {
+		t.Fatalf("one left out: %q\nwant %q", sms, want)
+	}
+	if p, want := r.say("MORE "+id), ", cannot be undone. Expires "; !strings.Contains(p, want) {
+		t.Fatalf("page %q\nwant %q", p, want)
+	}
+	r, id, sms = batch(3, true)
+	if want := "Can I do these 3 things? Items 1-3: MORE " + id + ". Expires "; !strings.HasPrefix(sms, want) {
+		t.Fatalf("none fits: %q\nwant prefix %q", sms, want)
+	}
+	if p, want := r.say("MORE "+id), ", more on my Wi-Fi page. Expires "; !strings.Contains(p, want) {
+		t.Fatalf("lean page %q\nwant %q", p, want)
+	}
+}
