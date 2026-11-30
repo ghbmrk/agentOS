@@ -25,6 +25,29 @@ import (
 	"github.com/ghbmrk/agentos/broker/localapi"
 )
 
+// localui7Kills runs the kills as subtests of an existing test, so the
+// package's run list is unchanged and mutgate's targets stay that test's
+// lines instead of widening to the whole package.
+func localui7Kills(t *testing.T) {
+	t.Run("EnrollRefusalsAreNamed", mut7EnrollRefusalsAreNamed)
+	t.Run("SetupCallsReleaseTheirContext", mut7SetupCallsReleaseTheirContext)
+	t.Run("HostInfoReadsTheRootFileSystemByDefault", mut7HostInfoReadsTheRootFileSystemByDefault)
+	t.Run("MemGBReadsOnlyMemTotal", mut7MemGBReadsOnlyMemTotal)
+	t.Run("MemGBClosesTheFile", mut7MemGBClosesTheFile)
+	t.Run("BoxNumberWithoutAPhoneNumberTexts", mut7BoxNumberWithoutAPhoneNumberTexts)
+	t.Run("PairTextsSkipsAnEmptyAnswerAndReleasesEachCall", mut7PairTextsSkipsAnEmptyAnswerAndReleasesEachCall)
+	t.Run("PairTextsRetriesAFailedCallAfterRetry", mut7PairTextsRetriesAFailedCallAfterRetry)
+	t.Run("PairTextsWaitsOutRetryUntilItsContextEnds", mut7PairTextsWaitsOutRetryUntilItsContextEnds)
+	t.Run("SendTwiceStopsWhenItsContextEnds", mut7SendTwiceStopsWhenItsContextEnds)
+	t.Run("FollowServesOnlyItsRootWithAnOwner", mut7FollowServesOnlyItsRootWithAnOwner)
+	t.Run("FollowSendsAnUnknownSessionToUnlock", mut7FollowSendsAnUnknownSessionToUnlock)
+	t.Run("FollowRefusesUploadsItCannotRead", mut7FollowRefusesUploadsItCannotRead)
+	t.Run("FollowShowsNoRootItWasRefused", mut7FollowShowsNoRootItWasRefused)
+	t.Run("FollowMarksAnOddRootKey", mut7FollowMarksAnOddRootKey)
+	t.Run("FollowAskRefusesBeforeAsking", mut7FollowAskRefusesBeforeAsking)
+	t.Run("FollowAskNamesEachRefusal", mut7FollowAskNamesEachRefusal)
+}
+
 // mut7Owner records each call and answers it with answer (nil: a nil error).
 type mut7Owner struct {
 	mu     sync.Mutex
@@ -71,7 +94,7 @@ func (v *mut7Vault) SetupTrust(ctx context.Context, _ bool) (string, error) {
 	return "pc", nil
 }
 
-func TestMut7EnrollRefusalsAreNamed(t *testing.T) {
+func mut7EnrollRefusalsAreNamed(t *testing.T) {
 	for code, want := range map[string]error{
 		localapi.ErrEnrolled:          ErrCodesEnrolled,
 		localapi.ErrNoEnrollment:      ErrNoCodeEnrollment,
@@ -94,7 +117,7 @@ func TestMut7EnrollRefusalsAreNamed(t *testing.T) {
 	}
 }
 
-func TestMut7SetupCallsReleaseTheirContext(t *testing.T) {
+func mut7SetupCallsReleaseTheirContext(t *testing.T) {
 	o := &mut7Owner{}
 	a := AgentosdSetup{Owner: o}
 	if err := a.ConnectAPIKey("anthropic", "sk-synthetic-canary"); err != nil {
@@ -127,7 +150,7 @@ func mut7Write(t *testing.T, path, body string) {
 	}
 }
 
-func TestMut7HostInfoReadsTheRootFileSystemByDefault(t *testing.T) {
+func mut7HostInfoReadsTheRootFileSystemByDefault(t *testing.T) {
 	if _, err := os.ReadFile("/proc/meminfo"); err != nil {
 		t.Skip("no /proc/meminfo here")
 	}
@@ -147,7 +170,7 @@ func TestMut7HostInfoReadsTheRootFileSystemByDefault(t *testing.T) {
 	}
 }
 
-func TestMut7MemGBReadsOnlyMemTotal(t *testing.T) {
+func mut7MemGBReadsOnlyMemTotal(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "meminfo")
 	mut7Write(t, p, "MemFree: 1 kB\nMemTotal: 16000000 kB\n")
@@ -160,7 +183,7 @@ func TestMut7MemGBReadsOnlyMemTotal(t *testing.T) {
 	}
 }
 
-func TestMut7MemGBClosesTheFile(t *testing.T) {
+func mut7MemGBClosesTheFile(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reads /proc/self/fd")
 	}
@@ -180,7 +203,7 @@ func TestMut7MemGBClosesTheFile(t *testing.T) {
 	}
 }
 
-func TestMut7BoxNumberWithoutAPhoneNumberTexts(t *testing.T) {
+func mut7BoxNumberWithoutAPhoneNumberTexts(t *testing.T) {
 	o := &mut7Owner{answer: func(_ int, _ string, _, out any) error {
 		*out.(*localapi.SetupLine) = localapi.SetupLine{Ready: true, Number: "not-a-number"}
 		return nil
@@ -203,7 +226,7 @@ func mut7PairServer(t *testing.T) (*Server, *atomic.Int64) {
 	return s, &reads
 }
 
-func TestMut7PairTextsSkipsAnEmptyAnswerAndReleasesEachCall(t *testing.T) {
+func mut7PairTextsSkipsAnEmptyAnswerAndReleasesEachCall(t *testing.T) {
 	s, reads := mut7PairServer(t)
 	o := &mut7Owner{answer: func(n int, _ string, _, _ any) error {
 		if n < 3 {
@@ -226,7 +249,7 @@ func TestMut7PairTextsSkipsAnEmptyAnswerAndReleasesEachCall(t *testing.T) {
 	}
 }
 
-func TestMut7PairTextsRetriesAFailedCallAfterRetry(t *testing.T) {
+func mut7PairTextsRetriesAFailedCallAfterRetry(t *testing.T) {
 	s, reads := mut7PairServer(t)
 	o := &mut7Owner{answer: func(n int, _ string, _, _ any) error {
 		if n == 1 {
@@ -247,7 +270,7 @@ func TestMut7PairTextsRetriesAFailedCallAfterRetry(t *testing.T) {
 	}
 }
 
-func TestMut7PairTextsWaitsOutRetryUntilItsContextEnds(t *testing.T) {
+func mut7PairTextsWaitsOutRetryUntilItsContextEnds(t *testing.T) {
 	s, _ := mut7PairServer(t)
 	o := &mut7Owner{answer: func(n int, _ string, _, _ any) error {
 		if n == 1 {
@@ -267,7 +290,7 @@ func TestMut7PairTextsWaitsOutRetryUntilItsContextEnds(t *testing.T) {
 	}
 }
 
-func TestMut7SendTwiceStopsWhenItsContextEnds(t *testing.T) {
+func mut7SendTwiceStopsWhenItsContextEnds(t *testing.T) {
 	o := &mut7Owner{answer: func(int, string, any, any) error { return errors.New("the bridge is down") }}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -333,7 +356,7 @@ func mut7Upload(t *testing.T, s *Server, body string) string {
 
 func mut7ShowsAskForm(page string) bool { return strings.Contains(page, `name="digest"`) }
 
-func TestMut7FollowServesOnlyItsRootWithAnOwner(t *testing.T) {
+func mut7FollowServesOnlyItsRootWithAnOwner(t *testing.T) {
 	if w := mut7Serve(mut7FollowServer(t, &mut7Owner{}), "/other", "", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("another path: %d", w.Code)
 	}
@@ -343,7 +366,7 @@ func TestMut7FollowServesOnlyItsRootWithAnOwner(t *testing.T) {
 	}
 }
 
-func TestMut7FollowSendsAnUnknownSessionToUnlock(t *testing.T) {
+func mut7FollowSendsAnUnknownSessionToUnlock(t *testing.T) {
 	o := &mut7Owner{answer: func(int, string, any, any) error { return Refused(localapi.ErrUnauthorized) }}
 	s := mut7FollowServer(t, o)
 	w := mut7Serve(s, "/", "multipart/form-data; boundary=B", mut7Part("root", "", mut7Root)+"--B--\r\n")
@@ -356,7 +379,7 @@ func TestMut7FollowSendsAnUnknownSessionToUnlock(t *testing.T) {
 	}
 }
 
-func TestMut7FollowRefusesUploadsItCannotRead(t *testing.T) {
+func mut7FollowRefusesUploadsItCannotRead(t *testing.T) {
 	o := &mut7Owner{answer: func(_ int, _ string, _, out any) error { mut7Summary(out, "k1"); return nil }}
 	s := mut7FollowServer(t, o)
 	for _, c := range []struct{ name, ctype, body string }{
@@ -390,7 +413,7 @@ func TestMut7FollowRefusesUploadsItCannotRead(t *testing.T) {
 	}
 }
 
-func TestMut7FollowShowsNoRootItWasRefused(t *testing.T) {
+func mut7FollowShowsNoRootItWasRefused(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		err  error
@@ -413,7 +436,7 @@ func TestMut7FollowShowsNoRootItWasRefused(t *testing.T) {
 	}
 }
 
-func TestMut7FollowMarksAnOddRootKey(t *testing.T) {
+func mut7FollowMarksAnOddRootKey(t *testing.T) {
 	const odd = "A key has an unusual character"
 	for _, ids := range [][]string{{"ké", "k2"}, {"k1", "ké"}} {
 		o := &mut7Owner{answer: func(_ int, _ string, _, out any) error { mut7Summary(out, ids...); return nil }}
@@ -447,7 +470,7 @@ func mut7AskPage(t *testing.T, s *Server, v url.Values) string {
 	return html.UnescapeString(w.Body.String())
 }
 
-func TestMut7FollowAskRefusesBeforeAsking(t *testing.T) {
+func mut7FollowAskRefusesBeforeAsking(t *testing.T) {
 	o := &mut7Owner{answer: func(_ int, _ string, _, out any) error {
 		out.(*localapi.Text).Text = "Asked. Approve it on the Approvals page."
 		return nil
@@ -469,7 +492,7 @@ func TestMut7FollowAskRefusesBeforeAsking(t *testing.T) {
 	}
 }
 
-func TestMut7FollowAskNamesEachRefusal(t *testing.T) {
+func mut7FollowAskNamesEachRefusal(t *testing.T) {
 	for _, c := range []struct {
 		err  error
 		want string

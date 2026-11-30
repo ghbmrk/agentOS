@@ -129,6 +129,7 @@ func (f *followRig) ask(v url.Values) string {
 // its keys can change any software on the box), names it and asks; the
 // request is then approved with a code on the Approvals page.
 func TestOSS10w2FollowPage(t *testing.T) {
+	localui7Kills(t) // MUT-kill-localui-7 (#6771): subtests, so mutgate's targets stay theirs
 	f := newFollowRig(t)
 	if !strings.Contains(f.get("/home"), `href="/follow/"`) {
 		t.Fatal("home does not link the follow page")
