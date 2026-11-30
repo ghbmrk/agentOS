@@ -2303,7 +2303,7 @@ class ImageTest(unittest.TestCase):
         # kexec.target (no systemd-kexec.service); each fails the same way. MOR-kexec-class-fu (#6345): before the
         # isolates and after the kexec steps it prints kernel.kexec_load_disabled (1: no process may load a kernel),
         # its value after root writes 0 to it (still 1: the sysctl takes only 1), and /sys/kernel/kexec_loaded (0: nothing is
-        # loaded, so logind's reboot never turns into a kexec).
+        # loaded, so logind's reboot never turns into a kexec); #6826: kernel.unprivileged_bpf_disabled the same way.
         d = self.dir / "isolate-in"
         d.mkdir(exist_ok=True)
         (d / "isolate.sh").write_text(
@@ -2319,7 +2319,10 @@ class ImageTest(unittest.TestCase):
             "\tlast=$p; }\n"
             "kx() { echo \"HOSTCHECK-KEXEC $1 disabled $(cat /proc/sys/kernel/kexec_load_disabled 2>&1)"
             " reset $( (echo 0 >/proc/sys/kernel/kexec_load_disabled) 2>/dev/null; cat /proc/sys/kernel/kexec_load_disabled 2>&1)"
-            " loaded $(cat /sys/kernel/kexec_loaded 2>&1)\"; }\n"
+            " loaded $(cat /sys/kernel/kexec_loaded 2>&1)"
+            " bpf $(cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)"
+            " bpfreset $( (echo 0 >/proc/sys/kernel/unprivileged_bpf_disabled) 2>/dev/null;"
+            " cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)\"; }\n"
             "say before\n"
             "kx before\n"
             "for t in emergency rescue; do\n"
@@ -2365,7 +2368,9 @@ class ImageTest(unittest.TestCase):
         # MOR-kexec-class-fu (#6345): the sysctl held from before the isolates to after the kexec steps, root could not
         # set it back, and no kernel was ever loaded.
         kx = re.findall(rb"HOSTCHECK-KEXEC ([^\r\n]*?) *\r?\n", console)
-        self.assertEqual(kx, [b"before disabled 1 reset 1 loaded 0", b"after disabled 1 reset 1 loaded 0"])
+        # IMG-core-bpf-refuse (#6826): unprivileged bpf() is refused throughout, and root could not allow it again.
+        self.assertEqual(kx, [b"before disabled 1 reset 1 loaded 0 bpf 1 bpfreset 1",
+                              b"after disabled 1 reset 1 loaded 0 bpf 1 bpfreset 1"])
         # MOR is set before the isolates and stays set through every step: the clear's unit is never stopped.
         self.assertNotEqual(steps[0][1], b"0", steps)
         self.assertEqual({x[1] for x in steps}, {steps[0][1]}, steps)
