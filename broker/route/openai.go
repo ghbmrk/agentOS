@@ -33,8 +33,8 @@ var openAITypes = map[string]bool{
 var openAICodes = map[string]bool{"context_length_exceeded": true, "rate_limit_exceeded": true}
 
 // Error keeps the status, a type and a code from fixed sets, and replaces
-// the provider's message (R7). A body that is not an error object is left
-// to the router's generic wrapper.
+// the provider's message (R7). A body that is not an error object gets the
+// status's type and no code.
 func (openAI) Error(status int, body []byte) []byte {
 	var e struct {
 		Error *struct {
@@ -43,7 +43,7 @@ func (openAI) Error(status int, body []byte) []byte {
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &e) != nil || e.Error == nil {
-		return nil
+		return providerError(status, statusType(status), "")
 	}
 	typ := e.Error.Type
 	if !openAITypes[typ] {

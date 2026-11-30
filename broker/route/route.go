@@ -904,8 +904,9 @@ type routerError struct{ Provider }
 func (routerError) Error(_ int, body []byte) []byte { return body }
 
 // writeError gives the guest an error in the OpenAI shape. A provider's
-// error is translated by p; the proxy's own plain-text denials (p nil) and
-// anything else not already in that shape are wrapped.
+// error is translated by p; the proxy's own plain-text denials (p nil) keep
+// their wording, and anything else not already in that shape is wrapped
+// generically, so a provider cannot pose as a denial (R7).
 func (r *Router) writeError(w http.ResponseWriter, status int, hdr http.Header, p Provider, body []byte) {
 	var out []byte
 	if p != nil {
@@ -913,7 +914,7 @@ func (r *Router) writeError(w http.ResponseWriter, status int, hdr http.Header, 
 	}
 	if !isAPIError(out) {
 		msg := strings.TrimSpace(string(body))
-		if len(msg) > 200 || msg == "" || !strings.HasPrefix(msg, "egress denied:") {
+		if p != nil || len(msg) > 200 || msg == "" || !strings.HasPrefix(msg, "egress denied:") {
 			msg = fmt.Sprintf("upstream error (HTTP %d)", status)
 		}
 		out = apiError(msg, statusType(status), "")

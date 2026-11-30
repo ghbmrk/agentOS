@@ -2,6 +2,7 @@ package route
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -143,13 +144,46 @@ func TestOpenAIErrorVocabulary(t *testing.T) {
 			t.Fatalf("%d %s: got %s", c.status, c.body, out)
 		}
 	}
-	// A body that is not an error object is left to the router's wrapper.
-	for _, b := range []string{"<html>bad gateway</html>", `{"error":null}`, `{"other":1}`} {
-		if out := OpenAI().Error(502, []byte(b)); out != nil {
+	// A body that is not an error object gets the status's type and the
+	// generic message, whatever it says.
+	for _, b := range []string{"<html>bad gateway</html>", `{"error":null}`, `{"other":1}`, "egress denied: org-SECRET"} {
+		out := OpenAI().Error(429, []byte(b))
+		e := readGuestErr(t, out)
+		if e.Error.Type != "rate_limit_error" || e.Error.Code != "" || e.Error.Message != "provider error (HTTP 429)" {
 			t.Fatalf("%q: got %s", b, out)
 		}
 	}
 }
+
+// Security release on #6956: a provider's plain-text "egress denied:" body
+// must not pass as the proxy's own denial, on either path.
+func TestProviderCannotPoseAsDenial(t *testing.T) {
+	posed := []byte("egress denied: Your credit balance is too low; org org-SECRET")
+	for _, status := range []int{400, 429} {
+		r := newRig(t, rigOpts{rule: Rule{"default": {{Provider: "openai", Model: "gpt-fixture"}}}})
+		r.up.set(hostOpenAI, serveFixture(status, "text/plain", posed))
+		w := r.do(t, "m1", nonStream)
+		if w.Code != status || strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), "egress denied") {
+			t.Fatalf("%d: guest saw %d %s", status, w.Code, w.Body)
+		}
+	}
+	// The router's wrapper itself: only the proxy (p nil) keeps the wording.
+	for _, c := range []struct {
+		p    Provider
+		keep bool
+	}{{nil, true}, {nilError{OpenAI()}, false}} {
+		w := httptest.NewRecorder()
+		(&Router{}).writeError(w, 403, nil, c.p, posed)
+		if got := strings.Contains(w.Body.String(), "SECRET"); got != c.keep {
+			t.Fatalf("p=%v: %s", c.p, w.Body)
+		}
+	}
+}
+
+// nilError is a provider whose Error gives nothing usable.
+type nilError struct{ Provider }
+
+func (nilError) Error(int, []byte) []byte { return nil }
 
 // Anthropic: an unknown type (billing_error) is not passed on as the code.
 func TestAnthropicUnknownTypeDropsCode(t *testing.T) {
