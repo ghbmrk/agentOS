@@ -35,8 +35,8 @@ func killConfig() Config {
 }
 
 // checkNewConfig: New takes a complete Config with STARTTLS submission
-// (imapsmtp.go:160, `x.sec != StartTLS` negated), fills in a dial policy
-// (175), and refuses a missing field (149), an unknown connection security
+// (imapsmtp.go:160, `x.sec != StartTLS` negated), fills in its default
+// timeout, fetch bound and dial policy (170, 173, 175), and refuses a missing field (149), an unknown connection security
 // on either side (155, 159, 160), plain to a public host (162) and STARTTLS
 // for IMAP (166).
 func checkNewConfig(t *testing.T) {
@@ -44,8 +44,8 @@ func checkNewConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New refused a complete Config with STARTTLS submission: %v", err)
 	}
-	if s.cfg.Guard == nil {
-		t.Fatal("New left the dial policy nil")
+	if s.cfg.Guard == nil || s.cfg.Timeout != 60*time.Second || s.cfg.MaxFetch != 256<<10 {
+		t.Fatalf("New's defaults: policy %v, timeout %v, fetch bound %d", s.cfg.Guard, s.cfg.Timeout, s.cfg.MaxFetch)
 	}
 	for name, edit := range map[string]func(*Config){
 		"no IMAP":         func(c *Config) { c.IMAP = "" },
