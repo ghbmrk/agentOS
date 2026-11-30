@@ -79,7 +79,7 @@ def build(root, src):
 
 
 def allow(path, *digests):
-    path.write_text("[wrapper]\n%s %s\n" % (PLACE, " ".join("sha256=" + d for d in digests)))
+    path.write_text("[wrapper]\n%s %s\n" % (PLACE, " ".join("sha256=%s pkg=- ver=- syms=-" % d for d in digests)))
     return path
 
 
@@ -489,7 +489,7 @@ class UpdateTest(unittest.TestCase):
             sha = build(str(t / "root"), METHOD)
             other = "[/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s]\ncall f dlsym\n  name \"x\"\n" % ("ef" * 32)
             a = t / "a.allow"
-            a.write_text("[wrapper]\n%s sha256=%s\n/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s\n" % (PLACE, sha, "ef" * 32))
+            a.write_text("[wrapper]\n%s sha256=%s pkg=- ver=- syms=-\n/usr/lib/x86_64-linux-gnu/libother.so.1 sha256=%s pkg=- ver=- syms=-\n" % (PLACE, sha, "ef" * 32))
             listing = t / "wrapper_reads.txt"
             first = wr.read(str(t / "root"), a)[0]
             listing.write_text("\n".join(first + [HAND, ""]) + other + "[/usr/lib/x86_64-linux-gnu/libgone.so.1 sha256=%s]\n"
