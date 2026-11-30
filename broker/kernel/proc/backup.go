@@ -670,7 +670,10 @@ func (h *Kernel) Backup(now int64) ([]Taken, error) {
 	if snap.dir != "" {
 		defer os.RemoveAll(snap.dir)
 	}
-	// The writes end here on every path, before the closing re-seal.
+	// over ends the writes: it runs once the write loop below returns,
+	// before the closing re-seal. Nothing defers it, so a panic in writeOne
+	// leaves bk.writing set, and an erase would wait on it; the panic
+	// stops the process anyway.
 	over := sync.OnceFunc(func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
