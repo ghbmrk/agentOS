@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ghbmrk/agentos/broker/modem"
 )
 
 // REQ: CH-3, CH-11, CH-14, CH-15, CH-16
@@ -363,5 +365,71 @@ func TestMutAutoReplyRewindowSorts(t *testing.T) {
 func TestMutAutoReplyFirstLineTrims(t *testing.T) {
 	if got := firstLine("\n Thanks Sam.\nMore later."); got != "Thanks Sam." {
 		t.Fatalf("firstLine %q", got)
+	}
+}
+
+// alphaModem hands Run its own unbuffered inbox, so a send returns only
+// once Run has read the message, and the one before it is handled.
+type alphaModem struct {
+	modem.Modem
+	in chan modem.SMS
+}
+
+func (a alphaModem) Inbox() <-chan modem.SMS { return a.in }
+
+// A text whose sender is an alphanumeric ID is never the owner, even when
+// the ID reads as the owner's number: Run skips it before STOP is looked
+// at (channel.go 1300-1301).
+func TestMutAlphanumericSenderIsNeverTheOwner(t *testing.T) {
+	r := newRig(t, nil)
+	a := alphaModem{Modem: r.box, in: make(chan modem.SMS)}
+	r.ch.cfg.Modem = a
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.ch.Run(ctx) }()
+	a.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "STOP", Alphanumeric: true}
+	a.in <- modem.SMS{From: "BANK", To: boxNum, Text: "hello", Alphanumeric: true}
+	cancel()
+	<-done
+	if r.eng.Stopped() {
+		t.Fatal("an alphanumeric sender's STOP stopped the engine")
+	}
+	for _, m := range r.carrier.Log() {
+		if m.From == boxNum {
+			t.Fatalf("the box answered an alphanumeric sender: %q", m.Text)
+		}
+	}
+}
+
+// A local sign-in the store records is coalesced, so a second one inside
+// the hour sends nothing at once; one the store cannot record is told at
+// once (local.go 378-386).
+func TestMutLocalSignInTellsNowOnlyWhenNotRecorded(t *testing.T) {
+	r := newRig(t, nil)
+	if _, _, err := r.ch.LocalSignIn(r.totp()); err != nil {
+		t.Fatal(err)
+	}
+	at := r.clock().Format("15:04")
+	if got := r.inbox(); got != "A phone signed in on my Wi-Fi at "+at+". Not you? Text STOP." {
+		t.Fatalf("first sign-in: %q", got)
+	}
+	r.advance(10 * time.Minute)
+	if _, _, err := r.ch.LocalSignIn(r.totp()); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.sentTexts(); len(got) != 0 {
+		t.Fatalf("a recorded second sign-in inside the hour was told at once: %q", got)
+	}
+
+	r = newRig(t, nil)
+	r.store = &signInFailStore{}
+	r.ch = r.open()
+	if _, _, err := r.ch.LocalSignIn(r.totp()); err != nil {
+		t.Fatal(err)
+	}
+	at = r.clock().Format("15:04")
+	got := r.sentTexts()
+	if !slices.Contains(got, "A phone signed in on my Wi-Fi at "+at+". Not you? Text STOP.") {
+		t.Fatalf("an unrecorded sign-in was not told at once: %q", got)
 	}
 }
