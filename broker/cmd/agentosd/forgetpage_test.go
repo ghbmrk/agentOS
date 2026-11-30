@@ -301,13 +301,17 @@ func TestTheForgetNoticeCountsOnlyThisErase(t *testing.T) {
 		t.Fatalf("all erased meanwhile: %q %v, told %q", text, err, r.told)
 	}
 	// A face reads as a face, as in the kernel's ask, not by its class
-	// name (#5378).
+	// name, and a class with no word as an other item, in the readback
+	// before the tap (#6371) as in the notice after it (#5378).
 	r.told = nil
 	r.k.add("s7", "Fay", 1, nil)
-	r.k.items["s7"] = append(r.k.items["s7"], kernelsock.Item{Store: "vision", Class: "vision-wrap-key"})
+	r.k.items["s7"] = append(r.k.items["s7"], kernelsock.Item{Store: "vision", Class: "vision-wrap-key"}, kernelsock.Item{Store: "misc", Class: "zz-unnamed"})
 	f = r.find("sess-a", "Fay")
+	if f.Text != "Found 3 items named Fay (1 face, 1 message, 1 other item). Confirm to forget them." {
+		t.Fatalf("readback %q", f.Text)
+	}
 	if _, err := r.tap("sess-a", f, f.Challenge, r.pk.anchors[0]); err != nil || len(r.told) != 1 ||
-		!strings.HasPrefix(r.told[0], "I forgot 2 items (1 face, 1 message) on my Wi-Fi page") {
+		!strings.HasPrefix(r.told[0], "I forgot 3 items (1 face, 1 message, 1 other item) on my Wi-Fi page") {
 		t.Fatalf("told %q", r.told)
 	}
 	r.told = nil
