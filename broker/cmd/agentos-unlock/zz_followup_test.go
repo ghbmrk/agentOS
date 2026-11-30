@@ -6,6 +6,7 @@ package main
 // and unlock closes the store it opened, wiping its key, on every return.
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -105,5 +106,18 @@ func TestAnchorsFileIsAtItsModeAtEveryStop(t *testing.T) {
 	must(t, putClerkAnchors(path, two, nil))
 	if fi, err := os.Lstat(path); err != nil || fi.Mode() != 0o644 {
 		t.Fatalf("a whole write under umask 077: %v, %v", fi, err)
+	}
+}
+
+// A counter entry that is not JSON is refused with the decoder's own error,
+// not left to fall through to the later "does not read" refusal of an empty
+// record (the mutgate survivor at counter's Unmarshal check, #6820).
+func TestCounterThatIsNotJSONSaysWhy(t *testing.T) {
+	st, _ := plainStore(t)
+	must(t, st.Put(handoff.CounterEntry, []byte("not json")))
+	_, err := counter(st)
+	var syn *json.SyntaxError
+	if !errors.As(err, &syn) || !strings.Contains(err.Error(), "my log's counter in my store:") {
+		t.Fatalf("a counter that is not JSON: %v, want the decoder's error", err)
 	}
 }
