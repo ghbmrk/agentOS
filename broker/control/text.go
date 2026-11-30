@@ -170,7 +170,10 @@ func Prefix(s string, units int) int {
 			break
 		}
 		n += c
-		p = i + utf8.RuneLen(r)
+		// The width comes from s: a stray byte decodes as RuneError,
+		// whose RuneLen is 3 though the byte is 1 wide (#6745).
+		_, w := utf8.DecodeRuneInString(s[i:])
+		p = i + w
 	}
 	atRune := p
 	for p > 0 && p < len(s) && !Joinable(s, p) {
