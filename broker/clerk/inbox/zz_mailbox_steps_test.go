@@ -316,3 +316,23 @@ func TestSendersStepPassesOverALongHeader(t *testing.T) {
 		t.Fatalf("more %v, err %v, record %+v", more, err, r)
 	}
 }
+
+// evict, dropping an old entry this read found again, takes back the rest of
+// that entry's charge too, so the read stops dropping as soon as it fits.
+// (TestAFailingReadKeepsTheSendersItFound tells this apart only when the
+// server's order happens to favour it; this one always does.)
+func TestEvictTakesBackAFoundOldEntrysWholeCharge(t *testing.T) {
+	defer func(n int) { openedMax = n }(openedMax)
+	openedMax = 1000
+	const from, date = "a@x.test", "2026-01-02"
+	o := &opened{log: map[[16]byte]logged{}, kept: 1000 + len(from) + oldCost + 1}
+	for i := range 2 {
+		id := [16]byte{byte(i + 1)}
+		o.old = append(o.old, oldEntry{id: id, from: from, date: date})
+		o.log[id] = logged{from: from, date: date, present: true}
+	}
+	o.evict()
+	if want := 1000 + 1 - (entryCost - oldCost); len(o.old) != 1 || len(o.log) != 1 || o.kept != want {
+		t.Fatalf("old %d, log %d, kept %d; want 1, 1, %d", len(o.old), len(o.log), o.kept, want)
+	}
+}
