@@ -24,8 +24,6 @@ usr/lib/tmpfiles.d/credstore.conf	d /etc/credstore.encrypted 0700 root root
 usr/lib/tmpfiles.d/credstore.conf	z /run/credstore 0700 root root
 usr/lib/tmpfiles.d/credstore.conf	z /run/credstore.encrypted 0700 root root
 usr/lib/tmpfiles.d/cryptsetup.conf	d /run/cryptsetup 0700 root root -
-usr/lib/tmpfiles.d/dbus.conf	d /var/lib/dbus 0755 - - -
-usr/lib/tmpfiles.d/dbus.conf	L /var/lib/dbus/machine-id - - - - /etc/machine-id
 usr/lib/tmpfiles.d/debian.conf	L /run/shm     -    -    -    -   /dev/shm
 usr/lib/tmpfiles.d/debian.conf	d /run/sendsigs.omit.d 0755 root root -
 usr/lib/tmpfiles.d/debian.conf	d /run/lock    1777 root root -   -

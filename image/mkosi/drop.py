@@ -48,6 +48,15 @@ DROP = {
     "libkeyutils1": ("keyutils", "only krb5 links it"),
     "libbz2-1.0": ("bzip2", "only dpkg-deb links it; the box unpacks no package"),
     "dash": ("dash", "Essential as /bin/sh, which is relinked to bash first; nothing runs dash by name"),
+    # IMG-no-bus (#6970): systemd-resolved depends on a system bus, but resolved, networkd and PID 1 run
+    # without one, and nothing on the box calls one (image/ASSUMPTIONS.md IMG-no-bus).
+    "dbus": ("dbus", "systemd-resolved depends on a system bus; nothing on the box calls one"),
+    "dbus-daemon": ("dbus", "as dbus"),
+    "dbus-bin": ("dbus", "as dbus"),
+    "dbus-system-bus-common": ("dbus", "as dbus"),
+    "dbus-session-bus-common": ("dbus", "as dbus"),
+    "libdbus-1-3": ("dbus", "only the dbus packages link it"),
+    "libexpat1": ("expat", "only dbus-daemon links it"),
 }
 # The default initrd's drops (#4927): what the main tree drops and the initrd also carries (mkosi-initrd
 # installs every Essential package), and the account tools tpm-udev's tss group pulled in. Traced

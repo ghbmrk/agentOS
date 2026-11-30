@@ -43,12 +43,15 @@ class DrillTest(unittest.TestCase):
         stub(self.bin, "sleep", 'echo "sleep $*" >>"{l}"\nc=$(cat "{c}"); echo $((c + $1)) >"{c}"\n'
              'u=$(cut -d. -f1 "{u}"); echo "$((u + $1)).00 0.00" >"{u}"'
              .format(l=self.log, c=self.clock, u=self.root / "proc/uptime"))
+        # The kernel's busy hold (tests/test_image_noexec.py takes it with the real flock): flock refuses, and
+        # logs "busy", while the inhibit file holds a number above zero, and counts it down.
+        (self.root / "run/agentos-kernel").mkdir(parents=True)
         self.inhibit = t / "inhibit"
         self.inhibit.write_text("0\n")
-        stub(self.bin, "systemctl", 'echo "systemctl $*" >>"%s"\n'
-             'case "$*" in *--check-inhibitors=no*) exit 0 ;; esac\n'
-             'n=$(cat "%s"); [ "$n" -gt 0 ] || exit 0; echo $((n - 1)) >"%s"; exit 1'
-             % (self.log, self.inhibit, self.inhibit))
+        stub(self.bin, "systemctl", 'echo "systemctl $*" >>"%s"' % self.log)
+        stub(self.bin, "flock", '[ "$1 $2 $3" = "--exclusive --nonblock %s/run/agentos-kernel/." ] || exit 9\n'
+             'n=$(cat "%s"); [ "$n" -gt 0 ] || { shift 3; exec "$@"; }; echo $((n - 1)) >"%s"; echo busy >>"%s"; exit 1'
+             % (self.root, self.inhibit, self.inhibit, self.log))
         stub(self.bin, "ionice", '[ "$1 $2" = "-c 3" ] || exit 9; shift 2; exec "$@"')
         stub(self.bin, "nice", '[ "$1 $2" = "-n 19" ] || exit 9; shift 2; exec "$@"')
         self.status = STATUS
@@ -95,7 +98,7 @@ class DrillTest(unittest.TestCase):
     def test_a_drill_is_due_with_no_record(self):
         out, calls = self.reboot()
         self.assertEqual(calls, ["veritysetup verify /dev/vda2 /dev/vda3 " + HASH,
-                                 "systemctl reboot --check-inhibitors=yes"])
+                                 "systemctl reboot"])
         self.assertIn("agentos-reboot: drill image=verified in 40s", out)
         self.assertEqual(self.pending(), {"image": "verified", "image_seconds": "40", "reboot_at": "1000040"})
         self.assertEqual((self.drill.stat().st_mode & 0o777), 0o700)
@@ -103,7 +106,7 @@ class DrillTest(unittest.TestCase):
     def test_no_drill_within_27_days_of_the_last(self):
         write(self.root, "var/lib/agentos/drill/last.json", "{}\n")
         out, calls = self.reboot()
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=yes"])
+        self.assertEqual(calls, ["systemctl reboot"])
         self.assertNotIn("drill", out)
         self.assertFalse((self.drill / "pending").exists())
 
@@ -122,7 +125,7 @@ class DrillTest(unittest.TestCase):
     def test_a_failed_verify_still_reboots(self):
         self.rc.write_text("1\n")
         out, calls = self.reboot()
-        self.assertEqual(calls[-1], "systemctl reboot --check-inhibitors=yes")
+        self.assertEqual(calls[-1], "systemctl reboot")
         self.assertIn("drill image=failed", out)
         self.assertEqual(self.pending()["image"], "failed")
 
@@ -135,7 +138,7 @@ class DrillTest(unittest.TestCase):
                     if f.exists():
                         f.unlink()
                 out, calls = self.reboot()
-                self.assertEqual(calls, ["systemctl reboot --check-inhibitors=yes"])
+                self.assertEqual(calls, ["systemctl reboot"])
                 self.assertEqual(self.pending()["image"], "failed")
 
     def test_a_wait_on_an_inhibitor_is_not_counted(self):
@@ -150,7 +153,7 @@ class DrillTest(unittest.TestCase):
         write(self.root, "proc/uptime", "604800.00 1.00\n")
         self.inhibit.write_text("1000000\n")
         out, calls = self.reboot()
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=no"])
+        self.assertEqual(calls, ["systemctl reboot"])
         self.assertIn("drill image=incomplete", out)
         self.assertEqual(self.pending()["image"], "incomplete")
 
@@ -164,8 +167,8 @@ class DrillTest(unittest.TestCase):
         out, calls = self.reboot()
         self.assertLess(time.monotonic() - t0, 20)
         self.assertEqual(calls, ["veritysetup verify /dev/vda2 /dev/vda3 " + HASH,
-                                 "systemctl reboot --check-inhibitors=yes", "sleep 300",
-                                 "systemctl reboot --check-inhibitors=no"])
+                                 "busy", "sleep 300",
+                                 "systemctl reboot"])
         self.assertIn("drill image=incomplete", out)
         self.assertEqual(self.pending()["image"], "incomplete")
         rc, line = self.report()
@@ -186,7 +189,7 @@ class DrillTest(unittest.TestCase):
         # The record resets the month: the next weekly reboot is no drill.
         self.log.unlink()
         _, calls = self.reboot()
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=yes"])
+        self.assertEqual(calls, ["systemctl reboot"])
 
     def test_a_failed_image_fails_the_report(self):
         self.rc.write_text("1\n")
@@ -240,16 +243,16 @@ class DrillTest(unittest.TestCase):
                     if path == "inhibited":
                         write(self.root, "proc/uptime", "3600.42 12.00\n")
                         self.inhibit.write_text("1\n")
-                        want = ["systemctl reboot --check-inhibitors=yes", "sleep 300",
-                                "systemctl reboot --check-inhibitors=yes"]
+                        want = ["busy", "sleep 300",
+                                "systemctl reboot"]
                     else:
                         write(self.root, "proc/uptime", "604800.00 1.00\n")
                         self.inhibit.write_text("1000000\n")
-                        want = ["systemctl reboot --check-inhibitors=no"]
+                        want = ["systemctl reboot"]
                     out, calls = self.reboot()
                     self.assertEqual([c for c in calls if not c.startswith("veritysetup")], want)
                     self.assertIn("agentos-reboot: FAIL drill record not written (image=", out)
-                    self.assertEqual(out.count("FAIL drill record not written"), len([c for c in want if c.startswith("systemctl")]))
+                    self.assertEqual(out.count("FAIL drill record not written"), len([c for c in want if c != "sleep 300"]))
                     self.assertFalse((self.drill / "pending").exists())
                     self.assertTrue((self.drill / "unrecorded").exists())
                     self.mvfail.unlink(missing_ok=True)
@@ -269,7 +272,7 @@ class DrillTest(unittest.TestCase):
         self.inhibit.write_text("5\n")
         r = subprocess.run(["sh", str(AG / "reboot-weekly")], env=self.env(), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.log.read_text().count("systemctl reboot --check-inhibitors=yes"), 6)
+        self.assertEqual(self.log.read_text().splitlines().count("busy"), 5)
         fails = [ln for ln in r.stdout.splitlines() if "FAIL" in ln]
         self.assertEqual(len(fails), 2, r.stdout)
         self.assertEqual(fails[0], "agentos-reboot: FAIL drill record not written (image=verified): likely /var "
@@ -405,7 +408,7 @@ class DrillTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("agentos-reboot: FAIL drill start record not written: likely /var is full or failing. "
                               "If the drill's record is lost too, no boot reports this drill", r.stdout)
-                self.assertEqual(self.log.read_text().splitlines()[-1], "systemctl reboot --check-inhibitors=yes")
+                self.assertEqual(self.log.read_text().splitlines()[-1], "systemctl reboot")
 
     def test_the_missed_report_is_promised_only_when_its_marker_was_written(self):
         # DRILL-stamp-wording-fu (#5513) item 1: a record that cannot be written promises "the next boot
@@ -440,10 +443,9 @@ class DrillTest(unittest.TestCase):
         # Nothing stands for a boot to report, so the last FAIL line makes no promise.
         self.mvfails.write_text("1\n3\n")
         self.inhibit.write_text("2\n")
-        stub(self.bin, "systemctl", 'echo "systemctl $*" >>"{l}"\n'
-             'n=$(cat "{i}"); [ "$n" = 1 ] && mkdir -p "{d}"\n'
-             '[ "$n" -gt 0 ] || exit 0; echo $((n - 1)) >"{i}"; exit 1'
-             .format(l=self.log, i=self.inhibit, d=self.drill / "unrecorded"))
+        stub(self.bin, "flock", 'n=$(cat "{i}"); [ "$n" = 1 ] && mkdir -p "{d}"\n'
+             '[ "$n" -gt 0 ] || {{ shift 3; exec "$@"; }}; echo $((n - 1)) >"{i}"; exit 1'
+             .format(i=self.inhibit, d=self.drill / "unrecorded"))
         out, _ = self.reboot()
         stamps = [ln for ln in out.splitlines() if "FAIL drill record not written" in ln]
         self.assertEqual(len(stamps), 2, out)

@@ -213,21 +213,25 @@ for d in / /var/tmp /etc /tmp /run /dev/shm /dev /boot; do
 	fi
 	rm -f "$f"
 done
-systemd-run --quiet --wait --pipe -p NoExecPaths=/ -p ExecPaths=/usr -p PrivateTmp=yes -p StateDirectory=agentos-noexec-probe \
+# A oneshot: systemd-run waits for its start job, so for the command, over PID 1's private socket (no bus,
+# IMG-no-bus); PID 1 writes its output to a file read after it.
+o=/run/agentos-noexec-probe.out
+systemd-run --quiet -p Type=oneshot -p StandardOutput=truncate:$o -p StandardError=null \
+	-p NoExecPaths=/ -p ExecPaths=/usr -p PrivateTmp=yes -p StateDirectory=agentos-noexec-probe \
 	-p TemporaryFileSystem=/mnt:noexec /bin/sh -c 'for p in tmp:/tmp var-tmp:/var/tmp state:$STATE_DIRECTORY tmpfs:/mnt; do
 		n=${p%%:*} f=${p#*:}/agentos-implant
 		if cp /usr/bin/true "$f" && chmod 0755 "$f"; then
 			if "$f"; then echo "FAIL unit $n ran"; else echo "unit $n refused"; fi
 		else echo "FAIL unit $n could not plant"; fi
-	done' 2>/dev/null | while read -r l; do say "$l"; done
+	done' 2>/dev/null
+while read -r l; do say "$l"; done <"$o"
+rm -f "$o"
 systemctl is-active --quiet agentos-reboot.timer && say "reboot timer active" || say "FAIL reboot timer not active"
 say done
 EOS
 }
 NX_UNIT="[Unit]\nDescription=agentOS noexec check (CI only)\nBefore=agentos-boot-report.service serial-getty@ttyS0.service\n[Service]\nType=oneshot\nTimeoutStartSec=120\nStandardOutput=journal+console\nStandardError=journal+console\nExecStart=/bin/sh -c 'echo $(noexec_check | base64 -w0) | base64 -d | sh'\n"
-# systemd-run --wait --pipe talks to PID 1 over the system bus, not /run/systemd/private, so this unit
-# lifts the main-side mask (which hides /run/dbus, #5818) in a drop-in that sorts after it.
-NX_EXTRA="$(smbios_cred systemd.extra-unit.agentos-noexec-check.service "$NX_UNIT")$(smbios_cred 'systemd.unit-dropin.agentos-noexec-check.service~99-ci-unmask' '[Service]\nInaccessiblePaths=\n')"
+NX_EXTRA="$(smbios_cred systemd.extra-unit.agentos-noexec-check.service "$NX_UNIT")"
 # The host disks stay hidden (HW-8, HOST-1a; hostdisk ASSUMPTIONS H8, H11): the rules classed the
 # root's disk as the drive and every other disk, the USB one included, as a host disk; no host node
 # is ready for a mount unit or open to any uid but root, and udev recorded no label, UUID or

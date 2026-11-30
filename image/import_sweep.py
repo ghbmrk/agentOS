@@ -24,9 +24,7 @@ and SPELT), and counts their references to each selector and their spellings.
 And, for the openssl QUIC records (#6671), it reads which files hold the name of an OpenSSL QUIC entry
 point (QUIC_NAMES), which only the openssl CLI may, or of a datagram or connect BIO constructor
 (DGRAM_NAMES), which only the files [dgram] names may (OPENSSL_USES), each group's definer aside (#6673).
-And, for the expat record (DEBIAN-CVE-2026-134703, #6545), which files load expat's wide build, libexpatw.so.1,
-which alone runs the UTF-16 converters the record accepts as unreached (EXPATW); and, for the pam record
-(DEBIAN-CVE-2026-137898, #6759), which files load libeconf, which a pam built with USE_ECONF reads its
+And, for the pam record (DEBIAN-CVE-2026-137898, #6759), which files load libeconf, which a pam built with USE_ECONF reads its
 config through (LIBECONF).
 
 The JSON maps each place ("tree", and "initrd:<path>" for each initrd) to: "scanned", the ELF files read;
@@ -46,12 +44,11 @@ to each (cipher_sites); "sha256", the SHA-256 of each file reaching a group or h
 "quic" and "dgram", each file but that OPENSSL_USES group's definer (OPENSSL_DEFINER) holding one of its
 names at the end of a string, whatever it imports, and those names (#6671, #6673); "owner", for a build (not
 --tree), the package and version that installed each file under "sha256", "-" for none (package_data; #6448);
-"expatw", each file whose
-NEEDED closure holds a name or a library (by file name or SONAME) of expat's wide build, or, unless it is that
-build, whose bytes hold its name anywhere, terminated or not (a dlopen argument: Rust and Go literals carry no
-NUL), and those names and libraries (#6545; a static copy of expat is not told apart from the UTF-8 build, nor
-a name built at run time from pieces); "econf", the same for libeconf (#6759; a static copy of libeconf is not
-seen); "unread", each ELF file objdump failed on; and, for an initrd, "others", its executable members that are not ELF files. Only symbols bound to a GLIBC_ version count, so a library's own
+"econf", each file whose
+NEEDED closure holds a name or a library (by file name or SONAME) of libeconf, or, unless it is libeconf, whose
+bytes hold its name anywhere, terminated or not (a dlopen argument: Rust and Go literals carry no NUL), and
+those names and libraries (#6759; a static copy of libeconf is not seen, nor a name built at run time from
+pieces); "unread", each ELF file objdump failed on; and, for an initrd, "others", its executable members that are not ELF files. Only symbols bound to a GLIBC_ version count, so a library's own
 re_* names do not.
 
 --summary exits 1 when a claim the glibc records rest on stops holding: any file, in any place, imports
@@ -70,8 +67,7 @@ more than one, or holds other sites or other bytes (SHA-256) than the counted en
 entry matches nothing; on any packed file; on any unresolved NEEDED name that no [unresolved] entry pinning
 the file accepts (unresolved_refusals); when a file in "quic" or "dgram" matches no entry of the allow
 section of that name, or an entry matches no such file, so the openssl QUIC records' claim that only the files
-named there make a QUIC object or a datagram BIO is read from the tree (#6671); on any file in "expatw", so the expat record's "nothing loads the wide build" is read
-from the tree (#6545); on any file in "econf", so the pam record's "Debian builds pam without libeconf" is read
+named there make a QUIC object or a datagram BIO is read from the tree (#6671); on any file in "econf", so the pam record's "Debian builds pam without libeconf" is read
 from the tree (#6759); and on an ALLOW it cannot read (read_allow). The control is the
 scan itself: it also exits 1 when objdump failed on a file, the main tree or an initrd with executable
 members read no ELF file, the main tree has no importer of regcomp (bash and grep always import it), or no
@@ -184,18 +180,13 @@ CARRIES = {b"glob_in_dir\0": "glob", b"__vfwscanf_internal\0": "vfwscanf",
 # SONAME alone would let any file named so skip the carried-copy rule).
 GLIBC = "libc.so.6"
 GLIBC_PATH = re.compile(r"^(/usr/lib/agentos/images/[^/]+)?/usr/lib/x86_64-linux-gnu/libc\.so\.6$")
-# expat's wide (XML_UNICODE) build, the only one that runs the UTF-16-to-UTF-16 converters the
-# DEBIAN-CVE-2026-134703 record accepts (#6545): a NEEDED name, a file name or SONAME, and a by-name string
-# (a dlopen argument) that names it. libexpat1 installs the library itself; nothing may load it.
-EXPATW = re.compile(r"^libexpatw\.so(\.[0-9]+)*$")
-EXPATW_NAME = re.compile(rb"libexpatw\.so(?:\.[0-9]+)*")
 # libeconf, which pam reads its config through only when built with USE_ECONF (pam_econf_readconfig() for
 # pam_env, pam_modutil_search_key in libpam itself), the code DEBIAN-CVE-2026-137898 is in (#6759). Debian
 # builds pam without it; nothing may load it, wherever it is installed.
 LIBECONF = re.compile(r"^libeconf\.so(\.[0-9]+)*$")
 LIBECONF_NAME = re.compile(rb"libeconf\.so(?:\.[0-9]+)*")
 # Each library nothing may load (key in a place's record: file-name or SONAME pattern, by-name string).
-BANNED = {"expatw": (EXPATW, EXPATW_NAME), "econf": (LIBECONF, LIBECONF_NAME)}
+BANNED = {"econf": (LIBECONF, LIBECONF_NAME)}
 # A guest root in the main tree: a process there sees it as /, so its absolute links resolve under it.
 GUEST_ROOT = re.compile(r"^/usr/lib/agentos/images/[^/]+(?=/)")
 
@@ -506,7 +497,7 @@ def sweep(files, links=None):
                 todo += needed.get(lib, [])
         return seen if names else libs - {shown}
     reached = {shown: closure(shown) for shown in files}
-    # #6545, #6759: each file loading a BANNED library: a NEEDED name in its closure naming it, a library in
+    # #6759: each file loading a BANNED library: a NEEDED name in its closure naming it, a library in
     # its closure that is it (by file name or SONAME, so a link of another name still counts), or, for a file
     # that is not itself that library, its name anywhere in its bytes (a dlopen argument; dlopen maps it by
     # name). No NUL is required after it: Rust and Go keep literals unterminated (L3 on #6733).
@@ -753,10 +744,6 @@ def problems(places):
     if "glob" not in {s for names in places.get("tree", {}).get("carries", {}).values() for s in names}:
         errs.append("tree: no file carries glob() (Debian's static ldconfig always does), so the scan reads no "
                     "carried copy (control)")
-    # #6545: the expat record (DEBIAN-CVE-2026-134703) holds only while nothing loads the wide build.
-    errs += ["%s: %s loads expat's wide build (%s), which runs the UTF-16 converters DEBIAN-CVE-2026-134703 "
-             "(#6542) accepts as unreached; drop that user or the library, or read its reach and amend the record"
-             % (k, p, " ".join(w)) for k, v in places.items() for p, w in v.get("expatw", {}).items()]
     # #6759: the pam record (DEBIAN-CVE-2026-137898) holds only while nothing loads libeconf.
     errs += ["%s: %s loads libeconf (%s), which a pam built with USE_ECONF reads config through and which "
              "DEBIAN-CVE-2026-137898 (#6757) accepts as not compiled in; drop that user or the library, or read "

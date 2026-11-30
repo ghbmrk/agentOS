@@ -134,12 +134,7 @@ def noexec(root):
 # units nodump() writes without them.
 MAIN_SIDE_FILES = ("usr/lib/systemd/system/agentos-.service.d/50-main-side.conf",
                    "usr/lib/systemd/system/agentos-keeper-.service.d/90-keeper.conf",
-                   "usr/lib/systemd/system/agentos-mor.service.d/50-main-side.conf",
-                   # #5818: the system bus's mask, lifted for the units whose reboot asks logind, "-" early.
-                   "usr/lib/systemd/system/agentos-fallback.service.d/90-bus.conf",
-                   "usr/lib/systemd/system/agentos-reboot.service.d/90-bus.conf",
-                   "usr/lib/systemd/system/agentos-kernel-reboot.service.d/90-bus.conf",
-                   "usr/lib/systemd/system/agentos-inbound.service.d/90-early-bus.conf")
+                   "usr/lib/systemd/system/agentos-mor.service.d/50-main-side.conf")
 
 
 BT_BLOCK = "usr/lib/modprobe.d/agentos-no-bluetooth.conf"
@@ -5802,10 +5797,7 @@ class ExecAllowTest(unittest.TestCase):
                                       r"etc/dbus-1/.+|usr/share/dbus-1/(system\.d/[^/]+|system-services/[^/]+|"
                                       r"system\.conf)|"
                                       # #4641 R-b: the PAM stacks.
-                                      r"(etc|usr/lib)/pam\.d/[^/]+|etc/pam\.conf|"
-                                      # #5818: every file systemd merges into the bus daemon's units.
-                                      r"(etc|usr/local/lib|usr/lib)/systemd/system/(dbus\.(service|socket)|"
-                                      r"(dbus\.(service|socket)|service|socket)\.d/[^/]+\.conf))$")
+                                      r"(etc|usr/lib)/pam\.d/[^/]+|etc/pam\.conf)$")
                 self.assertRegex(value, r"^(sha256:[0-9a-f]{64}|mask)$")
         # The image's own rules file is on it by its hash, so an edit to it fails here first.
         tpm = (MK / "mkosi.extra" / self.TPM).read_text()
@@ -9171,9 +9163,9 @@ class EveryCheckCalledTest(unittest.TestCase):
     the root it was given and returns a line of its own. Dropping any call, or calling it on another root, loses
     that line. A check added to the expression is covered with no new case."""
     # REQ: HW-8
-    CHECKS = ("dump_violations", "journal_violations", "swap_violations", "wifi_violations", "bluetooth_violations",
+    CHECKS = ("dump_violations", "journal_violations", "swap_violations", "wifi_violations", "bus_violations", "bluetooth_violations",
               "sysctl_byte_violations", "network_violations", "resolved_violations", "tmpfiles_violations",
-              "tmpfiles_allow_violations", "exec_allow_violations", "bus_daemon_violations", "made_allow_violations",
+              "tmpfiles_allow_violations", "exec_allow_violations", "made_allow_violations",
               "credstore_violations", "stray_violations", "manager_environment_violations", "unit_made_dirs",
               "unit_made_paths", "unit_made_refusals", "user_unit_made_dir_violations", "inside_refusals", "gpt_auto_violations", "noexec_violations",
               "keeper_violations", "isolate_violations", "ram_kept_violations", "kexec_loader_violations",

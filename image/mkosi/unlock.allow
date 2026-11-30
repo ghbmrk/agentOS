@@ -19,7 +19,6 @@ restart agentos-reboot.service TriggeredBy agentos-reboot.timer
 restart agentos-reboot.service TriggeredBy agentos-recovery-restart.path
 restart agentosd.service Restart on-failure
 restart agentosd.service TriggeredBy agentosd.path
-restart dbus.service TriggeredBy dbus.socket
 restart fstrim.service TriggeredBy fstrim.timer
 restart systemd-ask-password-console.service TriggeredBy systemd-ask-password-console.path
 restart systemd-ask-password-wall.service TriggeredBy systemd-ask-password-wall.path
@@ -66,8 +65,6 @@ start agentos-link.service Wants from sys-subsystem-net-devices-agentos\x2dlink.
 start agentos-mor.service Wants from sysinit.target
 start agentos.slice Requires from agentos-keeper.slice
 start agentos.slice Requires from agentosd.service
-start dbus.service Triggers from dbus.socket
-start dbus.socket Requires from dbus.service
 start dev-hugepages.mount Wants from sysinit.target
 start dev-mqueue.mount Wants from sysinit.target
 start emergency.service Requires from emergency.target
@@ -111,8 +108,6 @@ start sysinit.target Requires from agentos-link.service
 start sysinit.target Requires from agentos-modem-env.service
 start sysinit.target Requires from agentos-reboot.service
 start sysinit.target Requires from agentosd.service
-start sysinit.target Requires from dbus.service
-start sysinit.target Requires from dbus.socket
 start sysinit.target Requires from fstrim.service
 start sysinit.target Requires from systemd-ask-password-wall.service
 start sysinit.target Requires from systemd-hostnamed.service
@@ -130,8 +125,6 @@ start system.slice Requires from agentos-link.service
 start system.slice Requires from agentos-modem-env.service
 start system.slice Requires from agentos-mor.service
 start system.slice Requires from agentos-reboot.service
-start system.slice Requires from dbus.service
-start system.slice Requires from dbus.socket
 start system.slice Requires from emergency.service
 start system.slice Requires from fstrim.service
 start system.slice Requires from kmod-static-nodes.service
@@ -328,11 +321,6 @@ stop boot-complete.target RequiredBy from agentos-health.service
 stop boot-complete.target RequiredBy from sysinit.target
 stop console-getty.service RequiredBy from sysinit.target
 stop console-getty.service RequiredBy from system.slice
-stop dbus.service RequiredBy from dbus.socket
-stop dbus.service RequiredBy from sysinit.target
-stop dbus.service RequiredBy from system.slice
-stop dbus.socket RequiredBy from sysinit.target
-stop dbus.socket RequiredBy from system.slice
 stop dev-full.mount RequiredBy from -.slice
 stop dev-hugepages.mount RequiredBy from -.slice
 stop dev-mqueue.mount RequiredBy from -.slice
@@ -441,8 +429,6 @@ stop systemd-journald-dev-log.socket RequiredBy from system.slice
 stop systemd-journald.service RequiredBy from system.slice
 stop systemd-journald.service RequiredBy from systemd-journald.socket
 stop systemd-journald.socket RequiredBy from system.slice
-stop systemd-logind.service RequiredBy from sysinit.target
-stop systemd-logind.service RequiredBy from system.slice
 stop systemd-machine-id-commit.service RequiredBy from system.slice
 stop systemd-modules-load.service RequiredBy from system.slice
 stop systemd-network-generator.service RequiredBy from system.slice

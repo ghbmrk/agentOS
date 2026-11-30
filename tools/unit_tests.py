@@ -89,7 +89,7 @@ SPLIT = {"test_image": "about 10 min on a shared runner; one class is 45% of it,
 # ordering and for shard(): a module not listed starts after these, biggest file first, and weighs 1.
 SECONDS = {"test_image_keeper": 1407, "test_mutgate": 746, "test_image": 480, "test_premerge": 246,
            "test_slice_inbox_slice": 173, "test_image_noexec": 145, "test_trusted_base": 80,
-           "test_image_dbus_reach": 49, "test_slice_boot": 49, "test_image_drivers": 47, "test_image_imapconn": 43,
+           "test_slice_boot": 49, "test_image_drivers": 47, "test_image_imapconn": 43,
            "test_workflows": 40, "test_image_mor": 36, "test_image_repro": 36, "test_hostcheck": 32,
            "test_image_clerk_keys": 24, "test_boot_net": 19, "test_unit_tests": 18, "test_image_drill": 16,
            "test_image_import_sweep": 16, "test_record_merge": 15, "test_root_tests": 15, "test_image_wifidel": 14,

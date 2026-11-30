@@ -1,8 +1,12 @@
 #!/bin/sh
-# The weekly reboot (UPD-10), from agentos-reboot.timer. A shutdown block inhibitor means the box
-# is busy (UPD-6: a call or accepted work holds one), so the reboot waits for it to go, retrying
-# every five minutes; but never past a week of uptime, so an implant cannot hold the box up by
-# taking an inhibitor of its own. The timer fires weekly, so the box is never up longer than that.
+# The weekly reboot (UPD-10), from agentos-reboot.timer. The kernel's busy hold means the box is busy
+# (UPD-6: the kernel holds it for a call or accepted work), so the reboot waits for it to go, retrying
+# every five minutes; but never past a week of uptime, so a hold that is never let go cannot keep the
+# box up. The timer fires weekly, so the box is never up longer than that. The hold is a shared flock(2)
+# on the kernel's runtime directory, /run/agentos-kernel (root's, 0711: only root and the kernel's uid
+# can open it). The reboot is asked for under an exclusive lock on it, so the kernel cannot take the
+# hold between the check and the request; with no such directory the kernel is not up and nothing holds
+# the box (IMG-no-bus, #6970: no system bus and no logind, so no inhibitor).
 # Once a month the reboot is a restore drill (#2932): first every block of the booted /usr is read
 # through dm-verity against the signed boot entry's usrhash=, then the reboot is the clean start, and
 # drill-report times it to the healthy boot (agentos-drill-report.service). A failed check still
@@ -49,7 +53,7 @@ if due; then
 	secs=$(($(date +%s) - start))
 	echo "agentos-reboot: drill image=$image in ${secs}s; the reboot is the clean start"
 fi
-# The drill's record, rewritten just before each reboot is asked for, so a wait on an inhibitor is not
+# The drill's record, rewritten just before each reboot is asked for, so a wait on the hold is not
 # counted in the time to a clean core. A record that cannot be written is said so, and the reboot goes
 # ahead: the week's bound outranks the report, and the next weekly reboot drills again (#5455). It is
 # said once, not on every 5-minute retry, and once more just before the reboot (#5466). A record
@@ -75,17 +79,21 @@ stamp() {
 }
 # Just before the reboot: a failure said on an earlier try is said again.
 last() { [ -z "$failed" ] || [ -n "$now" ] || fail; }
+# A refused lock (flock -n) or a failed request is tried again. "/." makes flock open the directory,
+# never create a file of that name.
+K=$R/run/agentos-kernel
+ask() { if [ -d "$K" ]; then flock --exclusive --nonblock "$K/." systemctl reboot; else systemctl reboot; fi; }
 while [ "$(up)" -lt "$WEEK" ]; do
 	stamp
-	if systemctl reboot --check-inhibitors=yes; then
+	if ask; then
 		last
 		echo "agentos-reboot: rebooting"
 		exit 0
 	fi
-	echo "agentos-reboot: inhibited; trying again in ${STEP}s"
+	echo "agentos-reboot: the kernel is busy; trying again in ${STEP}s"
 	sleep "$STEP"
 done
-echo "agentos-reboot: up a week; rebooting through any inhibitor"
+echo "agentos-reboot: up a week; rebooting through the kernel's hold"
 stamp
 last
-exec systemctl reboot --check-inhibitors=no
+exec systemctl reboot

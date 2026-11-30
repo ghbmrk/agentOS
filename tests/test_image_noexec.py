@@ -276,63 +276,93 @@ class RootNoExecTest(unittest.TestCase):
 
 
 class WeeklyRebootTest(unittest.TestCase):
-    """agentos-reboot.timer and reboot-weekly: weekly, waiting out an inhibitor, never past a week."""
+    """agentos-reboot.timer and reboot-weekly: weekly, waiting out the kernel's busy hold, never past a week.
+    The hold is a shared flock(2) on /run/agentos-kernel (IMG-no-bus, #6970); these take it with the real
+    flock(1), and the reboot asks under an exclusive lock on it."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = pathlib.Path(self.tmp.name)
         self.bin, self.root, self.log = t / "bin", t / "root", t / "calls.log"
         (self.root / "proc").mkdir(parents=True)
+        self.kdir = self.root / "run/agentos-kernel"
+        self.kdir.mkdir(parents=True)
         # A drill finished this month, so no restore drill is due (tests/test_image_drill.py).
         write(self.root, "var/lib/agentos/drill/last.json", "{}\n")
-        # systemctl refuses while the inhibit file holds a number above zero, and counts it down;
-        # sleep moves uptime on.
-        self.inhibit = t / "inhibit"
-        stub(self.bin, "systemctl", 'echo "systemctl $*" >>"%s"\n'
-             'case "$*" in *--check-inhibitors=no*) exit 0 ;; esac\n'
-             'n=$(cat "%s"); [ "$n" -gt 0 ] || exit 0; echo $((n - 1)) >"%s"; exit 1'
-             % (self.log, self.inhibit, self.inhibit))
-        stub(self.bin, "sleep", 'echo "sleep $*" >>"%s"\nu=$(cut -d. -f1 "%s")\necho "$((u + $1)).00 0.00" >"%s"'
-             % (self.log, self.root / "proc/uptime", self.root / "proc/uptime"))
+        # systemctl logs whether the kernel could take its hold while the reboot is asked for ("locked out" under
+        # the reboot's exclusive lock, "open" while the kernel's own shared hold stands); sleep moves
+        # uptime on, and lets the holder go once the release file's count of sleeps runs out.
+        self.hold, self.release = t / "hold", t / "release"
+        stub(self.bin, "systemctl", 'if [ ! -d "{k}" ]; then h="no kernel"\n'
+             'elif flock --shared --nonblock "{k}/." true; then h=open; else h="locked out"; fi\n'
+             'echo "systemctl $* ($h)" >>"{l}"'.format(k=self.kdir, l=self.log))
+        stub(self.bin, "sleep", 'echo "sleep $*" >>"{l}"\nu=$(cut -d. -f1 "{u}")\necho "$((u + $1)).00 0.00" >"{u}"\n'
+             'n=$(cat "{r}"); echo $((n - 1)) >"{r}"\n'
+             '[ "$n" -gt 1 ] || {{ rm -f "{h}"; flock --exclusive "{k}/." true; }}'
+             .format(l=self.log, u=self.root / "proc/uptime", r=self.release, h=self.hold, k=self.kdir))
+        self.holder = None
 
     def tearDown(self):
+        if self.holder:
+            self.hold.unlink(missing_ok=True)
+            self.holder.wait(10)
         self.tmp.cleanup()
 
-    def run_reboot(self, uptime, inhibited):
+    def take(self, sleeps):
+        """The kernel's hold: a shared lock on its directory, let go after SLEEPS of the reboot's sleeps."""
+        self.release.write_text("%d\n" % sleeps)
+        self.hold.write_text("")
+        ready = pathlib.Path(self.tmp.name) / "ready"
+        self.holder = subprocess.Popen(["flock", "--shared", str(self.kdir) + "/.", "sh", "-c",
+                                        ': >"$1"; while [ -e "$2" ]; do sleep 0.02; done', "-", str(ready),
+                                        str(self.hold)])
+        while not ready.exists():
+            self.assertIsNone(self.holder.poll())
+
+    def run_reboot(self, uptime):
         (self.root / "proc/uptime").write_text("%d.42 12.00\n" % uptime)
-        self.inhibit.write_text("%d\n" % inhibited)
         env = dict(os.environ, PATH="%s:%s" % (self.bin, os.environ["PATH"]), AGENTOS_HEALTH_ROOT=str(self.root))
-        r = subprocess.run(["sh", str(REBOOT)], env=env, capture_output=True, text=True)
+        r = subprocess.run(["sh", str(REBOOT)], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout, self.log.read_text().splitlines()
 
     def test_reboots_at_once_when_nothing_holds_it(self):
-        out, calls = self.run_reboot(3600, 0)
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=yes"])
+        out, calls = self.run_reboot(3600)
+        # Asked under the exclusive lock: the kernel cannot take its hold between the check and the request.
+        self.assertEqual(calls, ["systemctl reboot (locked out)"])
         self.assertIn("agentos-reboot: rebooting", out)
 
-    def test_waits_out_an_inhibitor(self):
-        out, calls = self.run_reboot(3600, 2)
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=yes", "sleep 300"] * 2
-                         + ["systemctl reboot --check-inhibitors=yes"])
+    def test_reboots_at_once_with_no_kernel(self):
+        self.kdir.rmdir()
+        out, calls = self.run_reboot(3600)
+        self.assertEqual(calls, ["systemctl reboot (no kernel)"])
+        self.assertIn("agentos-reboot: rebooting", out)
+        # flock opened the directory through "/.", so nothing was made in its place.
+        self.assertFalse(self.kdir.exists())
+
+    def test_waits_out_the_kernel_s_hold(self):
+        self.take(2)
+        out, calls = self.run_reboot(3600)
+        self.assertEqual(calls, ["sleep 300"] * 2 + ["systemctl reboot (locked out)"])
+        self.assertIn("agentos-reboot: the kernel is busy; trying again in 300s", out)
         self.assertIn("agentos-reboot: rebooting", out)
 
     def test_never_past_a_week_of_uptime(self):
-        # An inhibitor that is never let go (an implant's own) holds the box up to a week, no longer.
-        out, calls = self.run_reboot(604800 - 900, 10 ** 6)
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=yes", "sleep 300"] * 3
-                         + ["systemctl reboot --check-inhibitors=no"])
-        self.assertIn("rebooting through any inhibitor", out)
+        # A hold that is never let go holds the box up to a week, no longer.
+        self.take(10 ** 6)
+        out, calls = self.run_reboot(604800 - 900)
+        self.assertEqual(calls, ["sleep 300"] * 3 + ["systemctl reboot (open)"])
+        self.assertIn("rebooting through the kernel's hold", out)
         self.log.unlink()
-        out, calls = self.run_reboot(604800, 10 ** 6)
-        self.assertEqual(calls, ["systemctl reboot --check-inhibitors=no"])
+        out, calls = self.run_reboot(604800)
+        self.assertEqual(calls, ["systemctl reboot (open)"])
 
     def test_an_unreadable_uptime_reboots(self):
         (self.root / "proc/uptime").mkdir()
-        self.inhibit.write_text("1000000\n")
+        self.take(10 ** 6)
         env = dict(os.environ, PATH="%s:%s" % (self.bin, os.environ["PATH"]), AGENTOS_HEALTH_ROOT=str(self.root))
-        subprocess.run(["sh", str(REBOOT)], env=env, capture_output=True, text=True)
-        self.assertEqual(self.log.read_text().splitlines(), ["systemctl reboot --check-inhibitors=no"])
+        subprocess.run(["sh", str(REBOOT)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(self.log.read_text().splitlines(), ["systemctl reboot (open)"])
 
     def test_the_timer_is_weekly_and_enabled(self):
         t = ini(UNITS / "agentos-reboot.timer")

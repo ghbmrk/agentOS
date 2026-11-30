@@ -22,7 +22,7 @@ The image scan (`tools/vulncheck.py image`, EVL-5) accepts every Debian 13 advis
 | dash | 2 | `/bin/sh` (Essential) | **drop, part b**: `/usr/bin/sh` becomes a link to bash, which is already on the box with no records |
 | elfutils | 7 | `iproute2` (`ip`, `tc`, and `libbpf1`), which boxe2e's veth and netns harness and `boot-report` run | keep; see Unowned gaps |
 | popt | 3 | `cryptsetup-bin` (`veritysetup`, run by `health` and the TN-drill verify in `reboot-weekly`) | keep; see Unowned gaps |
-| expat | 5 | `dbus-daemon` (dbus-broker links it too) | keep: systemd's services need a system bus |
+| expat | 5 | `dbus-daemon` (dbus-broker links it too) | **dropped by #6970** with dbus: nothing on the box calls a bus (image/ASSUMPTIONS.md IMG-no-bus) |
 | iptables | 1 | `libnftables1` links `libxtables12` | keep: nftables is the inbound drop |
 | lvm2 | 1 | `libdevmapper1.02.1` (libcryptsetup, so dm-verity), which depends on `dmsetup` | keep |
 | ncurses | 2 | `libtinfo6` (bash), `ncurses-bin` (Essential) | keep: the record stays while `libtinfo6` does |
@@ -70,7 +70,7 @@ Part b is its own PR, so a bash-as-sh surprise cannot hold part a back.
 
 - **elfutils (7 records), `later`.** It goes only with `iproute2`. That would need boxe2e's veth and netns harness rewritten on rtnetlink through `golang.org/x/sys/unix` (no netlink library is vendored), with tests, and `boot-report` reading the lease another way, such as `ADDRESS=` in `/run/systemd/netif/leases/<ifindex>`. 7 records do not pay for a netlink rewrite of test-only code (L3 recommendation, comment 6505104470).
 - **popt (3 records), `later` tagged `recheck`.** `cryptsetup-bin` could go if `health` read the verity state from `dmsetup` (lvm2, which stays anyway) and the TN-drill's `veritysetup verify` became a full read of `/dev/mapper/usr` through the kernel's verity target. That changes what the drill attests. A userspace check of the on-disk tree against `usrhash=` is stronger than the kernel's read path: blocks can come from the page cache, and the hash blocks for unread data are never checked. So it is a design change to TN-drill (UPD-10), not a drop. File it as its own row only if TN-drill's reviewers agree the read-through check is equivalent.
-- **expat (5).** It goes only with a bus-less systemd, which no supported configuration offers.
+- **expat (5).** Gone with dbus (#6970): systemd 257's resolved, networkd and PID 1 run without a bus, and logind is removed.
 
 ## Estimate
 

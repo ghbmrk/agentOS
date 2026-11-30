@@ -1037,26 +1037,6 @@ class ExactFormsTest(unittest.TestCase):
                     "[Path]\nUnit=%s\n%s" % (first, watch), "[Path]\nUnit=agentos-x.service\n"))
                 self.assertEqual(got, [path + ": starts agentos-x.service, not one of the keeper's units (D-154)"])
 
-    def test_default_dependencies_take_only_their_exact_forms(self):
-        # config_parse_bool ignores a value it cannot parse and keeps the one before it, so "no" then "x" is no.
-        for texts, early in ((("[Unit]\nDefaultDependencies=no\n",), True),
-                             (("[Unit]\nDefaultDependencies=yes\n", "[Unit]\nDefaultDependencies=no\n"), True),
-                             (("[Unit]\nDefaultDependencies=no\n", "[Unit]\nDefaultDependencies=yes\n"), False),
-                             (("[Unit]\nDescription=x\n",), False),
-                             (("[Unit]\nDefaultDependencies=no\nAfter=basic.target\n",), False)):
-            with self.subTest(texts=texts):
-                self.assertIs(check.starts_early(self.files(*texts)), early)
-        for later in ("x", "", "false", "No", "0"):
-            with self.subTest(later=later):
-                files = self.files("[Unit]\nDefaultDependencies=no\n", "[Unit]\nDefaultDependencies=%s\n" % later)
-                with self.assertRaisesRegex(ValueError, r"^DefaultDependencies=%s in u/%d\.conf is a form the tree "
-                                            r"check does not read \(use yes or no\)$" % (re.escape(later), self.n)):
-                    check.starts_early(files)
-                # The service check names the line, read through the tree check's refusal of what it cannot read.
-                with self.assertRaises(ValueError):
-                    check.bus_unit_violations("agentos-x.service", files + self.files(
-                        "[Service]\nInaccessiblePaths=-/run/dbus\n"))
-
 
 if __name__ == "__main__":
     unittest.main()
