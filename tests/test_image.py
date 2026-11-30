@@ -84,8 +84,10 @@ NODUMP_SRC = {"usr/lib/systemd/system/agentos-localui.service":
 # The image's kexec sysctl (#6345), which the tree check refuses a tree without: copied into every tree
 # nodump() makes.
 KEXEC_SYSCTL = "usr/lib/sysctl.d/99-agentos-kexec.conf"
-# The image's bpf sysctl (#6826), which the tree check also refuses a tree without.
+# The image's bpf sysctl (#6826) and every service's bpf filter (#6836), which the tree check also refuses a
+# tree without.
 BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
+BPF_DROPIN = "usr/lib/systemd/system/service.d/99-agentos-bpf.conf"
 # The image's usermode-helper sysctl (#6897), which the tree check also refuses a tree without, and the
 # merged-/usr /sbin link it requires.
 UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
@@ -100,7 +102,7 @@ def sbin_link(root):
 def nodump(root):
     for rel in NODUMP:
         write(root, rel, NODUMP_SRC.get(rel, MK / "mkosi.extra" / rel).read_text())
-    for rel in (KEXEC_SYSCTL, BPF_SYSCTL, UMH_SYSCTL):
+    for rel in (KEXEC_SYSCTL, BPF_SYSCTL, BPF_DROPIN, UMH_SYSCTL):
         write(root, rel, (MK / "mkosi.extra" / rel).read_text())
     sbin_link(root)
     noexec(root)
