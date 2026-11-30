@@ -81,7 +81,7 @@ allow broker/vm/vm.go Manager.limitDisk os.MkdirAll the machine's disk/ director
 allow broker/vm/vm.go Manager.writeLayer os.RemoveAll a stopped machine's upper and work directories, in root-held disk/; RemoveAll follows no link the guest left in them
 allow broker/vm/vm.go Manager.writeLayer os.Mkdir a fresh upper directory in root-held disk/
 allow broker/vm/vm.go writeSeed os.MkdirAll seed directories in a fresh upper no guest has run on, so the broker made every directory on the path
-allow broker/vm/vm.go writeSeed os.OpenFile a seed file in that fresh upper, with O_EXCL, which refuses a link at the name
+allow broker/vm/vm.go openSeedFile os.OpenFile a seed file in that fresh upper, with O_EXCL, which refuses a link at the name
 allow broker/vm/vm.go Manager.captureAs os.Mkdir mem in the snapshot stage publishDir just made, root-held
 allow broker/vm/vm.go Manager.withdrawLocked os.RemoveAll a snapshot directory in root-held snapshots/
 allow broker/vm/vm.go Manager.load os.RemoveAll an unpublished snapshot directory in root-held snapshots/
