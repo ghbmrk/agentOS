@@ -113,7 +113,7 @@ type Sig struct {
 }
 
 // dkimSigMax bounds the DKIM-Signatures VerifyDKIM evaluates for one message
-// (#6422); a var for tests.
+// (#6422, #6940); a var for tests.
 var dkimSigMax = 4
 
 // bodyHash is the SHA-256 of body's relaxed form cut to limit; a var so tests
@@ -122,10 +122,10 @@ var bodyHash = func(body []byte, limit int) [32]byte { return sha256.Sum256(rela
 
 // VerifyDKIM checks every DKIM-Signature of raw (RFC 6376: rsa-sha256,
 // relaxed/relaxed). keys maps "<s>._domainkey.<d>", d in A-labels, to a key
-// record's base64 p=. A message with more than dkimSigMax signatures fails
-// closed: none is evaluated, and each reads as an absent, failing signature.
-// Otherwise the body is hashed once per l= value, so the work is bounded by
-// the message, not by how many signatures it repeats.
+// record's base64 p=. Only the first dkimSigMax signatures in header order
+// are evaluated; each later one reads as an absent, failing signature. The
+// body is hashed once per l= value, so the work is at most dkimSigMax body
+// hashes and RSA checks however many signatures the message carries.
 func VerifyDKIM(raw []byte, keys map[string]string) []Sig {
 	hs, body := splitMessage(raw)
 	var vs [][]byte
@@ -137,10 +137,10 @@ func VerifyDKIM(raw []byte, keys map[string]string) []Sig {
 	out := make([]Sig, len(vs))
 	bhs := map[int]string{}
 	for i, v := range vs {
-		if len(vs) > dkimSigMax {
-			out[i] = Sig{T: -1, X: -1}
-		} else {
+		if i < dkimSigMax {
 			out[i] = verifyOne(hs, body, v, keys, bhs)
+		} else {
+			out[i] = Sig{T: -1, X: -1}
 		}
 	}
 	return out
