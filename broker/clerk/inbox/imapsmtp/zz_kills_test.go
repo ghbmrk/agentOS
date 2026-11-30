@@ -1,12 +1,12 @@
 package imapsmtp
 
-// Mutant kills for #6917 (TEST-imapsmtp-dial-refused-flake): the package's
-// tests reach every line (imaptest's package var), so these statements of
-// New, ended, session and Submit became mutation targets with no test that
-// failed when they were deleted. Each check here fails on one or more such
-// mutants (named by line at 2732e7d8). They are plain functions run as
-// subtests of existing tests, so the package's top-level test order stays
-// as it was.
+// Mutant kills for #6917 (TEST-imapsmtp-dial-refused-flake): the changed
+// refused-dial test reaches these statements of New, ended, session and
+// Submit, so they became mutation targets with no test that failed when
+// they were deleted. Each check here fails on one or more such mutants
+// (named by line at 2732e7d8). They are plain functions called directly by
+// existing tests: a new test or subtest changes the package's run list, and
+// its tests run goroutines, so mutgate would read every test as changed.
 
 // REQ: CRED-8, DEV-2
 
@@ -94,8 +94,8 @@ func refusedGuard(got *atomic.Pointer[context.Context], dialed *atomic.Int32) *n
 	})
 }
 
-// done says whether ctx ended within a second.
-func done(ctx context.Context) bool {
+// endedWithinASecond says whether ctx ended within a second.
+func endedWithinASecond(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
 		return true
@@ -139,13 +139,13 @@ func checkFailedDialCleanup(t *testing.T) {
 	if _, err := theirs.Read(make([]byte, 1)); err == nil || isTimeout(err) {
 		t.Errorf("the control socket was left open after the dial failed: %v", err)
 	}
-	if !done(connCtx) {
+	if !endedWithinASecond(connCtx) {
 		t.Error("the session's dial context outlived the session")
 	}
 	if err := s.Submit(context.Background(), []string{"a@example.test"}, []byte("x")); err == nil {
 		t.Fatal("a submission whose dial failed succeeded")
 	}
-	if p := dialCtx.Load(); p == nil || !done(*p) {
+	if p := dialCtx.Load(); p == nil || !endedWithinASecond(*p) {
 		t.Error("the submission's dial context outlived the submission")
 	}
 

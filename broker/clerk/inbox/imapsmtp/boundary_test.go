@@ -1201,8 +1201,8 @@ func TestNewNeedsTheConnectionProcess(t *testing.T) {
 	if err == nil {
 		t.Fatal("New took a Config without Conn")
 	}
-	t.Run("config", checkNewConfig)
-	t.Run("ended", checkEndedRefused)
+	checkNewConfig(t)
+	checkEndedRefused(t)
 }
 
 // FuzzPreauth (CLK-1): whatever a server sends before sign-in, the clerk's
