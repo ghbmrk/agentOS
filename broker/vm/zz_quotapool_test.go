@@ -287,3 +287,17 @@ func TestAReopenedBrokerHoldsTheProjectsOfStrayDirectories(t *testing.T) {
 		}
 	}
 }
+
+// A layer the broker cannot tag with its project would write outside its
+// budget: the start fails with the tag's error and leaves no machine.
+func TestAStartWhoseTagFailsIsRefused(t *testing.T) {
+	e, q := newQuotaEnv(t, 64<<20)
+	fail := errors.New("fake: tag refused")
+	q.failTag = fail
+	if _, err := e.m.Create(bg, "m", Spec{Image: "base", Class: admission.Accepted, MemMB: 100}); !errors.Is(err, fail) {
+		t.Fatalf("create with the tag failing: %v", err)
+	}
+	if _, err := e.m.Get("m"); err == nil {
+		t.Fatal("a machine whose layer could not be tagged was kept")
+	}
+}

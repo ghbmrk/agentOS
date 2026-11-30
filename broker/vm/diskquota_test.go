@@ -33,6 +33,7 @@ type fakeQuota struct {
 	tagged []string // "dir=project", every Tag
 	// layered holds, for each Usage call, whether dir held a layer then.
 	layered map[string][]bool
+	failTag error // returned by every TagDir
 }
 
 // fakeFSSize is what a fake project without limits reads.
@@ -64,6 +65,9 @@ func (q *fakeQuota) TagDir(dir string, p uint32) error {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.failTag != nil {
+		return q.failTag
+	}
 	q.dirs[p], q.tags[dir] = dir, p
 	return nil
 }
