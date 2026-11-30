@@ -3931,7 +3931,9 @@ class DataFiles(unittest.TestCase):
                         self.assertEqual(mutgate.touched(added, tests), {owner} - {None})
                         if owner:
                             self.assertTrue(mutgate.tests_changed(tests, owner))
-                            self.assertIsNone(mutgate.head_tests(tests, owner))  # every test
+                            # Every test, but a file nothing names in a code-less directory (unnamed, #6697).
+                            self.assertEqual(mutgate.head_tests(tests, owner),
+                                             [] if path == "broker/hint/tmpl/a.html" else None)
                             self.assertEqual(mutgate.diff_targets(added, owner), {})
                             self.assertEqual(mutgate.claimed(data_diff(path, kind), packages=[owner]), [owner])
             # A quoted name is read from its header too.
@@ -4631,6 +4633,101 @@ class ReadReach(unittest.TestCase):
                     continue
                 path = "broker/r/testdata/x.txt" if name == "a directory open" else "broker/r/cases.txt"
                 self.assertIsNone(self.reach(files, path))
+
+    def test_an_unnamed_file_changes_no_test(self):
+        # REQ: MUT-unnamed-data
+        # #6697: broker/drone/sitl/build.sh sits under the drone package, and only a comment and a report
+        # message of a sitl-tagged test mention it. No literal names it, so no read call reaches it: no
+        # changed test, and the whole suite runs with it watched (record_for), so a run-time read fails.
+        sitl = ('//go:build sitl\n\n// Built by sitl/build.sh.\npackage r\n\nimport "testing"\n\n'
+                'func TestSim(t *testing.T) { t.Fatal("build SITL with broker/r/sitl/build.sh") }\n')
+        files, path = {**READ_PKG, "r/sitl/build.sh": "x\n", "r/sim_sitl_test.go": sitl, "r/notes.txt": "x\n",
+                       "r/testdata/x.txt": "x\n", "r/testdata/sub/y.txt": "x\n"}, "broker/r/sitl/build.sh"
+        self.assertEqual(self.reach(files, path), [])
+        with tempfile.TemporaryDirectory() as d, DataFiles.tree(None, d, files):
+            self.assertEqual(mutgate.data_owner(path), "r")
+            self.assertEqual(mutgate.narrowing("r", path), ("read", {}))
+            runs = []
+
+            def cover(pkg, names, tmp, code=None, watched=(), skip=None):
+                runs.append((names, list(watched), skip))
+                return {}, 1.0, None
+            with mock.patch.object(mutgate, "timed_cover", cover), \
+                    mock.patch.object(mutgate, "merge_base", lambda b, h: "b" * 40), \
+                    mock.patch.object(mutgate, "base_covered", lambda *a: ({}, None)):
+                self.assertIsNone(mutgate.record_for("r", {path: None}, {"r": []}, "", "HEAD~1", d)[2])
+            self.assertEqual(runs, [([], [], None), (None, [], None), (None, [path], [])])
+            # Absent on either side (added or deleted: a listing sees that), a link, or in the package's
+            # own directory or testdata/ (#5779): every test.
+            with mock.patch.object(mutgate, "base_text", lambda mb, p: None):
+                self.assertFalse(mutgate.unnamed("r", path, "b" * 40))
+            with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
+                self.assertTrue(mutgate.unnamed("r", path, "b" * 40))
+            # Each exists at the head and the base and nothing names it, so only its own guard refuses it.
+            for other in ("broker/r/notes.txt", "broker/r/testdata/x.txt", "broker/r/testdata/sub/y.txt"):
+                with self.subTest(other):
+                    self.assertTrue((pathlib.Path(d) / other).is_file())
+                    self.assertEqual(mutgate.read_by("r", other), {})
+                    self.assertFalse(mutgate.unnamed("r", other))
+                    with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
+                        self.assertFalse(mutgate.unnamed("r", other, "b" * 40))
+            f = pathlib.Path(d) / path
+            f.unlink()
+            self.assertFalse(mutgate.unnamed("r", path))
+            self.assertIsNone(mutgate.head_tests({path: None}, "r"))
+            f.symlink_to(pathlib.Path(d) / "broker/r/r.go")
+            self.assertFalse(mutgate.unnamed("r", path))
+        # Any literal that may name it keeps every test: a read of another file, a variable, a directory.
+        for name, body, imports in (("another file's read", '_, _ = os.ReadFile("sitl/build.sh.bak")', '"os"'),
+                                    ("a variable", 'p := "sitl/build.sh"\n\t_ = p', '"os"'),
+                                    ("its directory", '_, _ = os.ReadDir("sitl")', '"os"')):
+            with self.subTest(name):
+                self.assertIsNone(self.reach({**files, "r/read_test.go": read_test(body, imports)}, path))
+
+    def test_an_unnamed_file_added_or_deleted_is_every_test(self):
+        # REQ: MUT-unnamed-data
+        # Security on #6812: the base side holds the added-file guard. A file added at the head is
+        # absent at the merge base, so base_changed_tests (given mb) reads it as every test, and so does
+        # bases_for; an edit of a file on both sides stays no test.
+        files = {**READ_PKG, "r/sitl/keep.sh": "x\n"}
+        for kind in ("change", "add", "delete"):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.dict(os.environ, {"GOFLAGS": ""}):
+                d = pathlib.Path(d).resolve()
+                path = "broker/r/sitl/build.sh"
+                with DataFiles.tree(None, d, files if kind == "add" else {**files, "r/sitl/build.sh": "x\n"}):
+                    def git(*a):
+                        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                               "-c", "commit.gpgsign=false", *a], cwd=d, check=True,
+                                              capture_output=True, text=True)
+                    git("init", "-q")
+                    git("add", "-A")
+                    git("commit", "-qm", "base")
+                    f = d / path
+                    if kind == "delete":
+                        f.unlink()
+                    else:
+                        f.write_text("y\n")
+                    git("add", "-A")
+                    git("commit", "-qm", "head")
+                    diff = git("diff", "-U0", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "HEAD~1").stdout
+                    tests = mutgate.added_lines(diff)[1]
+                    with mock.patch.object(mutgate, "ROOT", d):
+                        mutgate.read_index.cache_clear()
+                        try:
+                            self.assertEqual(tests, {path: None})
+                            got = mutgate.bases_for(diff, "HEAD~1", "HEAD", tests, ["r"])
+                            self.assertEqual(got, {"r": [] if kind == "change" else None})
+                            if kind == "add":
+                                # The head alone reads no change; only the base's absence widens it.
+                                self.assertEqual(mutgate.head_tests(tests, "r"), [])
+                                self.assertIsNone(mutgate.base_changed_tests(
+                                    mutgate.base_test_lines(diff, mutgate.moved(diff, "HEAD~1", "HEAD")[0]),
+                                    "r", git("rev-parse", "HEAD~1").stdout.strip(), tests))
+                            if kind != "change":
+                                self.assertIsNone(mutgate.changed_tests(tests, "r", got))
+                        finally:
+                            mutgate.read_index.cache_clear()
 
     def test_the_other_tests_run_watched(self):
         # REQ: MUT-read-reach
