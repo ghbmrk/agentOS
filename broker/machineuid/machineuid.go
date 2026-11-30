@@ -12,6 +12,7 @@ package machineuid
 
 import (
 	"encoding/binary"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -88,7 +89,12 @@ func Chmod(path string, mode os.FileMode, perm uint16) error {
 // from /proc/self/uid_map; a test replaces it. An unreadable map counts
 // as mapped, so Chmod fails rather than drop a grant.
 var mapped = func(id uint32) bool {
-	b, err := os.ReadFile("/proc/self/uid_map")
+	f, err := os.OpenFile("/proc/self/uid_map", os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 1<<16))
 	if err != nil {
 		return true
 	}

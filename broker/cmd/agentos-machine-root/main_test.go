@@ -28,7 +28,7 @@ func TestTheHelperMountsPrivatelyThenExecsRunsc(t *testing.T) {
 			calls = append(calls, call{s, tg, f, fl, d})
 			return nil
 		},
-		func(a0 string, a, _ []string) error { argv0, argv = a0, a; return errExec })
+		func(a0 string, a []string) error { argv0, argv = a0, a; return errExec })
 	if !errors.Is(err, errExec) {
 		t.Fatalf("run = %v", err)
 	}
@@ -41,6 +41,9 @@ func TestTheHelperMountsPrivatelyThenExecsRunsc(t *testing.T) {
 	}
 	if argv0 != "/usr/bin/runsc" || !slices.Equal(argv, []string{"/usr/bin/runsc", "--root", "/s", "run", "m1_"}) {
 		t.Fatalf("exec %q %q", argv0, argv)
+	}
+	if !slices.Equal(runscEnv, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}) {
+		t.Fatalf("runsc's environment %q, want the fixed PATH alone", runscEnv)
 	}
 }
 
@@ -58,7 +61,7 @@ func TestAFailedMountExecsNothing(t *testing.T) {
 				}
 				return nil
 			},
-			func(string, []string, []string) error { execd = true; return nil })
+			func(string, []string) error { execd = true; return nil })
 		if !errors.Is(err, syscall.EPERM) || execd || n != fail+1 {
 			t.Fatalf("mount %d failed: run = %v, exec'd %v after %d mounts", fail, err, execd, n)
 		}
@@ -70,7 +73,7 @@ func TestTheHelperRefusesShortArguments(t *testing.T) {
 	for _, args := range [][]string{nil, {"/r"}, {"/r", "o"}, {"", "o", "/runsc"}, {"/r", "", "/runsc"}, {"/r", "o", ""}} {
 		err := run(args,
 			func(string, string, string, uintptr, string) error { return fmt.Errorf("mounted with %q", args) },
-			func(string, []string, []string) error { return fmt.Errorf("exec'd with %q", args) })
+			func(string, []string) error { return fmt.Errorf("exec'd with %q", args) })
 		if err == nil || err.Error()[:6] != "usage:" {
 			t.Errorf("%q: %v", args, err)
 		}

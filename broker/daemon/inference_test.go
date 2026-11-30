@@ -139,10 +139,10 @@ var netOK = map[string]allowance{
 			"syscall.S_ISVTX", "syscall.Setxattr",
 			"syscall.Stat_t", "syscall.Statfs", "syscall.Statfs_t", "syscall.Syscall", "syscall.Timespec",
 			"syscall.TimespecToNsec", "syscall.Unlinkat", "syscall.UtimesNano"}},
-	"vm/gvisor": {"mounts and cgroup directory handles for runsc, and its SysProcAttr",
-		[]string{"syscall.Close", "syscall.EINVAL", "syscall.ENOENT", "syscall.MNT_DETACH", "syscall.MS_NODEV",
+	"vm/gvisor": {"mounts and cgroup directory handles for runsc, and its SysProcAttr (with the machine user namespace, #6827)",
+		[]string{"syscall.CLONE_NEWNS", "syscall.CLONE_NEWUSER", "syscall.Close", "syscall.Credential", "syscall.EINVAL", "syscall.ENOENT", "syscall.MNT_DETACH", "syscall.MS_NODEV",
 			"syscall.MS_NOSUID", "syscall.MS_PRIVATE", "syscall.Mount", "syscall.O_CLOEXEC", "syscall.O_DIRECTORY",
-			"syscall.O_RDONLY", "syscall.Open", "syscall.SysProcAttr", "syscall.Unmount"}},
+			"syscall.O_RDONLY", "syscall.Open", "syscall.SysProcAttr", "syscall.SysProcIDMap", "syscall.Unmount"}},
 	// Per-machine disk quotas (RES-4, SR2-3).
 	"quota": {"quotactl_fd and FS_IOC_FS[GS]ETXATTR on the machines' directories; capget/capset to drop CAP_SYS_RESOURCE on one thread; O_NOFOLLOW to tag a tree without following links, and O_DIRECTORY|O_NOFOLLOW to open a directory refusing a link or FIFO (REV-CHK-links, #3945); no network client",
 		[]string{"golang.org/x/sys/unix.CAP_SYS_RESOURCE", "golang.org/x/sys/unix.CapUserData", "golang.org/x/sys/unix.CapUserHeader",
@@ -164,8 +164,8 @@ var netOK = map[string]allowance{
 	// The machine uid's grant on a guest service directory or socket
 	// (#6835): one setxattr of a POSIX access ACL, through an O_PATH handle
 	// that follows no link.
-	"machineuid": {"setxattr and chmod of the machine uid's access ACL through a no-follow handle; no network client",
-		[]string{"syscall.Chmod", "syscall.Close", "syscall.EINVAL", "syscall.O_CLOEXEC", "syscall.O_NOFOLLOW", "syscall.Open", "syscall.Setxattr"}},
+	"machineuid": {"setxattr and chmod of the machine uid's access ACL through a no-follow handle, and the machine id map; no network client",
+		[]string{"syscall.Chmod", "syscall.Close", "syscall.EINVAL", "syscall.O_CLOEXEC", "syscall.O_NOFOLLOW", "syscall.Open", "syscall.Setxattr", "syscall.SysProcIDMap"}},
 	// The atomic replace of the owner state, the setup record and the
 	// question book (#2778): a temporary opened without following a link,
 	// and the owner-only check's file owner. SyncDir opens its directory
