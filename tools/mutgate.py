@@ -2361,6 +2361,20 @@ ENDS = re.compile(r'''(?:[\w"'`)\]}]|\+\+|--)[ \t]*$''')
 FUNC_WORD = re.compile(r"\bfunc\b")
 TYPE_WORDS = {"map", "chan", "func", "struct", "interface"}
 EVERY_PARAM = frozenset(range(64)) | {"recv"}  # a callee not read writes through (returns) any param
+BASIC = set("bool byte complex128 complex64 float32 float64 int int16 int32 int64 int8 rune string uint uint16 "
+            "uint32 uint64 uint8 uintptr".split())
+
+
+def _basic_results(text):
+    """Whether a func's result list text (`string`, `(n int, ok bool)`) holds basic types alone, whose
+    values point into nothing."""
+    text = text.strip()
+    text = text[1:-1] if text.startswith("(") and text.endswith(")") else text
+    return all(re.fullmatch(r"(?:\w+\s+)?(\w+)", part.strip()) and part.split()[-1] in BASIC
+               for part in text.split(",")) if text else True
+
+
+ESCAPED = "\0escaped"  # read_state's memo key for what func values may return (escaped); no Go name holds a NUL
 T_RUNS = {"Run", "Cleanup"}  # testing methods that run the func they are given
 RUNS_GIVEN = re.compile(r"Func$|^Map$")  # read-only std calls that run a func they are given
 
@@ -2382,9 +2396,9 @@ class _Flow:
         if stack:
             raise _Unsure
         self.back = {c: o for o, c in self.pairs.items()}
-        self.blocks, self.stmts, self.lits = [], [], []
+        self.blocks, self.stmts, self.lits, self.lit_results = [], [], [], {}
         if not (m := re.search(r"^func\b", bare, re.M)):  # a var: its spec, a statement
-            self.pos, self.variadic, self.results, self.var = {}, False, False, True
+            self.pos, self.variadic, self.results, self.var, self.top_results = {}, False, False, True, ""
             self._list(0, len(bare), self._block(None, "func", []))
         else:
             self.var = False
@@ -2396,6 +2410,7 @@ class _Flow:
         body, params, testing, self.results, order = self._sig(m.end(), len(bare), True)
         if body is None:
             raise _Unsure
+        self.top_results = self.result_text
         # Argument positions: a method's receiver is "recv"; a variadic param takes every later argument.
         self.pos = {n: k for k, n in enumerate(order[-1])}
         self.variadic = bool(order[-1]) and "..." in bare[:body]
@@ -2473,6 +2488,7 @@ class _Flow:
                 i = self.pairs[i] + 1
         if i >= j:
             return None, names, testing, False, []
+        self.result_text = b[after:i]
         order = []  # each list's names in order (a receiver's first): a type alone stands for its name
         for s, e in lists:
             order.append([])
@@ -2565,7 +2581,10 @@ class _Flow:
             if body is None:
                 p = m.end()
                 continue
-            self._list(body + 1, self.pairs[body], self._block(blk, "lit", [], params, testing, owner))
+            results = self.result_text
+            k = self._block(blk, "lit", [], params, testing, owner)
+            self.lit_results[k] = results
+            self._list(body + 1, self.pairs[body], k)
             self.lits.append((m.start(), self.pairs[body] + 1))
             p = self.pairs[body] + 1
 
@@ -2770,6 +2789,71 @@ def read_state(decls, files, hit, lines, edges, by_name):
                                         out.add(x)
         return out
 
+    readers = {hit}  # the declarations whose flows carry the read, across rounds
+
+    def escaped():
+        """The package vars a func value may return that code outside the package was given (sync.Pool's
+        New) and may return in turn: what a return in a func literal, or a package func or method named as
+        a value (not called), may point into, in the declarations the readers reach. That bound is the rule
+        before #6902's (every var the reader reaches), so any part not read is all of it. Read to its own
+        fixpoint (a literal's return may hold an outside call) once per round, like stored."""
+        if ESCAPED not in stores:
+            seen, todo = set(readers), list(readers)
+            while todo:
+                for x in edges[todo.pop()] - seen:
+                    seen.add(x)
+                    todo.append(x)
+            bound = frozenset(n for x in seen if decls[x][1] == "var" for n in decls[x][2] if n in pvars)
+            got = frozenset()
+            while True:
+                stores[ESCAPED] = got
+                try:
+                    more = got | escaped_raw(seen)
+                except _Unsure:
+                    more = bound
+                if more == got:
+                    break
+                got = more
+        return stores[ESCAPED]
+
+    def escaped_raw(seen):
+        out = set()
+        for j in sorted(seen):
+            d = decls[j]
+            if d[1] not in ("func", "method", "var"):
+                continue
+            f = flow(j)
+            f.rhs = getattr(f, "rhs", {})
+            org = None
+            for n, (blk, kind, span, heads, opens) in enumerate(f.stmts):
+                k = blk
+                while k is not None and f.blocks[k][1] != "lit":
+                    k = f.blocks[k][0]
+                if kind != "return" or k is None or _basic_results(f.lit_results[k]):
+                    continue  # a literal's string or number result points into nothing
+                if not f.bare[span[0] + 6:span[1]].strip():
+                    raise _Unsure  # named results
+                org = origins(f) if org is None else org
+                refs = pointees(f, span[0] + 6, span[1], f.scope[n])
+                for x in refs | {y for r in refs if isinstance(r, tuple) for y in org.get(r, ())}:
+                    if x in f.own:
+                        raise _Unsure  # what the declaration's own callers give
+                    if x in pvars:
+                        out.add(x)
+            for m in WORD.finditer(f.bare):
+                if m[0] in runnable and not re.match(r"\s*\(", f.bare[m.end():]):
+                    for i in callees(m[0]) + meths.get(m[0], []):
+                        try:
+                            if _basic_results(flow(i).top_results):
+                                continue  # a string or number result points into nothing
+                        except _Unsure:
+                            pass
+                        wp, rv, rp = get(i)
+                        if "recv" in rp:
+                            raise _Unsure  # a method value returning its receiver
+                        out |= rv  # a param it returns is what its caller, given the value, gives it
+        return frozenset(out)
+
     sealed = {}
     for d in decls:
         if d[1] == "var":
@@ -2899,19 +2983,19 @@ def read_state(decls, files, hit, lines, edges, by_name):
                 out |= set(rv) | {x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
             return out
         if got[0] == "method" and got[1] in meths:
-            recv = pointees(f, *got[2], k)
-            out = set()
+            # The receiver's type is not read: the call may be the package method or one of a type
+            # outside the package that has the name (sync.Map's Load), so its result is both.
+            out = every | escaped() | pointees(f, *got[2], k)
             for j in meths[got[1]]:
                 wp, rv, rp = get(j)
-                out |= set(rv) | (recv if "recv" in rp else set()) | {
-                    x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
+                out |= set(rv) | {x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
             return out
         if got[0] in ("first", "conv", "ro"):
             return every  # append, a conversion, an alias-returning read-only call
         if got[0] == "ext" or got[0] == "method" and (got[1] not in fields or outside(f, got[2], k)):
             # Code outside the package (a method no package type has as method or field) reaches only
-            # what it is given.
-            return every | (pointees(f, *got[2], k) if got[0] == "method" else set())
+            # what it is given, and what a func of the package it may hold returns.
+            return every | escaped() | (pointees(f, *got[2], k) if got[0] == "method" else set())
         if got[0] == "local" and got[1] not in f.own:
             return literal_result(f, got[1], every)
         raise _Unsure  # a call through a func value, of code outside the package, or not read: its result is not
@@ -3072,7 +3156,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         through(every)
                     elif got[0] in ("unknown", "ext"):
                         through(every)
-                    if got[0] in ("unknown", "ext", "var", "local") or (got[0] == "method" and got[1] not in meths) or (
+                    if got[0] in ("unknown", "ext", "var", "local", "method") or (
                             got[0] in ("func", "method") and unsure & set(callees(got[1]) + meths.get(got[1], []))):
                         # code outside the package may call any method of what it is given
                         runs.update(y for a, z in spans for w in f.words(a, z) if (x := f.bind(w, k))
@@ -3188,11 +3272,12 @@ def read_state(decls, files, hit, lines, edges, by_name):
         return written, runs, f.results
 
     for _ in range(100):
-        before = dict(summ)
-        stores.clear()  # the round that ends the loop read only settled summaries
+        before, known = dict(summ), set(readers)
+        stores.clear()  # the round that ends the loop read only settled summaries and readers
         state, runs, done, todo = set(), set(), set(), [(hit, set(lines), set())]
         while todo:
             i, seed_lines, seed_names = todo.pop()
+            readers.add(i)
             got, ran, results = reader(i, seed_lines, seed_names)
             state |= got
             runs |= ran
@@ -3215,7 +3300,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
             state |= w
             todo += named(ran)
         fix()
-        if summ == before:
+        if summ == before and readers == known:
             return {j for n in state for j in by_name.get(n, ()) if decls[j][1] == "var"}
     raise _Unsure
 

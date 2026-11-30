@@ -4974,6 +4974,59 @@ class ReadState(unittest.TestCase):
                 with self.assertRaises(mutgate._Unsure):
                     self.read_state(files)
 
+    def test_a_method_named_like_a_package_one_may_be_code_outside_it(self):
+        # REQ: MUT-read-state-scope
+        # The receiver's type is not read, so a call whose method name a package type has may still be
+        # code outside the package (sync.Map's Load): its result is the package method's and what the
+        # receiver and args hold. Code outside may also hold a func value of the package (sync.Pool's
+        # New) and return what it returns. Each puts cache, through put, in the read's flow.
+        z = ('package r\n\nfunc put(p *[]string, s string) { *p = append(*p, s) }\n\n'
+             'func pickS() *[]string { return &cache }\n\nfunc newCache() any { return &cache }\n\n'
+             'var pool = sync.Pool{New: func() any { return &cache }}\n\n'
+             'type rec2 struct{ Get func() any }\n\n'
+             'func (r *reg) Load(k string) string { return "" }\n\n'
+             'func (r *reg) LoadOrStore(k string, v any) (any, bool) { return nil, false }\n\n'
+             'func (r *reg) Get() any { return nil }\n\nfunc (r *reg) PushBack(v any) any { return nil }\n\n'
+             'func register(pl *sync.Pool, p *[]string) { pl.New = func() any { return p } }\n\n'
+             'type box struct{ p *[]string }\n\nfunc (x *box) self() any { return x.p }\n\n'
+             'func registerBox(pl *sync.Pool, x *box) { pl.New = x.self }\n\n'
+             'func label(s string) func() string { return func() string { return s } }\n')
+        zfile = {"r/z.go": z.replace("package r\n", 'package r\n\nimport "sync"\n', 1)}
+        spec = {"r/zz_spec_test.go": 'package r\n\nimport (\n\t"os"\n\t"testing"\n)\n\n'
+                                   'func spec(t *testing.T) string {\n\tb, _ := os.ReadFile("cases.txt")\n\treturn string(b)\n}\n'}  # its caller holds the value
+        for name, more in (
+                ("sync.Map's Load named like a package method",
+                 'var m sync.Map\n\tm.Store("k", &cache)\n\tv, _ := m.Load("k")\n\tput(v.(*[]string), string(b))'),
+                ("sync.Map's LoadOrStore named like a package method",
+                 'var m sync.Map\n\tv, _ := m.LoadOrStore("k", &cache)\n\tput(v.(*[]string), string(b))'),
+                ("sync.Pool's Get named like a package method and field",
+                 'var p sync.Pool\n\tp.Put(&cache)\n\tput(p.Get().(*[]string), string(b))'),
+                ("a func literal sync.Pool's Get runs",
+                 'p := sync.Pool{New: func() any { return &cache }}\n\tput(p.Get().(*[]string), string(b))'),
+                ("a func literal returning a package func's result",
+                 'p := sync.Pool{New: func() any { return pickS() }}\n\tput(p.Get().(*[]string), string(b))'),
+                ("a func field of another package's type",
+                 'p := sync.Pool{New: func() any { return &cache }}\n\tput(p.New().(*[]string), string(b))'),
+                ("a package func given as a value", 'p := sync.Pool{New: newCache}\n\tput(p.Get().(*[]string), string(b))'),
+                ("a package var holding the literal", 'put(pool.Get().(*[]string), string(b))'),
+                ("sync.OnceValue of a package func", 'get := sync.OnceValue(pickS)\n\tput(get(), string(b))'),
+                ("an arg a method named like a package one returns",
+                 'v := new(list.List).PushBack(&cache).Value\n\tput(v.(*[]string), string(b))'),
+                ("a literal returning its declaration's param", 'var pl sync.Pool\n\tregister(&pl, &cache)\n\tput(pl.Get().(*[]string), string(b))'),
+                ("a method value returning its receiver's field",
+                 'var pl sync.Pool\n\tregisterBox(&pl, &box{p: &cache})\n\tput(pl.Get().(*[]string), string(b))'),
+                ("a literal with named results",
+                 'p := sync.Pool{New: func() (v any) { v = &cache; return }}\n\tput(p.Get().(*[]string), string(b))'),
+                ("a literal in the caller of a reader returning the value",
+                 '_ = b\n\ts := spec(t)\n\tp := sync.Pool{New: func() any { return &cache }}\n\tput(p.Get().(*[]string), s)')):
+            with self.subTest(name):
+                self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t' + more,
+                                            {**zfile, **(spec if "spec(t)" in more else {})},
+                                            '"container/list"\n\t"os"\n\t"sync"'), ["TestRead", "TestUse"])
+        with self.subTest("a literal returning a string points into nothing"):
+            self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t_, _ = label, len(cache)\n\tvar p sync.Pool\n'
+                                        '\tput(p.Get().(*[]string), string(b))', zfile, '"os"\n\t"sync"'), ["TestRead"])
+
     def test_a_reader_returning_the_value_makes_its_callers_readers(self):
         # REQ: MUT-read-state-scope
         # rung_test.go's ch3Text shape: the value leaves the reading function by its result.
