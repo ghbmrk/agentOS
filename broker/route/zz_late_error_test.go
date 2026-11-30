@@ -2,8 +2,10 @@ package route
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // REQ: CAP-9
@@ -51,6 +53,32 @@ func TestAnthropicLateErrorUnknownType(t *testing.T) {
 		if !strings.Contains(out.String(), string(apiError("provider stream error", "server_error", ""))) {
 			t.Fatalf("%s", out.String())
 		}
+	}
+}
+
+// The reason names the provider's type before its message, and a bare
+// message or a missing error still says what happened.
+func TestLateErrorReasonText(t *testing.T) {
+	for _, c := range []struct{ typ, msg, want string }{
+		{"billing_error", "m", "billing_error: m"},
+		{"", "m", "m"},
+	} {
+		if got := newLateError(c.typ, c.msg).(lateError).reason; got != c.want {
+			t.Fatalf("%q %q: %q", c.typ, c.msg, got)
+		}
+	}
+	var out bytes.Buffer
+	_, err := Anthropic().Stream(&out, func() {}, strings.NewReader(anthropicStarted(t)+"event: error\ndata: {\"type\":\"error\"}\n\n"), "default", false)
+	if err == nil || err.Error() != "provider stream ended with an error: error event without detail" {
+		t.Fatalf("%v", err)
+	}
+	// An OpenAI error that is not an object is kept as sent.
+	oa := fixture(t, "openai_stream.sse")
+	src := string(oa[:bytes.Index(oa, []byte("\n\n"))+2]) + "data: {\"error\":\"quota gone\"}\n\n"
+	out.Reset()
+	_, err = OpenAI().Stream(&out, func() {}, strings.NewReader(src), "default", false)
+	if err == nil || err.Error() != `provider stream ended with an error: "quota gone"` {
+		t.Fatalf("%v", err)
 	}
 }
 
@@ -102,7 +130,12 @@ func TestLateErrorReasonIsBounded(t *testing.T) {
 	ev := "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" + long + "\"}}\n\n"
 	var out bytes.Buffer
 	_, err := Anthropic().Stream(&out, func() {}, strings.NewReader(anthropicStarted(t)+ev), "default", false)
-	if err == nil || len(err.Error()) > maxLateReason+64 {
-		t.Fatalf("unbounded reason: %d", len(err.Error()))
+	var late lateError
+	if !errors.As(err, &late) || len(late.reason) != maxLateReason {
+		t.Fatalf("unbounded reason: %v", err)
+	}
+	// Clipping inside a multi-byte rune leaves valid UTF-8.
+	if r := newLateError("t", strings.Repeat("é", maxLateReason)).(lateError).reason; !utf8.ValidString(r) || len(r) > maxLateReason {
+		t.Fatalf("clipped reason %q", r[len(r)-4:])
 	}
 }

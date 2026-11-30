@@ -92,7 +92,10 @@ func (e lateError) Error() string { return "provider stream ended with an error:
 
 // newLateError keeps the provider's type and message, clipped.
 func newLateError(typ, msg string) error {
-	r := strings.TrimSpace(typ + ": " + msg)
+	r := msg
+	if typ != "" {
+		r = typ + ": " + msg
+	}
 	if len(r) > maxLateReason {
 		r = strings.ToValidUTF8(r[:maxLateReason], "")
 	}

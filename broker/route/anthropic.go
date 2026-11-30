@@ -535,7 +535,7 @@ func (anthropic) Stream(dst io.Writer, flush func(), src io.Reader, class string
 			// The guest gets the generic error with the mapped type; the
 			// provider's wording (quota, billing) describes the owner's
 			// account and goes only to the owner (R7).
-			typ, late := "server_error", newLateError("", "")
+			typ, late := "server_error", newLateError("", "error event without detail")
 			if ev.Error != nil {
 				if t := errorTypes[ev.Error.Type]; t != "" {
 					typ = t
