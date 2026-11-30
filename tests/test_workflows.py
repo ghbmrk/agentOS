@@ -1680,6 +1680,20 @@ class WorkflowTest(unittest.TestCase):
         self.assertRegex(on, r"(?m)^\s+workflow_dispatch:")
         self.assertNotRegex(on, r"(?m)^\s+push:")
 
+    def test_trace_commits_only_onto_the_commit_it_read(self):
+        # #6889: generate read 930e692 but commit checked out a newer main (ed7936a) and proposed the
+        # old file as that tree's TRACE.md. The commit job skips when main moved and re-runs on main.
+        commit = (WORKFLOWS / "trace.yml").read_text().split("\n  commit:\n", 1)[1]
+        run = commit.split("run: |\n", 1)[1]
+        guard = 'if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then'
+        self.assertIn(guard, run)
+        skip = run.split(guard, 1)[1].split("\n          fi\n", 1)[0]
+        self.assertIn("gh workflow run trace.yml --ref main", skip)
+        self.assertIn("exit 0", skip)
+        # The guard runs before the file is copied in, committed or pushed.
+        self.assertLess(run.index(guard), run.index('cp "$RUNNER_TEMP/trace/TRACE.md" TRACE.md'))
+        self.assertLess(run.index(guard), run.index("git push"))
+
     def test_no_per_push_metrics_refresh(self):
         # The strict up-to-date rule it served was dropped on 2026-10-15; the daily PR merges as is.
         self.assertFalse((WORKFLOWS / "metrics-refresh.yml").exists())
