@@ -296,6 +296,7 @@ func TestADialThatFailsSaysTheServerWasNotReached(t *testing.T) {
 			}
 		}
 	}
+	t.Run("cleanup", checkFailedDialCleanup)
 }
 
 // A dial the caller's deadline ends, passed before it or during it, says
