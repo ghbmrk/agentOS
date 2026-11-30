@@ -314,7 +314,7 @@ class WeeklyRebootTest(unittest.TestCase):
         self.hold.write_text("")
         ready = pathlib.Path(self.tmp.name) / "ready"
         self.holder = subprocess.Popen(["flock", "--shared", str(self.kdir) + "/.", "sh", "-c",
-                                        ': >"$1"; while [ -e "$2" ]; do sleep 0.02; done', "-", str(ready),
+                                        'true >"$1"; while [ -e "$2" ]; do sleep 0.02; done', "-", str(ready),
                                         str(self.hold)])
         while not ready.exists():
             self.assertIsNone(self.holder.poll())
