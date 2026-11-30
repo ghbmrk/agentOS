@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ func localui8Kills(t *testing.T) {
 	t.Run("beginTexts", k8BeginTexts)
 	t.Run("keeperDeadline", k8KeeperDeadline)
 	t.Run("handOff", k8HandOff)
+	t.Run("keeperCancels", k8KeeperCancels)
 }
 
 // Each refusal has its own wording, and none is the fallback's.
@@ -412,5 +414,32 @@ func k8HandOff(t *testing.T) {
 	var l firstboot.Line
 	if !errors.As(handOff(&fakeKeeper{err: errKeeperRequest}, c, testAuthority()), &l) {
 		t.Error("a refused request is not a page line")
+	}
+}
+
+// k8AfterCtx is a caller's context with a Done channel that never closes:
+// context.WithTimeout registers its child through AfterFunc, and stopped
+// says the child was taken off again.
+type k8AfterCtx struct {
+	context.Context
+	done    chan struct{}
+	stopped atomic.Bool
+}
+
+func (a *k8AfterCtx) Done() <-chan struct{} { return a.done }
+
+func (a *k8AfterCtx) AfterFunc(func()) func() bool {
+	return func() bool { a.stopped.Store(true); return true }
+}
+
+// Hand's timeout context is taken off the caller's context when Hand
+// returns, not left registered until its minute runs out.
+func k8KeeperCancels(t *testing.T) {
+	p := &k8AfterCtx{Context: context.Background(), done: make(chan struct{})}
+	if _, err := (KeeperSetup{Socket: t.TempDir() + "/none"}).Hand(p, &card.Card{VaultPassphrase: "a", RecoveryKey: "b"}, "fp"); err == nil {
+		t.Fatal("dialled a missing socket")
+	}
+	if !p.stopped.Load() {
+		t.Fatal("Hand left its timeout context registered on the caller's context")
 	}
 }
