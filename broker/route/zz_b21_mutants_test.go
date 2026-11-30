@@ -144,34 +144,6 @@ func TestMaxBodyIsInclusive(t *testing.T) {
 	}
 }
 
-// A cancelled call charges the attempt it spent, as unserved (#1567).
-func TestCancelledCallReportsItsAttempt(t *testing.T) {
-	r := newRig(t, rigOpts{})
-	ctx, cancel := context.WithCancel(context.Background())
-	r.up.set(hostAnthropic, func(w http.ResponseWriter, req *http.Request) {
-		cancel()
-		<-req.Context().Done()
-		serveFixture(502, "application/json", []byte(`{"type":"error","error":{"type":"api_error","message":"x"}}`))(w, req)
-	})
-	var mu sync.Mutex
-	var reports []Usage
-	ctx = WithUsage(ctx, func(_ string, u Usage) {
-		mu.Lock()
-		reports = append(reports, u)
-		mu.Unlock()
-	})
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(simpleChat)).WithContext(ctx)
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.router.Handler("m1").ServeHTTP(w, anyAttempt(req))
-	assertTimedOut(t, r, w)
-	mu.Lock()
-	defer mu.Unlock()
-	if len(reports) != 1 || !reports[0].Unserved || len(reports[0].Failed) != 1 || reports[0].Failed[0].Provider != "anthropic" {
-		t.Fatalf("reports: %+v", reports)
-	}
-}
-
 // --- route.go: try (713, 716, 726, 762, 773-774, 780-784, 791, 795, 804, 807, 814) ---
 
 // The proxy call's context ends when the attempt does.

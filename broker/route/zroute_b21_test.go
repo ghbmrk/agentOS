@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -57,11 +58,13 @@ func TestCancelledCallIsTerminalAndCoolsNothing(t *testing.T) {
 		serveFixture(502, "application/json", []byte(`{"type":"error","error":{"type":"api_error","message":"x"}}`))(w, req)
 	})
 	r.up.set(hostOpenAI, serveFixture(200, "application/json", fixture(t, "openai_completion.json")))
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(simpleChat)).WithContext(ctx)
+	u := &usageLog{}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(simpleChat)).WithContext(u.on(ctx))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.router.Handler("m1").ServeHTTP(w, anyAttempt(req))
-	assertTimedOut(t, r, w)
+	assertTimedOut(t, r, w, "anthropic/claude-fixture")
+	u.assertCancelCharged(t, Attempt{Provider: "anthropic", Status: 502, Full: true})
 	if n := r.up.count(hostOpenAI); n != 0 {
 		t.Fatalf("a cancelled call tried another route (%d calls)", n)
 	}
@@ -86,11 +89,14 @@ func TestCancelledStreamIsTerminalAndCoolsNothing(t *testing.T) {
 		<-req.Context().Done()
 	})
 	r.up.set(hostOpenAI, serveFixture(200, "text/event-stream", fixture(t, "openai_stream.sse")))
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"default","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+	u := &usageLog{}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"default","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(u.on(ctx))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.router.Handler("m1").ServeHTTP(w, anyAttempt(req))
-	assertTimedOut(t, r, w)
+	assertTimedOut(t, r, w, "anthropic/claude-fixture")
+	// The stream broke before its first byte: a 502, charged in full.
+	u.assertCancelCharged(t, Attempt{Provider: "anthropic", Status: 502, Full: true})
 	if n := r.up.count(hostOpenAI); n != 0 {
 		t.Fatalf("a cancelled stream tried another route (%d calls)", n)
 	}
@@ -99,14 +105,84 @@ func TestCancelledStreamIsTerminalAndCoolsNothing(t *testing.T) {
 	}
 }
 
+// A call cancelled on its second route is charged for both attempts: the
+// one it failed over from and the one the cancel ended (#6615).
+func TestCancelledCallAfterFailoverChargesBothAttempts(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r.up.set(hostAnthropic, serveFixture(529, "application/json", []byte(`{"type":"error","error":{"type":"overloaded_error","message":"x"}}`)))
+	r.up.set(hostOpenAI, func(w http.ResponseWriter, req *http.Request) {
+		cancel()
+		<-req.Context().Done()
+		serveFixture(503, "application/json", []byte(`{"error":{"message":"x","type":"server_error"}}`))(w, req)
+	})
+	u := &usageLog{}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(simpleChat)).WithContext(u.on(ctx))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.router.Handler("m1").ServeHTTP(w, anyAttempt(req))
+	if w.Code != http.StatusGatewayTimeout || !strings.Contains(w.Body.String(), `"code":"timeout"`) {
+		t.Fatalf("guest answer: %d %q", w.Code, w.Body)
+	}
+	// One failover record, then the one denied record of the cancel.
+	if len(r.decisions) != 2 || r.decisions[0].Outcome != Failover || r.decisions[1].Outcome != Denied ||
+		r.decisions[1].Status != http.StatusGatewayTimeout || r.decisions[1].Route != "openai/gpt-fixture" {
+		t.Fatalf("decisions: %+v", r.decisions)
+	}
+	u.assertCancelCharged(t,
+		Attempt{Provider: "anthropic", Status: 529, Full: true},
+		Attempt{Provider: "openai", Status: 503, Full: true})
+}
+
+// usageLog records what the router reports to the meter's WithUsage hook.
+type usageLog struct {
+	mu        sync.Mutex
+	providers []string
+	usages    []Usage
+}
+
+func (l *usageLog) on(ctx context.Context) context.Context {
+	return WithUsage(ctx, func(p string, u Usage) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.providers, l.usages = append(l.providers, p), append(l.usages, u)
+	})
+}
+
+// assertCancelCharged checks that a cancelled call made exactly one report:
+// unserved, with no provider of its own, charging want in order, the
+// cancelled attempt last (ASSUMPTIONS R6: what the call spent is
+// charged; #6615 mutants M1 and M1b).
+func (l *usageLog) assertCancelCharged(t *testing.T, want ...Attempt) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.usages) != 1 {
+		t.Fatalf("want one usage report, got %d: %+v", len(l.usages), l.usages)
+	}
+	u := l.usages[0]
+	if l.providers[0] != "" || !u.Unserved || u.Reported || u.Total() != 0 {
+		t.Fatalf("report: provider %q %+v", l.providers[0], u)
+	}
+	if len(u.Failed) != len(want) {
+		t.Fatalf("charged attempts %+v, want %+v", u.Failed, want)
+	}
+	for i, a := range u.Failed {
+		if a.Provider != want[i].Provider || a.Status != want[i].Status || a.Full != want[i].Full {
+			t.Fatalf("charged attempt %d: %+v, want %+v", i, a, want[i])
+		}
+	}
+}
+
 // assertTimedOut checks the guest's answer and the single audit record of
-// a cancelled call: 504 timeout, one denied decision, no failover.
-func assertTimedOut(t *testing.T, r *rig, w *httptest.ResponseRecorder) {
+// a cancelled call: 504 timeout, one denied decision naming the route the
+// cancel ended, no failover.
+func assertTimedOut(t *testing.T, r *rig, w *httptest.ResponseRecorder, route string) {
 	t.Helper()
 	if w.Code != http.StatusGatewayTimeout || !strings.Contains(w.Body.String(), `"code":"timeout"`) || w.Header().Get("Retry-After") != "" {
 		t.Fatalf("guest answer: %d %q %v", w.Code, w.Body, w.Header())
 	}
-	if len(r.decisions) != 1 || r.decisions[0].Outcome != Denied || r.decisions[0].Status != http.StatusGatewayTimeout {
+	if len(r.decisions) != 1 || r.decisions[0].Outcome != Denied || r.decisions[0].Status != http.StatusGatewayTimeout || r.decisions[0].Route != route {
 		t.Fatalf("decisions: %+v", r.decisions)
 	}
 }
