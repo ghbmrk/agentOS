@@ -3091,7 +3091,8 @@ func (c *unitCheck) unit(name string, paths []string, alone bool, trusted map[st
 	// Every refusal the unit reaches is reported, and reading goes on past
 	// it, so its root programs still reach c.progs for grantsHeld (#5075 R2).
 	var errs []error
-	for _, f := range paths {
+	lastFilter := lastFilterFile(paths, section)
+	for i, f := range paths {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			return err
@@ -3105,7 +3106,7 @@ func (c *unitCheck) unit(name string, paths []string, alone bool, trusted map[st
 		pkgFile = pkgFile || trusted[f]
 		for _, line := range ul {
 			k, v := line.key, line.value
-			if ours == "" && line.section == section && !trusted[f] {
+			if ours == "" && line.section == section && !trusted[f] && !(section == "Service" && i >= lastFilter && bpfDeny(k, v)) {
 				ours = rel + ": " + k + "=" + v
 			}
 			if unitOurs == "" && line.section == "Unit" && !trusted[f] && !orderKeys[k] {
@@ -3439,6 +3440,43 @@ var userCapNames = map[string]bool{"CAP_NET_BIND_SERVICE": true, "CAP_NET_RAW": 
 // managerPaths are the [Service] settings naming a file PID 1 itself
 // reads as root, whatever the unit's User= (#4718 item 5).
 var managerPaths = map[string]bool{"PIDFile": true, "USBFunctionDescriptors": true, "USBFunctionStrings": true}
+
+// bpfDeny reports whether a [Service] line of ours is the image's bpf()
+// denial (IMG-bpf-deny-by-class, #6836: its service.d drop-in), which may
+// sit on a service a package's socket feeds when no later file assigns
+// SystemCallFilter= (lastFilterFile). Read last, systemd 257
+// (config_parse_syscall_filter, seccomp_parse_syscall_filter) puts bpf on
+// the package's allow list with EPERM, adds it to its deny list, or makes a
+// filter denying bpf alone: it only narrows. Read before a package's allow
+// list it would make the filter a deny list and lose that list (L3 on
+// #6896), and any other word or errno could fake a call's success
+// (~mprotect:0, Security on #6896), so the line is exactly this one.
+func bpfDeny(k, v string) bool {
+	return k == "SystemCallFilter" && v == "~bpf:EPERM"
+}
+
+// lastFilterFile is the index of the last of paths that assigns
+// SystemCallFilter= in section, or 0 when none does (or one cannot be
+// read, which the caller reports).
+func lastFilterFile(paths []string, section string) int {
+	last := 0
+	for i, f := range paths {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		ul, err := unitLines(string(b))
+		if err != nil {
+			continue
+		}
+		for _, l := range ul {
+			if l.section == section && l.key == "SystemCallFilter" {
+				last = i
+			}
+		}
+	}
+	return last
+}
 
 // rootSetting holds a setting of ours in a unit whose commands may run as
 // root to rootPathSetting, and what an EnvironmentFile= it names holds to
@@ -4495,6 +4533,18 @@ func TestBuiltUnitsPackageSocketsAndFed(t *testing.T) {
 		"fed fragment of ours":  {"f.service", false, false, true, []file{{etc + "f.service", "[Service]\nUser=agentos-x\nExecStart=/usr/lib/agentos/x\n", true}}, `User=agentos-x: a line of ours on a service`},
 		"fed alone":             {"f@.service", true, false, true, []file{{etc + "f@.service.d/z.conf", "[Service]\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
 		"fed unit lines":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Unit]\nAfter=x.service\n", true}}, ""},
+		"fed bpf denial":        {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed alone bpf denial":  {"f@.service", true, false, true, []file{{lib + "service.d/99-agentos-bpf.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed after pkg allow":   {"f.service", false, false, true, []file{pkgSvc, {lib + "f.service.d/a.conf", "[Service]\nSystemCallFilter=@system-service\n", false}, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}}, ""},
+		"fed before pkg allow":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/a.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\n", true}, {lib + "f.service.d/z.conf", "[Service]\nSystemCallFilter=@system-service\n", false}}, `SystemCallFilter=~bpf:EPERM: a line of ours on a service`},
+		"fed other deny words":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM @mount\n", true}}, `a line of ours on a service`},
+		"fed fake success":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~mprotect:0 setresuid:0 capset:0 landlock_restrict_self:ENOSYS\n", true}}, `a line of ours on a service`},
+		"fed bpf other errno":   {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:0\n", true}}, `a line of ours on a service`},
+		"fed filter reset":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=\n", true}}, `SystemCallFilter=: a line of ours on a service`},
+		"fed allow filter":      {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=bpf\n", true}}, `SystemCallFilter=bpf: a line of ours on a service`},
+		"fed filter then more":  {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\nNice=1\n", true}}, `Nice=1: a line of ours on a service`},
+		"fed errno with filter": {"f.service", false, false, true, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nSystemCallFilter=~bpf:EPERM\nSystemCallErrorNumber=EPERM\n", true}}, `SystemCallErrorNumber=EPERM: a line of ours on a service`},
+		"socket deny filter":    {"s.socket", false, true, false, []file{pkgSock, {etc + "s.socket.d/z.conf", "[Socket]\nSystemCallFilter=~bpf\n", true}}, `SystemCallFilter=~bpf: a line of ours on a package's socket`},
 		"not fed, user drop-in": {"f.service", false, false, false, []file{pkgSvc, {etc + "f.service.d/z.conf", "[Service]\nUser=agentos-x\n", true}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
