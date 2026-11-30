@@ -14,7 +14,8 @@
 // `//line` directive is refused.
 // With -decls it prints instead one JSON array of each file's top-level declarations: file, name
 // (`Recv.Name` for a method, a func's name, the first name a var or const declares, else ""), names
-// (every name it declares, #6282), and the first and last lines of its own text, which tools/mutgate.py's waiver record digests (#5776).
+// (every name it declares, #6282), and the first and last lines of its own text, which tools/mutgate.py's waiver record digests (#5776),
+// its kind, the identifiers it uses and, for an import declaration, what it imports (#6847).
 // With -cases it prints one JSON array of each switch and select (MUT-case-clause-cover, #5822):
 // file, where it starts, whether it is a select, whether a clause of it falls through, and its clauses in source order, each with where its `case` (or
 // `default`) starts, where its colon is, and where its body's region ends (the next clause's start,
@@ -26,11 +27,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -138,6 +142,140 @@ type decl struct {
 	Names []string `json:"names"`
 	Start int      `json:"start"`
 	End   int      `json:"end"`
+	// Kind is func, var, const, type or import; Refs every identifier its text uses (a superset of
+	// the package-level names it calls or reads, #6847); Imports, for an import declaration, each
+	// [name, path] it imports (name "" when the import names none).
+	Kind    string      `json:"kind"`
+	Refs    []string    `json:"refs"`
+	Imports [][2]string `json:"imports,omitempty"`
+}
+
+// declKind is d's keyword: func, var, const, type or import.
+func declKind(d ast.Decl) string {
+	if g, ok := d.(*ast.GenDecl); ok {
+		return g.Tok.String()
+	}
+	return "func"
+}
+
+// declRefs is, for each top-level declaration of files (each [file, decl] pair), the package-level
+// funcs, vars and consts of its own package its text uses, as go/types resolves them (#6847): `name`
+// for a func, var or const, `Recv.Name` for a method of a named type, and `*.Name` for a use it cannot
+// pin to one method (an interface method, or a selector whose operand's type is unresolved, such as a
+// value of a type from a non-standard import, which stdImports leaves unread): any method of that
+// name. An identifier left unresolved is listed as itself. Files of one directory are checked
+// together, grouped by package name; type errors are ignored, as only resolved uses narrow a ref.
+func declRefs(fset *token.FileSet, files []*ast.File) map[ast.Decl][]string {
+	out := map[ast.Decl][]string{}
+	groups := map[string][]*ast.File{}
+	for _, f := range files {
+		groups[f.Name.Name] = append(groups[f.Name.Name], f)
+	}
+	for name, fs := range groups {
+		info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+		conf := types.Config{Importer: stdImports{importer.ForCompiler(fset, "source", nil).(types.ImporterFrom)}, Error: func(error) {}}
+		pkg, _ := conf.Check(name, fset, fs, info)
+		for _, f := range fs {
+			for _, d := range f.Decls {
+				seen, sels := map[string]bool{}, map[*ast.Ident]bool{}
+				ast.Inspect(d, func(n ast.Node) bool {
+					switch n := n.(type) {
+					case *ast.SelectorExpr:
+						if _, ok := info.Uses[n.Sel]; !ok {
+							sels[n.Sel] = true // another package's member, or an unresolved one: not itself
+							if id, isID := n.X.(*ast.Ident); !isID || !isPkgName(info.Uses[id]) {
+								seen["*."+n.Sel.Name] = true
+							}
+						}
+					case *ast.Ident:
+						if r := useName(pkg, info, n); r != "" && !sels[n] {
+							seen[r] = true
+						}
+					}
+					return true
+				})
+				refs := make([]string, 0, len(seen))
+				for r := range seen {
+					refs = append(refs, r)
+				}
+				sort.Strings(refs)
+				out[d] = refs
+			}
+		}
+	}
+	return out
+}
+
+// stdImports reads a standard library import from GOROOT's source (go/types, as `go vet` would) and no
+// other: a use of a name from another import stays unresolved, which declRefs widens.
+type stdImports struct{ src types.ImporterFrom }
+
+func (s stdImports) Import(path string) (*types.Package, error) {
+	if strings.Contains(strings.SplitN(path, "/", 2)[0], ".") {
+		return nil, fmt.Errorf("mutgate_stmts reads only standard library imports (%s)", path)
+	}
+	return s.src.ImportFrom(path, "", 0)
+}
+
+func isPkgName(o types.Object) bool {
+	_, ok := o.(*types.PkgName)
+	return ok
+}
+
+// useName is what an identifier's use names among declRefs' refs, or "".
+func useName(pkg *types.Package, info *types.Info, id *ast.Ident) string {
+	if _, def := info.Defs[id]; def {
+		return ""
+	}
+	o, ok := info.Uses[id]
+	if !ok {
+		if id.Name == "_" {
+			return ""
+		}
+		return id.Name // unresolved: any declaration of that name
+	}
+	if pkg == nil || o.Pkg() != pkg {
+		return ""
+	}
+	switch o := o.(type) {
+	case *types.Var, *types.Const:
+		if o.Parent() == pkg.Scope() {
+			return o.Name()
+		}
+	case *types.Func:
+		sig, _ := o.Type().(*types.Signature)
+		if sig == nil || sig.Recv() == nil {
+			return o.Name()
+		}
+		t := sig.Recv().Type()
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		if nt, ok := t.(*types.Named); ok && !types.IsInterface(nt) {
+			return nt.Origin().Obj().Name() + "." + o.Name()
+		}
+		return "*." + o.Name()
+	}
+	return ""
+}
+
+// declImports is each [name, path] an import declaration imports.
+func declImports(d ast.Decl) [][2]string {
+	g, ok := d.(*ast.GenDecl)
+	if !ok || g.Tok != token.IMPORT {
+		return nil
+	}
+	out := [][2]string{}
+	for _, sp := range g.Specs {
+		is := sp.(*ast.ImportSpec)
+		name := ""
+		if is.Name != nil {
+			name = is.Name.Name
+		}
+		path, _ := strconv.Unquote(is.Path.Value)
+		out = append(out, [2]string{name, path})
+	}
+	return out
 }
 
 func declName(d ast.Decl) string {
@@ -197,6 +335,8 @@ func main() {
 	sites := []site{}
 	decls := []decl{}
 	switches := []cases{}
+	var parsed []*ast.File
+	var owners []ast.Decl
 	fset := token.NewFileSet()
 	args := os.Args[1:]
 	listDecls := len(args) > 0 && args[0] == "-decls"
@@ -225,8 +365,11 @@ func main() {
 		}
 		if listDecls {
 			for _, d := range f.Decls {
-				decls = append(decls, decl{filepath.Base(path), declName(d), declNames(d), pos(d.Pos()).Line, pos(d.End()).Line})
+				decls = append(decls, decl{filepath.Base(path), declName(d), declNames(d), pos(d.Pos()).Line, pos(d.End()).Line,
+					declKind(d), nil, declImports(d)})
+				owners = append(owners, d)
 			}
+			parsed = append(parsed, f)
 			continue
 		}
 		if listCases {
@@ -343,6 +486,10 @@ func main() {
 	}
 	var out any = sites
 	if listDecls {
+		refs := declRefs(fset, parsed)
+		for i := range decls {
+			decls[i].Refs = refs[owners[i]]
+		}
 		out = decls
 	} else if listCases {
 		out = switches

@@ -936,6 +936,11 @@ class Verify(unittest.TestCase):
 # A fixture module pins broker/go.mod's toolchain, whose gofmt mutgate needs (#6442).
 TOOLCHAIN = re.search(r"^toolchain\s+(\S+)$", (ROOT / "broker" / "go.mod").read_text(), re.M)[1]
 GO_MOD = f"module example.invalid/broker\n\ngo 1.22\n\ntoolchain {TOOLCHAIN}\n"
+# The build settings a standard library dep's version names after the toolchain (Security on #6848).
+_ENV = subprocess.run(["go", "env", "GOOS", "GOARCH", "CGO_ENABLED", "GOEXPERIMENT"], capture_output=True, text=True,
+                      cwd=ROOT / "broker").stdout.split("\n")
+PLATFORM = f"{_ENV[0]}/{_ENV[1]} cgo={_ENV[2] or '0'}" + (f" goexperiment={_ENV[3]}" if _ENV[3] else "") if len(_ENV) > 3 else ""
+STDLIB = f"{TOOLCHAIN} {PLATFORM}"
 # hint.go before the PR: one function the tests call.
 BASE_SRC = """package hint
 
@@ -5935,7 +5940,7 @@ class RecordDepsExternal(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         deps = self.entry()["deps"]
         self.assertEqual([x.get("pkg") or x["file"] for x in deps], ["broker/netguard/a.go", "net/url", "net/url"])
-        self.assertEqual(deps[1], {"pkg": "net/url", "name": "Parse", "version": f"{TOOLCHAIN} go=1.22"})
+        self.assertEqual(deps[1], {"pkg": "net/url", "name": "Parse", "version": f"{STDLIB} go=1.22"})
         self.assertEqual(deps[2]["name"], "URL.String")
         r = self.records()
         self.assertEqual((r.returncode, r.stdout.split(" ")[0]), (0, "broker/netguard/a.go:8"), r.stderr)
@@ -5945,12 +5950,12 @@ class RecordDepsExternal(unittest.TestCase):
         mod, rec = (self.broker / "go.mod").read_text(), self.record.read_text()
         self.assertEqual(self.records().returncode, 0)
         for change, why in ((lambda: (self.broker / "go.mod").write_text(mod.replace("go 1.22", "go 1.23")),
-                             f"Parse in net/url, which is at {TOOLCHAIN} go=1.23 now, not {TOOLCHAIN} go=1.22"),
+                             f"Parse in net/url, which is at {STDLIB} go=1.23 now, not {STDLIB} go=1.22"),
                             (lambda: (self.broker / "go.mod").write_text(mod + "\ngodebug urlstrictcolons=0\n"),
-                             f"Parse in net/url, which is at {TOOLCHAIN} go=1.22 godebug=urlstrictcolons=0 now"),
+                             f"Parse in net/url, which is at {STDLIB} go=1.22 godebug=urlstrictcolons=0 now"),
                             # A record read against an older toolchain is the same bump, seen from the other side.
-                            (lambda: self.record.write_text(rec.replace(f'"{TOOLCHAIN} go=1.22"', '"go1.20.1 go=1.22"')),
-                             f"Parse in net/url, which is at {TOOLCHAIN} go=1.22 now, not go1.20.1 go=1.22")):
+                            (lambda: self.record.write_text(rec.replace(f'"{STDLIB} go=1.22"', f'"go1.20.1 {PLATFORM} go=1.22"')),
+                             f"Parse in net/url, which is at {STDLIB} go=1.22 now, not go1.20.1 {PLATFORM} go=1.22")):
             with self.subTest(why):
                 (self.broker / "go.mod").write_text(mod)
                 self.record.write_text(rec)
@@ -6044,6 +6049,18 @@ class RecordDepsExternal(unittest.TestCase):
         self.vendor("v1.0.0", table="b\n")
         self.assertEqual(self.records().returncode, 0)
 
+    def test_a_hand_written_external_dep_naming_no_declaration_fails_the_gate(self):
+        # Security on #6848 (release 1): waive refuses such a dep, and a record written by hand with the right version
+        # still names nothing, so the gate refuses it too (killing a deleted "declared once" check in stale_deps).
+        self.vendor("v1.0.0", self.EXT + "\nfunc init() {}\n\nfunc init() {}\n")
+        self.assertEqual(self.waive("net/url:Parse", "example.invalid/ext/p:Hash").returncode, 0)
+        e = self.entry()
+        for pkg, name, n in (("net/url", "NoSuch", 0), ("example.invalid/ext/p", "init", 2)):
+            with self.subTest(name):
+                deps = [{**x, "name": name} if x["pkg"] == pkg else x for x in e["deps"]]
+                self.record.write_text(json.dumps({**e, "deps": deps}) + "\n")
+                self.stale(f"{name} in {pkg}, which declares {name} {n} times now, not once")
+
     def test_a_record_s_external_deps_are_checked_for_shape(self):
         good = {"file": "a.go", "mutant": "STATEMENT_DELETION", "func": "b", "decl": "0" * 64, "stmt": ["b()"], "at": 0,
                 "after": "", "occurrence": [1, 1], "reason": "b does nothing", "accepted": "#6846"}
@@ -6062,6 +6079,139 @@ class RecordDepsExternal(unittest.TestCase):
         found, problems = mutgate.resolve_record("k", [{**good, "deps": [ext]}], keys)
         self.assertEqual(found, {})
         self.assertIn("rests on ToASCII in golang.org/x/net/idna, which is not resolved", problems[0])
+
+
+class RecordDepsClosure(unittest.TestCase):
+    """MUT-dep-closure (#6847, L3 on #6352): a repository dep's proof rests on the funcs, vars and consts the dep uses,
+    transitively, in its own directory; an entry names them, and an edit to one re-opens it."""
+    # REQ: MUT-dep-closure
+
+    SRC = RecordDeps.SRC
+    LIB = ("package netguard\n\nimport \"net/url\"\n\nfunc canonAddr(s string) int {\n\treturn alabel(len(s))\n}\n\n"
+           "func alabel(n int) int {\n\treturn n + offset\n}\n\nvar offset = hostName.N\n\n"
+           "var hostName = T{N: limit}\n\nconst limit = 3\n\ntype T struct{ N int }\n\n"
+           "func (T) unrelated() int {\n\treturn 9\n}\n\nfunc far() int {\n\treturn 9\n}\n\nvar _ = url.Parse\n")
+    records, entry = RecordDeps.records, RecordDeps.entry
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.run_ = Record().repo(self.d, self.SRC, self.SRC)
+        self.pkg = pathlib.Path(self.d) / "broker" / "netguard"
+        self.lib = self.pkg / "lib.go"
+        self.lib.write_text(self.LIB)
+        self.record = self.pkg / mutgate.RECORD
+
+    def git(self, *a):
+        return subprocess.run(["git", "-C", self.d, *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def waive(self, *deps, reason="the two branches return the same value, as canonAddr maps every x to 3"):
+        (pathlib.Path(self.d) / "w.txt").write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {reason}\n")
+        return self.run_("waive", str(pathlib.Path(self.d) / "w.txt"), "--accepted", "#6847",
+                         *(a for dep in deps for a in ("--dep", dep)))
+
+    def test_waive_names_every_func_var_and_const_the_dep_uses_and_nothing_else(self):
+        r = self.waive("broker/netguard/lib.go:canonAddr")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([x["func"] for x in self.entry()["deps"]], ["canonAddr", "alabel", "offset", "hostName", "limit"])
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_an_edit_to_a_callee_or_a_var_in_the_closure_reopens_the_entry_and_an_unrelated_one_does_not(self):
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        for old, new, why in (("return n + offset", "return n - offset", "has changed alabel"),
+                              ("var hostName = T{N: limit}", "var hostName = T{N: 4}", "has changed hostName"),
+                              ("const limit = 3", "const limit = 4", "has changed limit")):
+            with self.subTest(why):
+                self.lib.write_text(self.LIB)
+                self.assertEqual(self.records().returncode, 0)
+                self.lib.write_text(self.LIB.replace(old, new))
+                r = self.records()
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("rests on alabel in broker/netguard/lib.go, which " if why.endswith("alabel") else why, r.stderr)
+                self.assertIn(why, r.stderr)
+        for old, new in (("return 9\n}\n\nfunc far", "return 8\n}\n\nfunc far"), ("func far() int {\n\treturn 9",
+                         "func far() int {\n\treturn 7"), ("type T struct{ N int }", "type T struct{ N, M int }")):
+            with self.subTest(new):
+                self.lib.write_text(self.LIB.replace(old, new))
+                r = self.records()
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_new_entry_that_omits_a_closure_member_is_refused(self):
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        base = self.git("rev-parse", "HEAD")
+        e = self.entry()
+        for drop in ("alabel", "hostName"):
+            with self.subTest(drop):
+                self.record.write_text(json.dumps({**e, "deps": [x for x in e["deps"] if x["func"] != drop]}) + "\n")
+                r = self.run_("records", "netguard", "--git", base)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"rests on canonAddr in broker/netguard/lib.go, which uses {drop} in broker/netguard/lib.go, "
+                              "and no dep names it", r.stderr)
+                self.assertIn("`mutgate.py waive --dep broker/netguard/lib.go:canonAddr`", r.stderr)
+        self.record.write_text(json.dumps(e) + "\n")
+        r = self.run_("records", "netguard", "--git", base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_an_entry_written_before_the_rule_reopens_when_an_omitted_member_changes(self):
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        e = self.entry()
+        self.record.write_text(json.dumps({**e, "deps": e["deps"][:1]}) + "\n")  # as #6282's waive wrote it
+        base = self.commit()
+        r = self.run_("records", "netguard", "--git", base)
+        self.assertEqual(r.returncode, 0, r.stderr)  # unchanged since the base: reads as before
+        self.lib.write_text(self.LIB.replace("const limit = 3", "const limit = 4"))
+        r = self.run_("records", "netguard", "--git", base)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("which uses limit in broker/netguard/lib.go, changed since the base", r.stderr)
+        self.assertNotIn("uses alabel", r.stderr)
+        # Without a base (premerge's whole-tree run), it reads as before.
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_mutant_that_digests_only_the_named_declaration_misses_a_callee_edit(self):
+        tool = pathlib.Path(self.d) / "tools" / "mutgate.py"
+        src = tool.read_text()
+        mutant = src.replace("            for j in index.get(r, ()):\n", "            for j in ():\n")
+        self.assertNotEqual(mutant, src)
+        tool.write_text(mutant)
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        self.assertEqual(len(self.entry()["deps"]), 1)
+        self.lib.write_text(self.LIB.replace("return n + offset", "return n - offset"))
+        self.assertEqual(self.records().returncode, 0)  # the mutant passes the edit
+        tool.write_text(src)
+        self.lib.write_text(self.LIB)
+        self.record.unlink()
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        self.lib.write_text(self.LIB.replace("return n + offset", "return n - offset"))
+        self.assertEqual(self.records().returncode, 1)  # the tool does not
+
+    def test_a_cited_standard_library_name_needs_its_dep(self):
+        (pathlib.Path(self.d) / "broker" / "go.mod").write_text(GO_MOD)
+        (self.pkg / "a.go").write_text(self.SRC.replace("package netguard\n", "package netguard\n\nimport \"net/url\"\n\nvar _ = url.Parse\n"))
+        reason = "the two branches return the same value, as `url.Parse` refuses x first"
+        r = self.waive(reason=reason)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cites url.Parse, from net/url, with no dep naming it", r.stderr)
+        self.assertIn("`mutgate.py waive --dep net/url:Parse`", r.stderr)
+        self.assertFalse(self.record.exists())
+        r = self.waive("net/url:Parse", reason=reason)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # Prose, an unexported member and a name the file does not import are no citation.
+        for reason in ("as url parsing refuses x first", "as url.parse refuses x", "as `path.Clean` does nothing here"):
+            with self.subTest(reason):
+                self.record.unlink()
+                r = self.waive(reason=reason)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_import_names(self):
+        rows = [{"imports": [["", "net/url"], ["", "gopkg.in/yaml.v3"], ["", "github.com/x/go-thing"], ["", "a/b/v2"],
+                             ["u2", "net/url"], [".", "strings"], ["_", "embed"]]}]
+        self.assertEqual(mutgate.import_names(rows), {"url": "net/url", "yaml": "gopkg.in/yaml.v3", "thing": "github.com/x/go-thing",
+                                                      "b": "a/b/v2", "u2": "net/url"})
 
 
 class MutantScope(unittest.TestCase):
