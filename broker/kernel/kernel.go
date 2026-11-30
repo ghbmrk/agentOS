@@ -521,13 +521,31 @@ func (k *Kernel) funding(now Reading, plan string) (*PlanState, *key.Verified, *
 
 // citedLive refuses once the key the plan cites is paused, revoked or expired,
 // or a stop is in force, whatever extension now funds the plan: an owner who
-// pauses a key stops its plan's spend (KEY-6).
+// pauses a key stops its plan's spend (KEY-6). It refuses too while that key
+// is grown for the plan (State.spendGrown).
 func (k *Kernel) citedLive(now Reading, ps *PlanState) *key.Refusal {
 	cited, r := k.owned(now, ps.Plan.Key)
 	if r != nil {
 		return r
 	}
-	return cited.Live(k.s.context(now, k.s.Ledger()))
+	if r := cited.Live(k.s.context(now, k.s.Ledger())); r != nil {
+		return r
+	}
+	return k.s.spendGrown(ps, cited)
+}
+
+// spendGrown refuses a metered call of active plan ps under v while v's root
+// or first link waits for its narrowing, or one's narrowing drops the verb of
+// a step ps has yet to take (KEY-9): the call serves those steps, so spend
+// follows the rule that would admit them now. A narrowing that keeps no verb
+// stops all spend, since an active plan has a step to take.
+func (s *State) spendGrown(ps *PlanState, v *key.Verified) *key.Refusal {
+	for i := ps.Next; i < len(ps.Plan.Steps); i++ {
+		if r := s.grown(v, ps.Plan.Steps[i].Verb); r != nil {
+			return r
+		}
+	}
+	return nil
 }
 
 // Admitted is a metered call's admission: the worst case it may spend,
@@ -555,6 +573,9 @@ func (k *Kernel) AdmitSpend(at int64, plan string, amount int64) (Admitted, *key
 		return Admitted{}, r
 	}
 	if r := k.citedLive(now, ps); r != nil {
+		return Admitted{}, r
+	}
+	if r := k.s.spendGrown(ps, v); r != nil { // an extension's own growth
 		return Admitted{}, r
 	}
 	if h, held := k.s.SpendHeld[plan]; held {
@@ -654,6 +675,9 @@ func (k *Kernel) Extend(at int64, ext key.Key, plan string) error {
 	}
 	v, r := k.owned(now, ext)
 	if r != nil {
+		return r
+	}
+	if r := k.s.spendGrown(k.s.Plans[plan], v); r != nil {
 		return r
 	}
 	if v.Root() == h.Root || slices.Contains(v.IDs, h.Funding) {
