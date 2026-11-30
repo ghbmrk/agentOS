@@ -30,7 +30,7 @@ var openAITypes = map[string]bool{
 // openAICodes are the error codes that describe the guest's own request,
 // which its client branches on (it compacts on context_length_exceeded);
 // any other code, such as insufficient_quota, is dropped.
-var openAICodes = map[string]bool{"context_length_exceeded": true, "rate_limit_exceeded": true}
+var openAICodes = map[string]bool{overflowCode: true, "rate_limit_exceeded": true}
 
 // Error keeps the status, a type and a code from fixed sets, and replaces
 // the provider's message (R7). A body that is not an error object gets the

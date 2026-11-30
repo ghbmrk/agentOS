@@ -139,9 +139,19 @@ func statusType(status int) string {
 // provider's status, a mapped type and a code from a fixed vocabulary, but
 // never the provider's wording, which can describe the owner's account
 // (quota, billing, key). That wording goes to the owner (providerReason).
+// A context overflow also names its code in the message, since some guest
+// clients decide to compact by matching the message alone.
 func providerError(status int, typ, code string) []byte {
-	return apiError(fmt.Sprintf("provider error (HTTP %d)", status), typ, code)
+	msg := fmt.Sprintf("provider error (HTTP %d)", status)
+	if code == overflowCode {
+		msg += ": " + overflowCode
+	}
+	return apiError(msg, typ, code)
 }
+
+// overflowCode is the OpenAI code for a request over the model's context,
+// which guests branch on to compact (both providers map to it).
+const overflowCode = "context_length_exceeded"
 
 // Route is one way to serve a class: a provider and its model.
 type Route = routerule.Route

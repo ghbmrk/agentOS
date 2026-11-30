@@ -391,6 +391,11 @@ func (anthropic) Error(status int, body []byte) []byte {
 	if typ == "" {
 		typ, code = "server_error", ""
 	}
+	// A context overflow keeps its signal as the fixed overflow code, so
+	// the guest can still compact without seeing the wording (R7).
+	if e.Error.Type == "invalid_request_error" && strings.HasPrefix(e.Error.Message, "prompt is too long") {
+		code = overflowCode
+	}
 	return providerError(status, typ, code)
 }
 

@@ -120,6 +120,43 @@ func TestOpenAIRequestCodeSurvives(t *testing.T) {
 	}
 }
 
+// L3 and Potency on #6956: a context overflow from either provider keeps a
+// signal the guest's client matches to compact (code and message), with no
+// provider wording.
+func TestContextOverflowKeepsSignal(t *testing.T) {
+	want := "provider error (HTTP 400): context_length_exceeded"
+	cases := []struct {
+		p    Provider
+		body string
+	}{
+		{Anthropic(), `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`},
+		{OpenAI(), oaContextLong},
+	}
+	for _, c := range cases {
+		out := c.p.Error(400, []byte(c.body))
+		e := readGuestErr(t, out)
+		if e.Error.Type != "invalid_request_error" || e.Error.Code != "context_length_exceeded" || e.Error.Message != want ||
+			strings.Contains(string(out), "210000") || strings.Contains(string(out), "secret") {
+			t.Fatalf("%s: %s", c.p.Name(), out)
+		}
+	}
+	// Only the overflow wording on an invalid request maps to it.
+	for _, b := range []string{
+		`{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low. prompt is too long"}}`,
+		`{"type":"error","error":{"type":"api_error","message":"prompt is too long"}}`,
+	} {
+		if out := Anthropic().Error(400, []byte(b)); strings.Contains(string(out), "context_length") {
+			t.Fatalf("%s: %s", b, out)
+		}
+	}
+	// Through the router, on the direct path.
+	r := newRig(t, rigOpts{rule: Rule{"default": {{Provider: "anthropic", Model: "claude-fixture"}}}})
+	r.up.set(hostAnthropic, serveFixture(400, "application/json", []byte(cases[0].body)))
+	if w := r.do(t, "m1", nonStream); w.Code != 400 || !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "210000") {
+		t.Fatalf("guest saw %d %s", w.Code, w.Body)
+	}
+}
+
 // openAI.Error keeps only types and codes from fixed sets.
 func TestOpenAIErrorVocabulary(t *testing.T) {
 	cases := []struct {
