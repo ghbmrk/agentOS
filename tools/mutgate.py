@@ -2310,10 +2310,13 @@ def reaching_tests(files, changed, state=None):
 # any other call, what it is given). A package func or method (by name) the flow runs, and what that runs,
 # writes as its statements do; a type's methods run where a value of it goes to code outside the package;
 # a func var runs whatever any declaration puts there. A func value writes through what it was made from
-# (a method value's receiver), so calling one held in a local, a param, a package var or its field or
-# element writes what any assignment there points into; a func literal held in a local joins the flow that
-# calls or passes it on; a func literal's result where it is made, or a callee an expression gives
-# ((<-ch)(x)), is not read. An exit the flow guards (return, break, continue,
+# (a method value's receiver) and runs the funcs named where it, or anything it may point into, was
+# assigned: called from a local, a param or a package var (or its field or element), or a package func
+# var passed on. A func literal held in a local joins the flow that calls or passes it on. Not read: a
+# func through a pointer ((*p)(x), g := *p, a local whose address is taken), one an expression or call
+# gives ((<-ch)(x), f()(x)), a func literal's result where it is made. A declaration the flow runs or
+# calls whose own statements are not read writes, and returns, every var it reaches through any param.
+# An exit the flow guards (return, break, continue,
 # goto, a Skip, os.Exit, runtime.Goexit, a recovered panic) out of a block outside the flow puts the whole
 # declaration in it; one failing the test (Fatal, FailNow, panic) changes nothing in a run that passes. A
 # reading declaration with results makes each declaration naming it a reader, from the statements naming it.
@@ -2350,6 +2353,8 @@ KEYWORDS = set("break case chan const continue default defer else fallthrough fo
 # A line ending so ends its statement (the Go spec's semicolon rule): a name, a literal, ), ], }, ++ or --.
 ENDS = re.compile(r'''(?:[\w"'`)\]}]|\+\+|--)[ \t]*$''')
 FUNC_WORD = re.compile(r"\bfunc\b")
+EVERY_PARAM = frozenset(range(64)) | {"recv"}  # a callee not read writes through (returns) any param
+T_RUNS = {"Run", "Cleanup"}  # testing methods that run the func they are given
 RUNS_GIVEN = re.compile(r"Func$|^Map$")  # read-only std calls that run a func they are given
 
 
@@ -2482,7 +2487,7 @@ class _Flow:
             s, braced = i, False
             while i < j and not (b[i] == "\n" and ENDS.search(b, b.rfind("\n", s, i) + 1, i)) and not (
                     b[i] == ";" and (braced or not self._header(s, i))):  # Go's semicolon rule; a header's own ; aside
-                braced |= b[i] == "{"
+                braced = (braced or b[i] == "{") and not re.match(r"else\b", b[i:i + 5])
                 i = self.pairs[i] + 1 if b[i] in "([{" else i + 1
             self._one(s, i, blk)
 
@@ -2670,7 +2675,46 @@ def read_state(decls, files, hit, lines, edges, by_name):
     def setters(name):
         """The declarations that may write package var name: each naming it whose statements write it."""
         return [j for j, c in enumerate(decls) if name in c[4] and c[1] in ("func", "method", "var")
-                and name in sinks(flow(j), range(len(flow(j).stmts)), False)[0]]
+                and name in writes(j)]
+
+    unsure, reaches = set(), {}
+
+    def reached(j):
+        """Every package var declaration j reaches (the rule before #6902), by name."""
+        if j not in reaches:
+            seen, todo = {j}, [j]
+            while todo:
+                for x in edges[todo.pop()] - seen:
+                    seen.add(x)
+                    todo.append(x)
+            reaches[j] = frozenset(n for x in seen if decls[x][1] == "var" for n in decls[x][2] if n in pvars)
+        return reaches[j]
+
+    def writes(j):
+        """The package vars declaration j may write, run whole: every var it reaches where it is not read."""
+        try:
+            return sinks(flow(j), range(len(flow(j).stmts)), False)[0]
+        except _Unsure:
+            unsure.add(j)
+            return reached(j)
+
+    def fruns(f, x, org):
+        """The package funcs and methods a func value in binding x may run: named where it or anything it
+        may point into was assigned."""
+        return set().union(f.rhs.get(x, set()), *(f.rhs.get(y, set()) for y in org.get(x, ()) if isinstance(y, tuple)))
+
+    def held(f, x):
+        """_Unsure unless binding x's func value is read: none comes through a pointer (`*p`, `<-ch`)
+        and x's address is never taken (a write through it would not be one to x)."""
+        for n in range(len(f.stmts)):
+            for s, e in f.stmts[n][3]:
+                if any(f.bind(m[1], f.scope[n]) == x for m in re.finditer(r"(?<![\w)\]&\s])\s*&\s*(\w+)", f.bare[s:e])):
+                    raise _Unsure
+                for targets, rhs, _ in f.assigns(s, e):
+                    for ts, te in targets:
+                        r = WORD.search(f.bare, ts, te)
+                        if rhs and r and f.bind(r[0], f.scope[n]) == x and f.bare[rhs[0]:rhs[1]].lstrip()[:1] in "*<":
+                            raise _Unsure
 
     def stored(name):
         """The package vars a value put in package var name (or in its fields or elements) may point into,
@@ -2694,6 +2738,8 @@ def read_state(decls, files, hit, lines, edges, by_name):
                                         out.add(x)
         return out
 
+    fvars = {n for n in pvars if any(FUNC_WORD.search("\n".join(_uncommented(files[decls[i][0]]).split("\n")[decls[i][6] - 1:decls[i][7]]))
+                                    for i in by_name[n] if decls[i][1] == "var")}
     sealed = {}
     for d in decls:
         if d[1] == "var":
@@ -2744,14 +2790,9 @@ def read_state(decls, files, hit, lines, edges, by_name):
             inner = re.fullmatch(r"\(\s*\*?\s*(\w+)(\s*\.\s*\w+)?\s*\)", callee)
             if not callee.startswith("("):
                 return ("unknown",)
-            x = inner and f.bind(inner[1], k)
-            if not inner or inner[2] and (x or inner[1] not in f.imp):
-                raise _Unsure
-            if inner[2]:
-                return ("conv",)  # (*pkg.T)(p)
-            if x:
-                return ("local", x)  # (*h)(x): the func h points at
-            return ("var", inner[1]) if inner[1] in pvars else ("func", inner[1]) if inner[1] in funcs else ("conv",)
+            if not inner or f.bind(inner[1], k) or inner[1] in pvars or inner[2] and inner[1] not in f.imp:
+                raise _Unsure  # (*h)(x), (<-ch)(x): a func value through a pointer or an expression
+            return ("func", inner[1]) if inner[1] in funcs and not inner[2] else ("conv",)  # (*T)(p), (*pkg.T)(p)
         if chain and len(chain) == 1:
             if at:
                 return ("local", at)
@@ -2777,9 +2818,11 @@ def read_state(decls, files, hit, lines, edges, by_name):
                 return ("ro", f.imp[w])
             return ("unknown",)
         if chain and len(chain) == 2 and at in f.tp:
-            return ("t", chain[1]) if chain[1] in T_METHODS and not passes else ("unknown",)
+            return ("t", chain[1]) if chain[1] in T_METHODS - T_RUNS and not passes else ("unknown",)
         if b[p - 1] in ")]":  # a func a call returned or an element held: as the callee's root
-            return ("local", at) if at else ("var", w) if w in pvars else ("unknown",)
+            if not (at or w in pvars):
+                raise _Unsure  # f()(x): a func value a call returns
+            return ("local", at) if at else ("var", w)
         dot = q + callee.rindex(".")
         return ("method", callee[dot - q + 1:], (q, dot))
 
@@ -2886,7 +2929,12 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         wparams.add(f.pos[x[1]])
                 elif x in pvars:
                     written.add(x)
+                    if x in fvars and x not in seen:  # a func var passed on may be called: what it holds
+                        seen.add(x)
+                        runs.add(x)
+                        through(stored(x))
 
+        seen = set()
         for n in region:
             k = f.scope[n]
             for s, e in f.parts(n):
@@ -2920,9 +2968,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         if got[1] not in meths:  # a func in a field: one its receiver's assignments put there
                             root = (WORD.match(b, q) or [""])[0]
                             x = f.bind(root, k)
-                            runs.update(f.rhs.get(x, set()) if x else {root} & pvars)
-                            if not x and root in pvars:
-                                through(stored(root))
+                            runs.update(fruns(f, x, org) if x else {root} & pvars)
                         through(every)  # a method of a type outside the package may write what it is given
                     elif got[0] == "local":
                         # A func value: it may write through what it was made from, and what it is given.
@@ -2930,7 +2976,8 @@ def read_state(decls, files, hit, lines, edges, by_name):
                             if reader:
                                 raise _Unsure  # a func the reader is given
                             wparams.add(f.pos[got[1][1]])
-                        runs.update(f.rhs.get(got[1], set()))
+                        held(f, got[1])
+                        runs.update(fruns(f, got[1], org))
                         through(org.get(got[1], set()))
                         through(every)
                     elif got[0] == "var":
@@ -2939,11 +2986,12 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         through(every)
                     elif got[0] == "unknown":
                         through(every)
-                    if got[0] in ("unknown", "var", "local") or (got[0] == "method" and got[1] not in meths):
+                    if got[0] in ("unknown", "var", "local") or (got[0] == "method" and got[1] not in meths) or (
+                            got[0] in ("func", "method") and unsure & set(callees(got[1]) + meths.get(got[1], []))):
                         # code outside the package may call any method of what it is given
                         runs.update(y for a, z in spans for w in f.words(a, z) if (x := f.bind(w, k))
-                                    for y in f.rhs.get(x, ()))
-                        runs.update(w for a, z in spans for w in f.words(a, z) & (types | pvars) if not f.bind(w, k))
+                                    for y in fruns(f, x, org))
+                        runs.update(w for a, z in spans for w in f.words(a, z) & types if not f.bind(w, k))
                         runs.update(w for a, z in spans for w in f.words(a, z, True) & runnable)  # reflect's MethodByName
                     if got[0] == "panic" or (got[0] == "ro" and got[1] == "fmt") or (
                             got[0] == "t" and got[1] in T_REPORTS):
@@ -2972,10 +3020,14 @@ def read_state(decls, files, hit, lines, edges, by_name):
             changed = False
             for j in list(summ):
                 done.add(j)
-                f = flow(j)
-                wp = sinks(f, range(len(f.stmts)), False)[1]
-                rv, rp = returns(f)
-                new = (frozenset(wp), frozenset(rv), frozenset(rp))
+                try:
+                    f = flow(j)
+                    wp = sinks(f, range(len(f.stmts)), False)[1]
+                    rv, rp = returns(f)
+                    new = (frozenset(wp), frozenset(rv), frozenset(rp))
+                except _Unsure:  # a callee not read: it may write through, and return, anything
+                    unsure.add(j)
+                    new = (EVERY_PARAM, reached(j), EVERY_PARAM)
                 if new != summ[j]:
                     summ[j], changed = new, True
 
@@ -3068,7 +3120,11 @@ def read_state(decls, files, hit, lines, edges, by_name):
             if j in seen:
                 continue
             seen.add(j)
-            w, _, ran, _ = sinks(flow(j), range(len(flow(j).stmts)), False)
+            try:
+                w, _, ran, _ = sinks(flow(j), range(len(flow(j).stmts)), False)
+            except _Unsure:
+                unsure.add(j)
+                w, ran = reached(j), set()
             state |= w
             todo += named(ran)
         fix()

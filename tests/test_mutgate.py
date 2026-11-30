@@ -4843,7 +4843,8 @@ class ReadState(unittest.TestCase):
               'var fns = map[string]func(string) (int, error){}\n\nfunc setFns() { fns["a"] = sb.WriteString }\n\n'
               'func mapper(r rune) rune { table["k"] = "x"; return r }\n\n'
               'func pick(f func(), m map[string]string) map[string]string { f(); return m }\n\n'
-              'var mh = func(r rune) rune { table["k"] = "x"; return r }\n')
+              'var mh = func(r rune) rune { table["k"] = "x"; return r }\n\n'
+              'func relay(s string) { apply(hk, s) }\n\nvar clean = func() { seen = "x" }\n')
         use = ('package r\n\nimport "testing"\n\n'
                'func TestUse(t *testing.T) { _, _, _, _, _ = table, cache, registry, seen, &sb }\n')
         for name, more in (
@@ -4853,7 +4854,10 @@ class ReadState(unittest.TestCase):
                 ("a method value a literal returns", 'g := func() func(string) { return registry.add }()\n\tg(string(b))'),
                 ("a method value passed", 'apply(registry.add, string(b))'),
                 ("a method value in a func var", 'hk = registry.add\n\thk(string(b))'),
-                ("a method value through a pointer", 'f := registry.add\n\th := &f\n\t(*h)(string(b))'),
+                ("a func copied", 'f := remember\n\tg := f\n\tg(string(b))'),
+                ("a func var passed on", 'hk = registry.add\n\tapply(hk, string(b))'),
+                ("a func var a callee passes on", 'hk = registry.add\n\trelay(string(b))'),
+                ("a func var a cleanup runs", 'if strings.Contains(string(b), "x") {\n\t\tt.Cleanup(clean)\n\t}'),
                 ("a func in a map literal", 'm := map[string]func(string){"a": remember}\n\tm["a"](string(b))'),
                 ("a func in a slice literal", 'fs := []func(string){remember}\n\tfs[0](string(b))'),
                 ("a method value in a slice literal", 'fs := []func(string){remember, registry.add}\n\tfs[1](string(b))'),
@@ -4873,11 +4877,27 @@ class ReadState(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t' + more,
                                             {"r/fv.go": fv, "r/use_test.go": use}), ["TestRead", "TestUse"])
-        for text in ('m := map[string]func(string){"a": remember}', 'fs := []func(string){remember}'):
-            with self.subTest(text):  # a composite literal of a func type holds values, not statements
+        for text in ('m := map[string]func(string){"a": remember}', 'fs := []func(string){remember}',
+                     'if a := 1; a > 0 {\n\t} else if c := 2; c > 0 {\n\t}'):
+            with self.subTest(text):  # a composite literal of a func type holds values; an else-if header its ;
                 text = "func f() {\n\t" + text + "\n}\n"
                 f = mutgate._Flow(text, text)
-                self.assertEqual((f.lits, [x[1] for x in f.stmts]), ([], ["simple"]))
+                self.assertEqual((f.lits, [x[1] for x in f.stmts]), ([], ["if" if "else if" in text else "simple"]))
+
+    def test_a_callee_not_read_follows_every_var_it_reaches(self):
+        # REQ: MUT-read-state-scope
+        # A declaration the flow runs whose own statements are not read ((<-ch)(s)) writes every var it
+        # reaches, through any param, as before #6902; the reader's other reads stay read (TestCache out).
+        messy = ('package r\n\nfunc messy(s string) {\n\tch := make(chan func(string), 1)\n\tch <- remember\n\t(<-ch)(s)\n}\n\n'
+                 'func blind(s string, cb func(string)) {\n\tch := make(chan func(string), 1)\n\tch <- cb\n\t(<-ch)(s)\n}\n\n'
+                 'var hk2 func(string)\n\nfunc setH(ch chan func(string)) {\n\thk2 = remember\n\t(<-ch)("x")\n}\n')
+        tests = {"r/use_test.go": 'package r\n\nimport "testing"\n\nfunc TestUse(t *testing.T) { _ = table }\n',
+                 "r/cache_test.go": 'package r\n\nimport "testing"\n\nfunc TestCache(t *testing.T) { _ = cache }\n'}
+        for name, more in (("run", 'messy(string(b))'), ("given a func", 'f := remember\n\tblind(string(b), f)'),
+                           ("setting a func var called", 'hk2(string(b))')):
+            with self.subTest(name):
+                self.assertEqual(self.state('_ = len(cache)\n\tb, _ := os.ReadFile("cases.txt")\n\t' + more,
+                                            {"r/messy.go": messy, **tests}), ["TestRead", "TestUse"])
 
     def test_a_reader_returning_the_value_makes_its_callers_readers(self):
         # REQ: MUT-read-state-scope
@@ -4905,6 +4925,18 @@ class ReadState(unittest.TestCase):
                 ("a call of a func a channel gives",
                  '\n\nfunc fill(ch chan func(string)) {\n\tb, _ := os.ReadFile("cases.txt")\n\t(<-ch)(string(b))\n\t_ = lookup\n}\n',
                  'fill(nil)'),
+                ("a call through a pointer to a func",
+                 '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tf := remember\n\tp := &f\n\t(*p)(string(b))\n\t_ = lookup\n}\n',
+                 'fill()'),
+                ("a func a pointer gives",
+                 '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tf := remember\n\tp := &f\n\tg := *p\n\tg(string(b))\n'
+                 '\t_ = lookup\n}\n', 'fill()'),
+                ("a call of a func a call returns",
+                 '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tlater()(string(b))\n\t_ = lookup\n}\n\n'
+                 'func later() func(string) { return remember }\n', 'fill()'),
+                ("a call of a func whose address is taken",
+                 '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tf := func(string) {}\n\tp := &f\n\t*p = remember\n'
+                 '\tf(string(b))\n\t_ = lookup\n}\n', 'fill()'),
                 ("a func literal's result used where it is made",
                  '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tm := func() map[string]string { return nil }()\n'
                  '\tm["k"] = string(b)\n\t_ = lookup\n}\n', 'fill()')):
