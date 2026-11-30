@@ -1148,6 +1148,7 @@ class HealthTest(unittest.TestCase):
         ev = self.root / "sys/firmware/efi/efivars"
         ev.mkdir(parents=True)
         (ev / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c").write_bytes(b"\x06\x00\x00\x00\x01")
+        write(self.root, "sys/kernel/security/lockdown", "none [integrity] confidentiality\n")
 
     def nft(self, last):
         # The loaded input chain, as "nft list chain" prints it, ending in LAST.
@@ -1174,7 +1175,33 @@ class HealthTest(unittest.TestCase):
         self.assertIn("secure_boot=on", r.stdout)
         self.assertIn("inbound=drop", r.stdout)
         self.assertIn("swap=off dumps=off", r.stdout)
-        self.assertIn("forward=off", r.stdout)
+        self.assertIn("forward=off lockdown=integrity", r.stdout)
+
+    # REQ: HW-5a
+    def test_a_kernel_not_locked_down_to_integrity_fails(self):
+        # IMG-core-lockdown-integrity (#6919): [none] is a boot whose entry lost lockdown=integrity with
+        # Secure Boot off; confidentiality is not used; an unreadable file (no securityfs, no lockdown
+        # LSM) fails too. Secure Boot on or off does not change the verdict.
+        f = self.root / "sys/kernel/security/lockdown"
+        for text, why in (("[none] integrity confidentiality\n", "([none] integrity confidentiality)"),
+                          ("none integrity [confidentiality]\n", "(none integrity [confidentiality])"),
+                          ("integrity\n", "(integrity)"), ("", "(unreadable)"), (None, "(unreadable)")):
+            with self.subTest(text=text):
+                if text is None:
+                    f.unlink()
+                else:
+                    f.write_text(text)
+                r = self.run_health()
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("agentos-health: FAIL kernel lockdown is not integrity " + why, r.stdout)
+                self.assertNotIn("PASS", r.stdout)
+        f.write_text("none [integrity] confidentiality\n")
+        (self.root / "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c").write_bytes(
+            b"\x06\x00\x00\x00\x00")
+        r = self.run_health()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("secure_boot=off", r.stdout)
+        self.assertIn("lockdown=integrity", r.stdout)
 
     # REQ: HW-8
     def test_the_drive_must_be_found_among_the_disks(self):
@@ -3118,6 +3145,8 @@ class NoDumpTest(unittest.TestCase):
         self.assertIn("swap=off dumps=off", (IMG / "ci_boot.sh").read_text())
         # REQ: DEV-2, CH-9 (#1478): and forwarding off.
         self.assertIn("swap=off dumps=off forward=off", (IMG / "ci_boot.sh").read_text())
+        # IMG-core-lockdown-integrity (#6919): and the kernel locked down to integrity.
+        self.assertIn("forward=off lockdown=integrity hostdisk=ok", (IMG / "ci_boot.sh").read_text())
 
 
 UNITS = MK / "mkosi.extra/usr/lib/systemd/system"

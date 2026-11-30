@@ -341,6 +341,13 @@ MACHINES_LINES = [
     '          echo "::notice title=runner disk::$cloud runner: / has $free_gb GB free after restoring $cache_mb MB of Go build cache"',
     '          touch -d "@$(( $(date +%s) - 3660 ))" "$RUNNER_TEMP/gocache.mark"',
     '          [ "$free_gb" -ge "$DISK_FLOOR_GB" ] || { echo "::error title=runner disk::$cloud runner: / has $free_gb GB free after restoring $cache_mb MB of Go build cache, under the $DISK_FLOOR_GB GB floor; rerun the job, and if the cache is the bulk, see CI-disk-cause in tools/ASSUMPTIONS.md"; exit 1; }',
+    # IMG-core-lockdown-integrity (#6919): the machine tests run under the core's lockdown.
+    '      - name: Kernel lockdown integrity, as the core box boots (IMG-core-lockdown-integrity, #6919)',
+    '        run: |',
+    '          echo integrity | sudo tee /sys/kernel/security/lockdown >/dev/null || true',
+    '          got=$(cat /sys/kernel/security/lockdown 2>&1)',
+    '          echo "kernel lockdown: $got"',
+    '          [ "$got" = "none [integrity] confidentiality" ] || { echo "::error::kernel lockdown reads \'$got\', not integrity"; exit 1; }',
     '      - name: Install gVisor release-20260928.0 (checksum pinned)',
     '        run: |',
     '          B=https://storage.googleapis.com/gvisor/releases/release/20260928.0/x86_64',

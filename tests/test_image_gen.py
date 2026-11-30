@@ -296,7 +296,8 @@ class GptAutoTest(unittest.TestCase):
         ok = dict(subprocess=Proc, esp_offset=lambda img: 0, counted_entry=lambda src, v: ("a+3.conf", "entry"),
                   esp_violations=lambda paths, text: [], cmdline_violations=lambda text: [],
                   swap_violations=lambda parts, text: [], quota_violations=lambda img, table, text: [],
-                  noexec_violations=lambda text: [], secret_violations=lambda img, table: [])
+                  noexec_violations=lambda text: [], lockdown_violations=lambda text: [],
+                  secret_violations=lambda img, table: [])
         home = TABLE + [{"type": GPT_AUTO["home"]}]
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.multiple(
                 finish, partition_table=lambda img: {"partitions": home}, **ok):

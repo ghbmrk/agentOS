@@ -362,6 +362,17 @@ def quota_violations(img, table, entry):
     return out
 
 
+def lockdown_violations(entry):
+    """IMG-core-lockdown-integrity (#6919): the entry locks the kernel down to integrity whatever Secure
+    Boot says. The kernel takes every lockdown= in turn and only ever raises the level, so the entry
+    must name integrity and nothing else: a confidentiality would win, and confidentiality is not used."""
+    vals = entry_args(entry, "lockdown")
+    if not vals:
+        return ["boot entry does not set lockdown=integrity"]
+    return ["boot entry sets lockdown=%s; only lockdown=integrity is allowed" % v[:40]
+            for v in vals if v != "integrity"]
+
+
 def noexec_violations(entry):
     """UPD-10: the entry mounts root noexec. gpt-auto takes the last rootflags=, and of its exec,
     noexec and defaults (which means exec) the last decides, as libmount applies them in order."""
@@ -969,6 +980,9 @@ def main(out, version, drivers_json=None):
     bad = noexec_violations(text)
     if bad:
         sys.exit("code on the writable root could run (UPD-10): %s" % bad)
+    bad = lockdown_violations(text)
+    if bad:
+        sys.exit("the kernel would not lock itself down (#6919): %s" % bad)
     bad = secret_violations(str(img), partition_table(str(img)))
     if bad:
         sys.exit("disk holds a private key or Owner Card outside /usr (HW-1): %s" % bad)

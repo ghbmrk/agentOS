@@ -51,6 +51,11 @@ last=$(nft list chain inet agentos_inbound input 2>/dev/null | grep -v '^[[:spac
 [ -r "$R/proc/swaps" ] || fail "swap state unreadable"
 [ "$(sed 1d "$R/proc/swaps" | grep -c .)" = 0 ] || fail "swap is active"
 [ "$(cat "$R/proc/sys/kernel/core_pattern" 2>/dev/null)" = "|/usr/bin/false" ] || fail "core dumps are not discarded"
+# The kernel is locked down to integrity (IMG-core-lockdown-integrity, #6919): the entry's
+# lockdown=integrity sets it whatever Secure Boot says, and nothing lowers it before the next boot. A
+# boot that reads [none] (the parameter dropped, Secure Boot off) or [confidentiality] is never blessed.
+lk=$(cat "$R/sys/kernel/security/lockdown" 2>/dev/null)
+[ "$lk" = "none [integrity] confidentiality" ] || fail "kernel lockdown is not integrity (${lk:-unreadable})"
 # The box routes nothing (#1478): the inbound drop has no forward hook, so forwarding must be off.
 # IPv4 forwards by input device, so every device's switch counts, and "default" (what a new device
 # starts with). Kernels from 6.17 also force IPv6 forwarding per device. A device can vanish
@@ -84,4 +89,4 @@ for f in "$R/proc/sys/net/ipv4/ip_forward" "$R/proc/sys/net/ipv4/conf/all/forwar
 	[ -e "$f" ] || fail "forwarding state unreadable (${f#"$R"})"
 	[ "$(cat "$f" 2>/dev/null)" = 0 ] || fail "forwarding is on (${f#"$R"})"
 done
-echo "agentos-health: PASS secure_boot=$sb usr=verity inbound=drop swap=off dumps=off forward=off $hd"
+echo "agentos-health: PASS secure_boot=$sb usr=verity inbound=drop swap=off dumps=off forward=off lockdown=integrity $hd"

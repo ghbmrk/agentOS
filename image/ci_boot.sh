@@ -44,7 +44,8 @@ REPORT_FIRST=" -smbios type=11,value=io.systemd.credential.binary:systemd.unit-d
 boot() {
 	log=$1; shift
 	t=$(mktemp -d "$W/tpm.XXXXXX")
-	cp /usr/share/OVMF/OVMF_VARS_4M.ms.fd "$t/vars.fd"
+	# VARS: OVMF_VARS_4M.fd, which enrolls no key, boots with Secure Boot off.
+	cp "${VARS:-/usr/share/OVMF/OVMF_VARS_4M.ms.fd}" "$t/vars.fd"
 	swtpm socket --tpm2 --tpmstate dir="$t" --ctrl type=unixio,path="$t/sock" --daemon
 	drives= i=0
 	for d in "$@"; do
@@ -281,18 +282,53 @@ EOS
 }
 HD_UNIT="[Unit]\nDescription=agentOS host disk check (CI only)\nAfter=systemd-udev-trigger.service\nBefore=agentos-boot-report.service serial-getty@ttyS0.service\n[Service]\nType=oneshot\nTimeoutStartSec=180\nStandardOutput=journal+console\nStandardError=journal+console\nExecStart=/bin/sh -c 'echo $(hostdisk_check | base64 -w0) | base64 -d | sh'\n"
 HD_EXTRA="$(smbios_cred systemd.extra-unit.agentos-hostdisk-check.service "$HD_UNIT")"
+# Kernel lockdown (IMG-core-lockdown-integrity, #6919): the first boot reads integrity, the boot loaded
+# every module it needed (the kernel log is whole, carries no module refusal and no "Lockdown:" line but
+# hibernation's, and every loaded module carries a signature), then it tries what integrity refuses on the
+# booted box: the image's own dummy module loaded with its signature ignored (kmod's --force-vermagic
+# passes MODULE_INIT_IGNORE_VERMAGIC, so the kernel treats it as unsigned) is refused while the same module
+# with its signature loads, /dev/mem does not open for writing, and hibernation is off. numdummies=0, so
+# no interface appears. kexec is not tried here: kernel.kexec_load_disabled=1 refuses every kexec from
+# sysinit (#6345), before lockdown is asked; the probe boots below try it with no sysctl applied.
+# A CI-only unit (no agentos- prefix, so outside the main side's mask), passed like the unit check.
+lockdown_check() {
+	cat <<'EOS'
+say() { echo "agentos-lockdown: $*"; }
+eperm() { case $1 in *"Operation not permitted"*) say "$2 refused" ;; *) say "FAIL $2: ${1:-allowed}" ;; esac; }
+say "mode $(cat /sys/kernel/security/lockdown 2>&1)"
+log=$(dmesg 2>&1)
+printf '%s\n' "$log" | grep -q 'Linux version' && say "kernel log whole" || say "FAIL kernel log wrapped or unreadable"
+printf '%s\n' "$log" | grep -Eq 'module verification failed|unsigned module|Loading of .* is rejected' &&
+	say "FAIL module refused during boot: $(printf '%s\n' "$log" | grep -E 'module verification failed|unsigned module|Loading of .* is rejected' | head -n 3 | tr '\n' ' ')"
+printf '%s\n' "$log" | sed -n 's/.*Lockdown: [^:]*: \(.*\) is restricted.*/\1/p' | sort -u | while read -r r; do say "boot refused: $r"; done
+n=0 bad=
+for m in $(cut -d' ' -f1 /proc/modules); do
+	n=$((n + 1))
+	[ -n "$(modinfo -F signer "$m" 2>/dev/null)" ] || bad="$bad $m"
+done
+[ "$n" -gt 0 ] && [ -z "$bad" ] && say "every loaded module signed ($n)" || say "FAIL loaded modules without a signature:${bad:- none loaded}"
+[ $(( $(cat /proc/sys/kernel/tainted) & 8192 )) = 0 ] && say "no unsigned-module taint" || say "FAIL unsigned-module taint ($(cat /proc/sys/kernel/tainted))"
+if out=$(modprobe --force-vermagic dummy numdummies=0 2>&1); then modprobe -r dummy; eperm "" "unsigned module"; else eperm "$out" "unsigned module"; fi
+if modprobe dummy numdummies=0 2>/dev/null && grep -q '^dummy ' /proc/modules; then say "signed module loaded"; modprobe -r dummy; else say "FAIL signed module not loaded"; fi
+eperm "$( (exec 3<>/dev/mem) 2>&1)" "/dev/mem write"
+[ "$(cat /sys/power/disk 2>&1)" = "[disabled]" ] && say "hibernation refused" || say "FAIL hibernation: $(cat /sys/power/disk 2>&1)"
+say done
+EOS
+}
+LK_UNIT="[Unit]\nDescription=agentOS kernel lockdown check (CI only)\nBefore=agentos-boot-report.service serial-getty@ttyS0.service\n[Service]\nType=oneshot\nTimeoutStartSec=120\nStandardOutput=journal+console\nStandardError=journal+console\nExecStart=/bin/sh -c 'echo $(lockdown_check | base64 -w0) | base64 -d | sh'\n"
+LK_EXTRA="$(smbios_cred systemd.extra-unit.ci-lockdown-check.service "$LK_UNIT")"
 # One multi-user.target drop-in starts every check: systemd reads a credential name once, so a
 # second systemd.unit-dropin.multi-user.target would be dropped, and its check never run (#2875).
-CHECKS_WANTED="$(smbios_cred systemd.unit-dropin.multi-user.target '[Unit]\nWants=agentos-units-check.service agentos-noexec-check.service agentos-hostdisk-check.service\n')"
+CHECKS_WANTED="$(smbios_cred systemd.unit-dropin.multi-user.target '[Unit]\nWants=agentos-units-check.service agentos-noexec-check.service agentos-hostdisk-check.service ci-lockdown-check.service\n')"
 
 # Forwards from the host to box ports 22, 80, 443, 18789 and 5355 (resolved's LLMNR): each must be
 # dropped (I11, I19). The owner page's 80 and 443 open only on port 1 once the page's unit names it
 # (CH-9, D-178, HW12-port1-set), and with two NICs here it names none. The LAN NIC carries the same
 # probe over IPv6 (#1457), where every port is dropped.
-EXTRA="$UNITS_EXTRA$NX_EXTRA$HD_EXTRA$CHECKS_WANTED$USB" NIC="user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:18022-:22,hostfwd=tcp:127.0.0.1:18080-:80,hostfwd=tcp:127.0.0.1:18443-:443,hostfwd=tcp:127.0.0.1:18789-:18789,hostfwd=tcp:127.0.0.1:15355-:5355" \
+EXTRA="$UNITS_EXTRA$NX_EXTRA$HD_EXTRA$LK_EXTRA$CHECKS_WANTED$USB" NIC="user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:18022-:22,hostfwd=tcp:127.0.0.1:18080-:80,hostfwd=tcp:127.0.0.1:18443-:443,hostfwd=tcp:127.0.0.1:18789-:18789,hostfwd=tcp:127.0.0.1:15355-:5355" \
 	LAN="socket,model=virtio-net-pci,listen=127.0.0.1:18600" PROBE6="127.0.0.1:18600 22 80 443 18789 5355" \
 	PROBE="18022:22 18080:80 18443:443 18789:18789 15355:5355" boot "$W/console.log" "$D" "$H"
-for want in "agentos-health: PASS secure_boot=on usr=verity inbound=drop swap=off dumps=off forward=off hostdisk=ok" "agentos-boot: bless=good" "agentos-drive-id: assigned"; do
+for want in "agentos-health: PASS secure_boot=on usr=verity inbound=drop swap=off dumps=off forward=off lockdown=integrity hostdisk=ok" "agentos-boot: bless=good" "agentos-drive-id: assigned"; do
 	has "$W/console.log" "$want"
 done
 for want in "agentos-hostdisk: drive is the root disk" "agentos-hostdisk: host disks usb virtio" \
@@ -316,6 +352,20 @@ for want in "agentos-noexec: unit tmp refused" "agentos-noexec: unit var-tmp ref
 	has "$W/console.log" "$want"
 done
 hasnt "$W/console.log" "agentos-noexec: FAIL"
+for want in "agentos-lockdown: mode none [integrity] confidentiality" "agentos-lockdown: kernel log whole" \
+	"agentos-lockdown: every loaded module signed" "agentos-lockdown: no unsigned-module taint" \
+	"agentos-lockdown: unsigned module refused" "agentos-lockdown: signed module loaded" \
+	"agentos-lockdown: /dev/mem write refused" "agentos-lockdown: hibernation refused" "agentos-lockdown: done"; do
+	has "$W/console.log" "$want"
+done
+hasnt "$W/console.log" "agentos-lockdown: FAIL"
+# Only hibernation may have been refused during boot (systemd asks whether it can sleep); any other
+# refusal is something the box needed and lockdown took away.
+grep -a "agentos-lockdown: boot refused: " "$W/console.log" | clean | sed 's/.*boot refused: //' | sort -u | while read -r r; do
+	[ "$r" = hibernation ] && echo "ok   boot refused only hibernation" || echo "UNEXPECTED boot refused: $r"
+done
+grep -a "agentos-lockdown: boot refused: " "$W/console.log" | clean | sed 's/.*boot refused: //' | grep -qvx hibernation &&
+	fail=1
 # The host disk is not the boot drive (drive-id saw one boot partition), nothing wrote to it, and
 # the guest reports no mount or swap on it (a read-only mount leaves the bytes unchanged, IMG-1-1).
 [ "$(sha256sum <"$H")" = "$host_before" ] && echo "ok   host disk unchanged" || { echo "MISS host disk unchanged"; fail=1; }
@@ -494,6 +544,87 @@ got=$(entries "$F" | tr '\n' ' ')
 [ "$got" = "agentos_0.conf $base+0-3.conf " ] && echo "ok   entries $got" ||
 	{ echo "MISS entries agentos_0.conf $base+0-3.conf (got $got)"; fail=1; }
 rm -f "$F" "$W/prev.conf"
+
+# Kernel lockdown, the parameter alone (IMG-core-lockdown-integrity, #6919). The image's own kernel and
+# initrds, from its entry, boot twice with LOCKDOWN's static lockdownprobe (broker/e2e/testdata) as
+# rdinit=, with no firmware Secure Boot and no sysctl.d applied: once with the entry's lockdown= words,
+# once with none. As PID 1 the probe tries a module loaded with its signature ignored (and, as the
+# control, with it), /dev/mem opened for writing, hibernation, kexec_load(2) (never signed) and
+# kexec_file_load(2) of the image's kernel with its PE signature cut. With the words each is refused
+# (EPERM) and the signed module loads; without them each is allowed, so the words are what refuse.
+# The probe's archive comes first in the initrd, the image's after it; QEMU's direct kernel boot.
+# Then the dropped-parameter mutant on the whole image: a fresh copy whose entry has no lockdown= boots
+# with Secure Boot off (no keys enrolled), reads [none], and health fails, so it is never blessed.
+LKD=$W/lockdown
+newc() {
+	python3 -I - "$1" <<'EOF'
+import os, sys
+root, out = sys.argv[1], sys.stdout.buffer
+def entry(name, mode, data, ino):
+    n = name.encode() + b"\0"
+    hdr = b"070701" + b"".join(b"%08X" % v for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(n), 0))
+    out.write(hdr + n + b"\0" * (-(110 + len(n)) % 4) + data + b"\0" * (-len(data) % 4))
+for i, name in enumerate(sorted(os.listdir(root)), 1):
+    with open(os.path.join(root, name), "rb") as f:
+        entry(name, 0o100755, f.read(), i)
+entry("TRAILER!!!", 0, b"", 0)
+EOF
+}
+probe_boot() {
+	log=$1; shift
+	rm -f "$log"
+	# shellcheck disable=SC2086 # $ACCEL is one word.
+	timeout "${TMO:-900}" qemu-system-x86_64 -machine q35 -accel $ACCEL -cpu max -smp 2 -m 4096 -no-reboot -display none \
+		-serial file:"$log" -kernel "$LKD/linux" -initrd "$LKD/initrd" -append "console=ttyS0 rdinit=/lockdownprobe panic=-1 $*" ||
+		echo "ci_boot: the probe boot ended without a clean power-off ($log)"
+}
+if [ -z "${LOCKDOWN:-}" ]; then
+	echo "MISS LOCKDOWN, the directory holding the lockdown probe"; fail=1
+else
+	rm -rf "$LKD"; mkdir -p "$LKD/root"
+	LF="$IMG@@$(esp "$IMG")"
+	mtype -i "$LF" "::/loader/entries/$(entries "$IMG" | head -n 1)" >"$LKD/entry"
+	words=$(sed -n 's/^[[:space:]]*options[[:space:]]//p' "$LKD/entry" | tr -s ' \t' '\n\n' | grep '^lockdown=' | tr '\n' ' ')
+	[ "$words" = "lockdown=integrity " ] && echo "ok   the entry sets lockdown=integrity" ||
+		{ echo "MISS the entry sets lockdown=integrity (got: ${words:-none})"; fail=1; }
+	mcopy -n -i "$LF" "::$(sed -n 's/^linux[[:space:]]*//p' "$LKD/entry")" "$LKD/linux"
+	cp "$LKD/linux" "$LKD/root/lockdown-linux"
+	cp "$LOCKDOWN/lockdownprobe" "$LKD/root/lockdownprobe"
+	newc "$LKD/root" >"$LKD/initrd"
+	for i in $(sed -n 's/^initrd[[:space:]]*//p' "$LKD/entry"); do
+		mcopy -n -i "$LF" "::$i" "$LKD/part" && cat "$LKD/part" >>"$LKD/initrd" || { echo "MISS initrd $i"; fail=1; }
+	done
+	# shellcheck disable=SC2086 # $words is the entry's lockdown= words.
+	probe_boot "$W/console-lockdown.log" $words
+	probe_boot "$W/console-lockdown-none.log"
+	grep -a "agentos-lockdownprobe: \|Lockdown: " "$W/console-lockdown.log" | guest_echo || true
+	grep -a "agentos-lockdownprobe: " "$W/console-lockdown-none.log" | guest_echo || true
+	for want in "mode none [integrity] confidentiality" "unsigned module refused (EPERM)" "signed module allowed" \
+		"/dev/mem write refused (EPERM)" "hibernation refused ([disabled])" "unsigned kexec_load refused (EPERM)" \
+		"unsigned kexec_file_load refused (EPERM)" "done"; do
+		has "$W/console-lockdown.log" "agentos-lockdownprobe: $want"
+	done
+	for want in "mode [none] integrity confidentiality" "unsigned module allowed" "signed module allowed" \
+		"/dev/mem write allowed" "hibernation allowed" "unsigned kexec_load allowed" "unsigned kexec_file_load allowed" "done"; do
+		has "$W/console-lockdown-none.log" "agentos-lockdownprobe: $want"
+	done
+	hasnt "$W/console-lockdown.log" "agentos-lockdownprobe: FAIL"
+	hasnt "$W/console-lockdown-none.log" "agentos-lockdownprobe: FAIL"
+	rm -rf "$LKD"
+fi
+N=$W/nolockdown.raw
+copy "$N"
+NE=$(entries "$N" | head -n 1)
+mtype -i "$N@@$(esp "$N")" "::/loader/entries/$NE" | sed 's/[[:space:]]lockdown=[^[:space:]]*//g' >"$W/nolockdown.conf"
+grep -q 'lockdown=' "$W/nolockdown.conf" && { echo "MISS lockdown= dropped from the mutant's entry"; fail=1; }
+grep -q '^options .*usrhash=' "$W/nolockdown.conf" || { echo "MISS the mutant's entry keeps its options"; fail=1; }
+mcopy -o -i "$N@@$(esp "$N")" "$W/nolockdown.conf" "::/loader/entries/$NE"
+VARS=/usr/share/OVMF/OVMF_VARS_4M.fd boot "$W/console-nolockdown.log" "$N"
+grep -a "agentos-health: " "$W/console-nolockdown.log" | guest_echo || true
+has "$W/console-nolockdown.log" "agentos-health: FAIL kernel lockdown is not integrity ([none] integrity confidentiality)"
+hasnt "$W/console-nolockdown.log" "agentos-health: PASS"
+hasnt "$W/console-nolockdown.log" "agentos-boot: bless=good"
+rm -f "$N" "$W/nolockdown.conf"
 
 # A21 in QEMU (#3117, broker/clerk/inbox/ASSUMPTIONS.md MIG-3-1). With SLICE set to a directory
 # holding a static cmd/slice, a fresh copy boots under Secure Boot and a CI-only unit, passed as an

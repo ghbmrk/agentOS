@@ -166,6 +166,7 @@ class SecretScanTest(unittest.TestCase):
                                              partition_table=lambda img: {"partitions": []},
                                              quota_violations=lambda img, table, text: [],
                                              noexec_violations=lambda text: [],
+                                             lockdown_violations=lambda text: [],
                                              secret_violations=secrets):
             with self.assertRaises(SystemExit) as e:
                 finish.main(d, "1.0")
