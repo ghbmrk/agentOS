@@ -99,30 +99,15 @@ func split(rel string) ([]string, error) {
 // without following any symlink: a path whose parent is a symlink or any
 // other non-directory is Absent, as it is for the kernel's overlay. An
 // image's absolute symlink (Debian's /var/run -> /run) therefore never
-// leads into the host.
+// leads into the host, and neither does a directory a guest swaps for a
+// symlink while it runs (#6834).
 func Stat(root, rel string) (Entry, error) {
-	parts, err := split(rel)
-	if err != nil {
+	dir, name, ok, err := parentOf(root, rel)
+	if err != nil || !ok {
 		return Entry{}, err
 	}
-	p := root
-	for i, part := range parts {
-		p = filepath.Join(p, part)
-		fi, err := os.Lstat(p)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			return Entry{}, nil
-		}
-		if err != nil {
-			return Entry{}, err
-		}
-		if i == len(parts)-1 {
-			return describe(p, fi)
-		}
-		if !fi.IsDir() {
-			return Entry{}, nil
-		}
-	}
-	return Entry{}, nil
+	defer syscall.Close(dir)
+	return describeAt(dir, name)
 }
 
 // Owner is the uid that owns the file fi describes, and false when fi
@@ -136,46 +121,63 @@ func Owner(fi fs.FileInfo) (uint32, bool) {
 	return st.Uid, true
 }
 
-func describe(p string, fi fs.FileInfo) (Entry, error) {
-	e := Entry{Mode: fi.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		e.Uid, e.Gid = st.Uid, st.Gid
+// describeAt describes entry name in directory handle dir; a missing one
+// is Absent.
+func describeAt(dir int, name string) (Entry, error) {
+	h, st, err := handleAt(dir, name)
+	if errors.Is(err, syscall.ENOENT) {
+		return Entry{}, nil
 	}
-	switch m := fi.Mode(); {
-	case m.IsRegular():
-		e.Kind, e.Size = File, fi.Size()
-		f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer syscall.Close(h)
+	return describe(dir, name, h, &st)
+}
+
+// describe describes the entry behind handle h, name in dir, as st shows
+// it. Its contents and xattrs are read through h, never by path.
+func describe(dir int, name string, h int, st *syscall.Stat_t) (Entry, error) {
+	e := Entry{Mode: fileMode(st), Uid: st.Uid, Gid: st.Gid}
+	self := fdPath(h, "")
+	switch st.Mode & syscall.S_IFMT {
+	case syscall.S_IFREG:
+		e.Kind, e.Size = File, st.Size
+		f, err := os.Open(self) // the handle's own file, opened for reading
 		if err != nil {
 			return e, err
 		}
-		h := sha256.New()
-		fmt.Fprintf(h, "size %d\n", e.Size)
+		hs := sha256.New()
+		fmt.Fprintf(hs, "size %d\n", e.Size)
 		err = dataExtents(f, e.Size, func(off, n int64) error {
-			fmt.Fprintf(h, "extent %d %d\n", off, n)
-			_, err := io.Copy(h, io.NewSectionReader(f, off, n))
+			fmt.Fprintf(hs, "extent %d %d\n", off, n)
+			_, err := io.Copy(hs, io.NewSectionReader(f, off, n))
 			return err
 		})
 		f.Close()
 		if err != nil {
 			return e, err
 		}
-		copy(e.Sum[:], h.Sum(nil))
-		e.Xattrs = guestXattrs(p)
-	case m.IsDir():
+		copy(e.Sum[:], hs.Sum(nil))
+		e.Xattrs = guestXattrs(self)
+	case syscall.S_IFDIR:
 		e.Kind = Dir
 		var buf [8]byte
-		n, err := syscall.Getxattr(p, opaqueXattr, buf[:])
+		n, err := syscall.Getxattr(self, opaqueXattr, buf[:])
 		e.Opaque = err == nil && n == 1 && buf[0] == 'y'
-		e.Xattrs = guestXattrs(p)
-	case m&fs.ModeSymlink != 0:
+		e.Xattrs = guestXattrs(self)
+	case syscall.S_IFLNK:
 		e.Kind = Symlink
-		t, err := os.Readlink(p)
+		t, err := os.Readlink(fdPath(dir, name))
 		if err != nil {
 			return e, err
 		}
 		e.Target = t
-	case m&fs.ModeCharDevice != 0 && isWhiteoutDev(fi):
-		e.Kind = Whiteout
+	case syscall.S_IFCHR:
+		e.Kind = Other
+		if st.Rdev == 0 {
+			e.Kind = Whiteout
+		}
 	default:
 		e.Kind = Other
 	}
@@ -262,38 +264,83 @@ func getXattr(p, name string) ([]byte, bool) {
 	return v[:sz], true
 }
 
-func isWhiteoutDev(fi fs.FileInfo) bool {
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Rdev == 0
-}
-
 // Scan lists every path in a layer, relative to root, with its entry. It
-// never follows symlinks.
+// never follows symlinks: it walks by directory handles beneath root.
 func Scan(root string) (map[string]Entry, error) {
 	out := map[string]Entry{}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	fd, err := syscall.Open(root, dirFlags, 0)
+	if errors.Is(err, syscall.ENOENT) {
+		return out, nil
+	}
+	if err != nil {
+		return out, &os.PathError{Op: "open", Path: root, Err: err}
+	}
+	return out, scanned(scanDir(fd, "", 0, out))
+}
+
+// scanBeneath is Scan of directory rel beneath layer root.
+func scanBeneath(root, rel string) (map[string]Entry, error) {
+	out := map[string]Entry{}
+	dir, name, ok, err := parentOf(root, rel)
+	if err != nil || !ok {
+		return out, err
+	}
+	fd, err := syscall.Openat(dir, name, dirFlags, 0)
+	syscall.Close(dir)
+	if missing(err) {
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+	return out, scanned(scanDir(fd, "", 0, out))
+}
+
+// scanned is a scan's error: none when a path vanished mid-walk.
+func scanned(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// scanDir adds every entry beneath directory handle fd, which it closes
+// and which lies depth levels below the scan's root, to out under prefix.
+// It holds one handle per level, so a tree deeper than MaxTreeDepth is
+// ErrTooDeep, as for Measure: a guest can nest directories without end.
+func scanDir(fd int, prefix string, depth int, out map[string]Entry) error {
+	defer syscall.Close(fd)
+	if depth > MaxTreeDepth {
+		return ErrTooDeep
+	}
+	names, err := readdirnames(fd)
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		rel := filepath.Join(prefix, n)
+		h, st, err := handleAt(fd, n)
 		if err != nil {
 			return err
 		}
-		if p == root {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		e, err := describe(p, fi)
+		e, err := describe(fd, n, h, &st)
+		syscall.Close(h)
 		if err != nil {
 			return err
 		}
 		out[rel] = e
-		return nil
-	})
-	if errors.Is(err, fs.ErrNotExist) {
-		return out, nil
+		if e.Kind != Dir {
+			continue
+		}
+		cfd, err := syscall.Openat(fd, n, dirFlags, 0)
+		if err != nil {
+			return &os.PathError{Op: "openat", Path: rel, Err: err}
+		}
+		if err := scanDir(cfd, rel, depth+1, out); err != nil {
+			return err
+		}
 	}
-	return out, err
+	return nil
 }
 
 // Usage is what a layer costs on disk: allocated bytes (holes are free)
@@ -502,7 +549,7 @@ func Diff(a, b View) ([]Change, error) {
 				if le.Kind != Dir {
 					continue
 				}
-				low, err := Scan(filepath.Join(v.Lower, rel))
+				low, err := scanBeneath(v.Lower, rel)
 				if err != nil {
 					return nil, err
 				}
@@ -554,13 +601,19 @@ func Put(dst, src View, rel string) error {
 			return err
 		}
 	}
-	p := filepath.Join(dst.Upper, rel)
-	cur, err := Stat(dst.Upper, rel)
+	dir, name, err := mustParent(dst.Upper, rel)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dir)
+	cur, err := describeAt(dir, name)
 	if err != nil {
 		return err
 	}
 	if cur.Kind != Absent && !(cur.Kind == Dir && e.Kind == Dir) {
-		if err := os.RemoveAll(p); err != nil {
+		// RemoveAll opens the handle's /proc/self/fd name, then works
+		// by unlinkat and O_NOFOLLOW handles beneath it.
+		if err := os.RemoveAll(fdPath(dir, name)); err != nil {
 			return err
 		}
 	}
@@ -568,34 +621,55 @@ func Put(dst, src View, rel string) error {
 	if err != nil {
 		return err
 	}
-	switch e.Kind {
-	case Absent:
+	if e.Kind == Absent {
 		if lower.Kind != Absent {
-			return syscall.Mknod(p, syscall.S_IFCHR, 0)
+			return syscall.Mknodat(dir, name, syscall.S_IFCHR, 0)
 		}
 		return nil
-	case Dir:
-		if err := os.Mkdir(p, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
-		}
-		// The directory's own metadata is part of the change: owner, then
-		// mode (chown clears setgid), then guest xattrs.
-		if err := os.Lchown(p, int(e.Uid), int(e.Gid)); err != nil {
-			return err
-		}
-		if err := chmod(p, e.Mode); err != nil {
-			return err
-		}
-		syncGuestXattrs(filepath.Join(from, rel), p)
-		if seen.Kind != Dir && lower.Kind != Absent {
-			// The guest saw no directory here, so what the image has below
-			// must stay hidden.
-			return syscall.Setxattr(p, opaqueXattr, []byte("y"), 0)
-		}
-		return nil
-	default:
-		return copyOne(filepath.Join(from, rel), p)
 	}
+	sdir, sname, err := mustParent(from, rel)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(sdir)
+	if e.Kind != Dir {
+		_, err := (&copier{}).copyAt(sdir, sname, dir, name, rel)
+		return err
+	}
+	fresh := true
+	if err := syscall.Mkdirat(dir, name, 0o755); errors.Is(err, syscall.EEXIST) {
+		fresh = false
+	} else if err != nil {
+		return &os.PathError{Op: "mkdirat", Path: rel, Err: err}
+	}
+	var dh int
+	if fresh {
+		dh, err = made(dir, name, syscall.S_IFDIR, dirFlags)
+	} else {
+		dh, err = syscall.Openat(dir, name, dirFlags, 0)
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dh)
+	// The directory's own metadata is part of the change: owner, then
+	// mode, then guest xattrs, all through its handle (#6837).
+	want := syscall.Stat_t{Uid: e.Uid, Gid: e.Gid, Mode: unixMode(e.Mode)}
+	if err := setMeta(dh, &want, "", false); err != nil {
+		return err
+	}
+	sh, _, err := handleAt(sdir, sname)
+	if err != nil {
+		return err
+	}
+	syncGuestXattrs(fdPath(sh, ""), fdPath(dh, ""))
+	syscall.Close(sh)
+	if seen.Kind != Dir && lower.Kind != Absent {
+		// The guest saw no directory here, so what the image has below
+		// must stay hidden.
+		return syscall.Setxattr(fdPath(dh, ""), opaqueXattr, []byte("y"), 0)
+	}
+	return nil
 }
 
 func ensureParents(dst, src View, rel string) error {
@@ -623,109 +697,211 @@ func ensureParents(dst, src View, rel string) error {
 // whiteouts, opaque markers, symlinks, guest xattrs, holes, and hardlinks,
 // so a copy costs what the source costs on disk. It refuses device nodes,
 // FIFOs, and sockets, and drops overlayfs xattrs other than a valid opaque
-// marker (redirect, metacopy, origin).
+// marker (redirect, metacopy, origin). It walks both trees by directory
+// handles, so a directory swapped for a symlink in either is never
+// followed (#6834); src must itself be a directory, never a link to one.
 func Copy(src, dst string) error {
 	if _, err := os.Lstat(dst); err == nil {
 		return fmt.Errorf("overlay: %s already exists", dst)
 	}
-	links := map[[2]uint64]string{}
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, p)
-		return copyObj(p, filepath.Join(dst, rel), links)
-	})
-}
-
-// copyOne copies a single file-system object (not a directory's contents).
-func copyOne(src, dst string) error { return copyObj(src, dst, nil) }
-
-func copyObj(src, dst string, links map[[2]uint64]string) error {
-	fi, err := os.Lstat(src)
+	sp, err := syscall.Open(filepath.Dir(src), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: src, Err: err}
+	}
+	defer syscall.Close(sp)
+	dp, err := syscall.Open(filepath.Dir(dst), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: dst, Err: err}
+	}
+	defer syscall.Close(dp)
+	sname, dname := filepath.Base(src), filepath.Base(dst)
+	sfd, err := syscall.Openat(sp, sname, dirFlags, 0)
+	if err != nil {
+		return fmt.Errorf("%w: layer %s: %w", ErrUnsafe, src, err)
+	}
+	defer syscall.Close(sfd)
+	c := &copier{links: map[[2]uint64]string{}}
+	if _, err := c.copyAt(sp, sname, dp, dname, ""); err != nil {
+		return err
+	}
+	dfd, err := syscall.Openat(dp, dname, dirFlags, 0)
 	if err != nil {
 		return err
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrUnsafe, src)
+	defer syscall.Close(dfd)
+	c.root = dfd
+	return c.tree(sfd, dfd, "", 0)
+}
+
+// copier copies entries between directory handles. root is the copy's
+// root and links maps each hardlinked source inode to its first path in
+// the copy; a copier without links copies a single entry.
+type copier struct {
+	root  int
+	links map[[2]uint64]string
+}
+
+// tree copies what directory handle sfd holds into dfd; rel is its path
+// in the copy.
+func (c *copier) tree(sfd, dfd int, rel string, depth int) error {
+	if depth > MaxTreeDepth {
+		return ErrTooDeep // two handles a level, as scanDir
 	}
-	switch m := fi.Mode(); {
-	case m.IsDir():
-		if err := os.Mkdir(dst, 0o700); err != nil {
+	names, err := readdirnames(sfd)
+	if err != nil {
+		return err
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		r := filepath.Join(rel, n)
+		isDir, err := c.copyAt(sfd, n, dfd, n, r)
+		if err != nil || !isDir {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		cs, err := syscall.Openat(sfd, n, dirFlags, 0)
+		if err != nil {
+			return &os.PathError{Op: "openat", Path: r, Err: err}
+		}
+		cd, err := syscall.Openat(dfd, n, dirFlags, 0)
+		if err == nil {
+			err = c.tree(cs, cd, r, depth+1)
+			syscall.Close(cd)
+		}
+		syscall.Close(cs)
+		if err != nil {
 			return err
 		}
-	case m.IsRegular():
+	}
+	return nil
+}
+
+// copyAt copies entry sname in sdir to a new entry dname in ddir (not a
+// directory's contents) and reports whether it was a directory; rel is
+// its path in the copy.
+func (c *copier) copyAt(sdir int, sname string, ddir int, dname, rel string) (bool, error) {
+	h, st, err := handleAt(sdir, sname)
+	if err != nil {
+		return false, err
+	}
+	defer syscall.Close(h)
+	self := fdPath(h, "")
+	switch st.Mode & syscall.S_IFMT {
+	case syscall.S_IFDIR:
+		if err := syscall.Mkdirat(ddir, dname, 0o700); err != nil {
+			return false, &os.PathError{Op: "mkdirat", Path: dname, Err: err}
+		}
+		fd, err := made(ddir, dname, syscall.S_IFDIR, dirFlags)
+		if err != nil {
+			return false, err
+		}
+		defer syscall.Close(fd)
+		return true, setMeta(fd, &st, self, true)
+	case syscall.S_IFREG:
 		key := [2]uint64{uint64(st.Dev), st.Ino}
-		if prev, ok := links[key]; ok && st.Nlink > 1 {
-			return os.Link(prev, dst) // same inode: owner, mode, xattrs shared
+		if prev, ok := c.links[key]; ok && st.Nlink > 1 {
+			return false, c.link(prev, ddir, dname) // same inode: owner, mode, xattrs shared
 		}
-		if err := copyFile(src, dst, fi.Size()); err != nil {
-			return err
-		}
-		if links != nil && st.Nlink > 1 {
-			links[key] = dst
-		}
-	case m&fs.ModeSymlink != 0:
-		t, err := os.Readlink(src)
+		f, err := copyFile(self, ddir, dname, st.Size)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if err := os.Symlink(t, dst); err != nil {
-			return err
+		// Set on the file this copy created, before its fd closes.
+		err = setMeta(int(f.Fd()), &st, self, true)
+		if cerr := f.Close(); err == nil {
+			err = cerr
 		}
-		return os.Lchown(dst, int(st.Uid), int(st.Gid))
-	case m&fs.ModeCharDevice != 0 && st.Rdev == 0:
-		if err := syscall.Mknod(dst, syscall.S_IFCHR, 0); err != nil { // whiteout
-			return err
+		if err != nil {
+			return false, err
 		}
-		return os.Lchown(dst, int(st.Uid), int(st.Gid))
-	default:
-		return fmt.Errorf("%w: %s is a %v; only files, directories, symlinks and whiteouts are kept", ErrUnsafe, src, m.Type())
+		if c.links != nil && st.Nlink > 1 {
+			c.links[key] = rel
+		}
+		return false, nil
+	case syscall.S_IFLNK:
+		t, err := os.Readlink(fdPath(sdir, sname))
+		if err != nil {
+			return false, err
+		}
+		if err := os.Symlink(t, fdPath(ddir, dname)); err != nil {
+			return false, err
+		}
+		return false, chownMade(ddir, dname, syscall.S_IFLNK, st.Uid, st.Gid)
+	case syscall.S_IFCHR:
+		if st.Rdev != 0 {
+			return false, fmt.Errorf("%w: %s is a device; only files, directories, symlinks and whiteouts are kept", ErrUnsafe, sname)
+		}
+		if err := syscall.Mknodat(ddir, dname, syscall.S_IFCHR, 0); err != nil { // whiteout
+			return false, &os.PathError{Op: "mknodat", Path: dname, Err: err}
+		}
+		return false, chownMade(ddir, dname, syscall.S_IFCHR, st.Uid, st.Gid)
 	}
-	if err := os.Lchown(dst, int(st.Uid), int(st.Gid)); err != nil {
-		return err
-	}
-	if err := chmod(dst, fi.Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky)); err != nil {
-		return err
-	}
-	if err := copyXattrs(src, dst); err != nil {
-		return err
-	}
-	at := syscall.NsecToTimespec(syscall.TimespecToNsec(st.Atim))
-	mt := syscall.NsecToTimespec(syscall.TimespecToNsec(st.Mtim))
-	return syscall.UtimesNano(dst, []syscall.Timespec{at, mt})
+	return false, fmt.Errorf("%w: %s is a %v; only files, directories, symlinks and whiteouts are kept", ErrUnsafe, sname, fs.FileMode(st.Mode&syscall.S_IFMT))
 }
 
-// chmod sets the mode of the file or directory at p through a handle
-// opened without following a link there, so a link the guest left in a
-// layer is refused (ELOOP) rather than its target's mode changed
-// (REV-CHK-links, #3943).
-func chmod(p string, mode fs.FileMode) error {
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+// chownMade gives the link or whiteout the broker just made at name in
+// dir its owner, through a handle on it.
+func chownMade(dir int, name string, typ, uid, gid uint32) error {
+	fd, err := made(dir, name, typ, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return f.Chmod(mode)
+	defer syscall.Close(fd)
+	return chownFd(fd, uid, gid)
+}
+
+// unixMode is fs.FileMode m's permission and special bits as chmod(2)
+// takes them.
+func unixMode(m fs.FileMode) uint32 {
+	u := uint32(m.Perm())
+	if m&fs.ModeSetuid != 0 {
+		u |= syscall.S_ISUID
+	}
+	if m&fs.ModeSetgid != 0 {
+		u |= syscall.S_ISGID
+	}
+	if m&fs.ModeSticky != 0 {
+		u |= syscall.S_ISVTX
+	}
+	return u
+}
+
+// link makes dname in ddir a hardlink to prev, a path already in the
+// copy, resolved beneath the copy's root.
+func (c *copier) link(prev string, ddir int, dname string) error {
+	parts := strings.Split(prev, string(filepath.Separator)) // names this copy joined
+	pdir, ok, err := beneath(c.root, parts[:len(parts)-1])
+	if err == nil && !ok {
+		err = fmt.Errorf("%w: %q left the copy", ErrUnsafe, prev)
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(pdir)
+	return os.Link(fdPath(pdir, parts[len(parts)-1]), fdPath(ddir, dname))
 }
 
 const ficlone = 0x40049409 // FICLONE ioctl: share extents (reflink)
 
-// copyFile copies a regular file, by reflink where the file system has it,
-// otherwise extent by extent so holes stay holes.
-func copyFile(src, dst string, size int64) error {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+// copyFile copies the regular file at src (a handle's /proc/self/fd
+// name) to a new file dname in ddir, by reflink where the file system has
+// it, otherwise extent by extent so holes stay holes. It returns the new
+// file open, so its metadata is set on it and not by name.
+func copyFile(src string, ddir int, dname string, size int64) (*os.File, error) {
+	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	fd, err := syscall.Openat(ddir, dname, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
-		return err
+		return nil, &os.PathError{Op: "create", Path: dname, Err: err}
 	}
+	out := os.NewFile(uintptr(fd), dname)
 	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, out.Fd(), ficlone, in.Fd()); e == 0 {
-		return out.Close()
+		return out, nil
 	}
 	err = dataExtents(in, size, func(off, n int64) error {
 		_, err := io.Copy(io.NewOffsetWriter(out, off), io.NewSectionReader(in, off, n))
@@ -734,10 +910,11 @@ func copyFile(src, dst string, size int64) error {
 	if err == nil {
 		err = out.Truncate(size)
 	}
-	if cerr := out.Close(); err == nil {
-		err = cerr
+	if err != nil {
+		out.Close()
+		return nil, err
 	}
-	return err
+	return out, nil
 }
 
 // copyXattrs copies guest xattrs and a valid opaque marker. Other overlayfs

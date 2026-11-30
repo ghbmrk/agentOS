@@ -658,25 +658,54 @@ func TestMeasurePathLimitIsExact(t *testing.T) {
 	}
 }
 
-// chmod refuses a link at the path rather than changing its target's mode,
-// so a link a guest left in a layer cannot turn a mode the broker sets onto
-// a host file (REV-CHK-links, #3943).
-func TestChmodRefusesALink(t *testing.T) {
+// made refuses a link, or an entry of another kind or owner, at the name
+// the broker just made, so a mode or owner it then sets through the
+// handle cannot land on a host file or an escapee's (REV-CHK-links,
+// #3943; #6837).
+func TestMadeRefusesALinkOrAnotherEntry(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	must(t, os.WriteFile(target, nil, 0o600))
-	link := filepath.Join(dir, "link")
-	must(t, os.Symlink(target, link))
-	if err := chmod(link, 0o4777); !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("chmod through a link = %v, want ELOOP", err)
+	must(t, os.Symlink(target, filepath.Join(dir, "link")))
+	must(t, os.Mkdir(filepath.Join(dir, "sub"), 0o700))
+	d, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY, 0)
+	must(t, err)
+	defer syscall.Close(d)
+	if _, err := made(d, "link", syscall.S_IFREG, syscall.O_RDONLY|syscall.O_NOFOLLOW); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("made through a link = %v, want ELOOP", err)
 	}
-	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("target after chmod through a link: %v, %v; want 0600 unchanged", fi.Mode(), err)
+	if _, err := made(d, "target", syscall.S_IFDIR, syscall.O_RDONLY|syscall.O_NOFOLLOW); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("made of a file where a directory was made = %v, want ErrUnsafe", err)
 	}
-	for _, p := range []string{target, dir} {
-		must(t, chmod(p, 0o750))
-		if fi, err := os.Lstat(p); err != nil || fi.Mode().Perm() != 0o750 {
-			t.Fatalf("chmod %s: %v, %v; want 0750", p, fi.Mode(), err)
+	fd, err := made(d, "sub", syscall.S_IFDIR, dirFlags)
+	must(t, err)
+	must(t, setMeta(fd, &syscall.Stat_t{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), Mode: 0o750}, "", false))
+	syscall.Close(fd)
+	if fi, err := os.Lstat(filepath.Join(dir, "sub")); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("setMeta: %v, %v; want 0750", fi.Mode(), err)
+	}
+	if os.Geteuid() == 0 {
+		must(t, os.Chown(target, 4321, 4321))
+		if _, err := made(d, "target", syscall.S_IFREG, syscall.O_RDONLY|syscall.O_NOFOLLOW); !errors.Is(err, ErrUnsafe) {
+			t.Fatalf("made of another uid's file = %v, want ErrUnsafe", err)
 		}
+	}
+}
+
+// A hardlink's first copy is found again beneath the copy's root; if its
+// directory is no longer there as a directory, the link is refused, not
+// made by a path that could lead outside (#6837).
+func TestCopyLinkRefusesAFirstCopyThatLeftTheCopy(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(root, "d"), nil, 0o600)) // a file where the directory was
+	fd, err := syscall.Open(root, dirFlags, 0)
+	must(t, err)
+	defer syscall.Close(fd)
+	c := &copier{root: fd}
+	if err := c.link("d/f", fd, "n"); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("link to a first copy under a non-directory = %v, want ErrUnsafe", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "n")); err == nil {
+		t.Fatal("link made a name anyway")
 	}
 }
