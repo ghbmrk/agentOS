@@ -6115,17 +6115,21 @@ class RecordDepsClosure(unittest.TestCase):
         return self.run_("waive", str(pathlib.Path(self.d) / "w.txt"), "--accepted", "#6847",
                          *(a for dep in deps for a in ("--dep", dep)))
 
-    def test_waive_names_every_func_var_and_const_the_dep_uses_and_nothing_else(self):
+    def test_waive_names_every_func_var_const_and_type_the_dep_uses_and_nothing_else(self):
         r = self.waive("broker/netguard/lib.go:canonAddr")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([x["func"] for x in self.entry()["deps"]], ["canonAddr", "alabel", "offset", "hostName", "limit"])
+        # hostName's T{...} reaches T and every method declared on T (L3 on #6946); far is used by nothing.
+        self.assertEqual([x["func"] for x in self.entry()["deps"]],
+                         ["canonAddr", "alabel", "offset", "hostName", "limit", "T", "T.unrelated"])
         self.assertEqual(self.records().returncode, 0)
 
     def test_an_edit_to_a_callee_or_a_var_in_the_closure_reopens_the_entry_and_an_unrelated_one_does_not(self):
         self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
         for old, new, why in (("return n + offset", "return n - offset", "has changed alabel"),
                               ("var hostName = T{N: limit}", "var hostName = T{N: 4}", "has changed hostName"),
-                              ("const limit = 3", "const limit = 4", "has changed limit")):
+                              ("const limit = 3", "const limit = 4", "has changed limit"),
+                              ("return 9\n}\n\nfunc far", "return 8\n}\n\nfunc far", "has changed T.unrelated"),
+                              ("type T struct{ N int }", "type T struct{ N, M int }", "has changed T")):
             with self.subTest(why):
                 self.lib.write_text(self.LIB)
                 self.assertEqual(self.records().returncode, 0)
@@ -6134,8 +6138,7 @@ class RecordDepsClosure(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("rests on alabel in broker/netguard/lib.go, which " if why.endswith("alabel") else why, r.stderr)
                 self.assertIn(why, r.stderr)
-        for old, new in (("return 9\n}\n\nfunc far", "return 8\n}\n\nfunc far"), ("func far() int {\n\treturn 9",
-                         "func far() int {\n\treturn 7"), ("type T struct{ N int }", "type T struct{ N, M int }")):
+        for old, new in (("func far() int {\n\treturn 9", "func far() int {\n\treturn 7"),):
             with self.subTest(new):
                 self.lib.write_text(self.LIB.replace(old, new))
                 r = self.records()
@@ -6188,6 +6191,68 @@ class RecordDepsClosure(unittest.TestCase):
         self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
         self.lib.write_text(self.LIB.replace("return n + offset", "return n - offset"))
         self.assertEqual(self.records().returncode, 1)  # the tool does not
+
+    def reopens(self, lib, edits, deps=None, base=False):
+        """Waive on canonAddr over lib; each (old, new, why) edit to lib then fails records (and, with base, records
+        --git at the waive's commit) naming why; deps, when given, is the entry's deps."""
+        self.lib.write_text(lib)
+        r = self.waive("broker/netguard/lib.go:canonAddr")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if deps is not None:
+            self.assertEqual([x["func"] for x in self.entry()["deps"]], deps)
+        head = self.commit() if base else None
+        for old, new, why in edits:
+            with self.subTest(why=why, new=new):
+                self.assertNotEqual(lib.replace(old, new), lib)
+                self.lib.write_text(lib.replace(old, new))
+                for args in (("records",),) + ((("records", "netguard", "--git", head),) if base else ()):
+                    r = self.run_(*args)
+                    self.assertEqual(r.returncode, 1, (args, r.stdout))
+                    self.assertIn(why, r.stderr)
+                self.lib.write_text(lib)
+
+    # A method run by dynamic dispatch (a value of a local type passed as an interface) is in the closure (L3 on #6946).
+    DISPATCH = ("package netguard\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nfunc canonAddr(s string) int {\n"
+                "\txs := []string{s, \"ab\"}\n\tsort.Sort(byLen(xs))\n\treturn len(fmt.Sprint(addr{xs[0]}))\n}\n\n"
+                "type byLen []string\n\nfunc (b byLen) Len() int { return len(b) }\n\n"
+                "func (b byLen) Less(i, j int) bool { return len(b[i]) < len(b[j]) }\n\n"
+                "func (b byLen) Swap(i, j int) { b[i], b[j] = b[j], b[i] }\n\n"
+                "type addr struct{ h string }\n\nfunc (a addr) String() string { return a.h }\n\nfunc far() int { return 9 }\n")
+
+    def test_a_method_a_sort_interface_or_a_stringer_runs_is_in_the_closure(self):
+        self.reopens(self.DISPATCH, (("len(b[i]) < len(b[j])", "len(b[i]) > len(b[j])", "has changed byLen.Less"),
+                                     ("return a.h", "return a.h + \"x\"", "has changed addr.String"),
+                                     ("type addr struct{ h string }", "type addr struct{ h, p string }", "has changed addr")),
+                     deps=["canonAddr", "byLen", "byLen.Len", "byLen.Less", "byLen.Swap", "addr", "addr.String"])
+
+    # A local interface's method, called directly, through an embedded interface, or as a method value, reaches the
+    # local type's method of that name (`*.area`, L3 on #6946: a mutant dropping it from useName loses sq.area).
+    SHAPES = ("package netguard\n\ntype shaper interface{ area() int }\n\ntype solid interface{ shaper }\n\n"
+              "type sq struct{ n int }\n\nfunc (s sq) area() int { return s.n * s.n }\n\n"
+              "func canonAddr(xs []shaper) int {\n\treturn xs[0].area()\n}\n")
+
+    def test_a_call_to_a_local_interface_method_reaches_the_method_a_local_type_declares(self):
+        for body in ("return xs[0].area()", "var s solid = xs[0].(solid)\n\treturn s.area()",
+                     "f := xs[0].area\n\treturn f()"):
+            with self.subTest(body):
+                self.reopens(self.SHAPES.replace("return xs[0].area()", body),
+                             (("return s.n * s.n", "return s.n + s.n", "has changed sq.area"),))
+                self.record.unlink()
+
+    # A type edit that re-points a call to another existing method, every other digest unchanged, re-opens the entry,
+    # with a base and without one (Security on #6946): the type is a member.
+    POINTS = ("package netguard\n\nfunc canonAddr(s string) int {\n\tvar t T\n\treturn t.Get() + len(s)\n}\n\n"
+              "type T struct{ A }\n\ntype A struct{}\n\nfunc (A) Get() int { return 3 }\n\n"
+              "type B struct{}\n\nfunc (B) Get() int { return 4 }\n")
+
+    def test_a_type_edit_that_re_points_a_call_reopens_the_entry(self):
+        for lib, old, new in ((self.POINTS, "type T struct{ A }", "type T struct{ B }"),
+                              (self.POINTS.replace("type T struct{ A }", "type T = A"), "type T = A", "type T = B"),
+                              (self.POINTS.replace("type T struct{ A }", "type T struct{ f A }").replace("t.Get()", "t.f.Get()"),
+                               "type T struct{ f A }", "type T struct{ f B }")):
+            with self.subTest(old):
+                self.reopens(lib, ((old, new, "has changed T"),), base=True)
+                self.record.unlink()
 
     def test_a_cited_standard_library_name_needs_its_dep(self):
         (pathlib.Path(self.d) / "broker" / "go.mod").write_text(GO_MOD)

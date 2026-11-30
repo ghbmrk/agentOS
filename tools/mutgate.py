@@ -2552,7 +2552,7 @@ def covering(waived, mutants):
 # vendored one)}. Such an entry is stale while the version differs, the package no longer resolves or the name is
 # not declared once; so a toolchain or vendor bump re-opens every proof resting on what it changed. The version
 # covers the whole standard library, or the whole vendored module, as the name's code calls into the rest of it.
-# A repository dep's closure (MUT-dep-closure, #6847) is every func, var and const declaration of the dep's own
+# A repository dep's closure (MUT-dep-closure, #6847) is every func, var, const and type declaration of the dep's own
 # directory that it uses, transitively (closure()): a callee such as `alabel` under `canonAddr`, a var such as the
 # `hostName` regex. A proof resting on the dep rests on them too, so an entry names each in deps (`waive --dep` writes
 # them) and an edit to any of them re-opens it. An entry the base's record holds word for word, written before this
@@ -2908,7 +2908,7 @@ def stale_deps(e, decls, ext=None):
     return out
 
 
-CLOSURE_KINDS = ("func", "var", "const")
+CLOSURE_KINDS = ("func", "var", "const", "type")
 
 
 def _decl_names(n):
@@ -2916,19 +2916,27 @@ def _decl_names(n):
 
 
 def closure(nodes, path, name):
-    """[node] of the func, var and const declarations of one directory (nodes: list_dep_decls' rows of its non-test
+    """[node] of the func, var, const and type declarations of one directory (nodes: list_dep_decls' rows of its non-test
     .go files) that the declaration of `name` in `path` uses, transitively, itself left out (MUT-dep-closure, #6847).
     A use is one of the lister's refs (go/types' resolution, mutgate_stmts.go's declRefs): a name, `Recv.Name` for a
     method, or `*.Name` for any method of that name where the type is not known (an interface method, a value of an
-    imported type), so a use is never narrowed below what the code may call. Types are not members; an init func is
-    never used by name."""
+    imported type), so a use is never narrowed below what the code may call. A use of a type T (`T.*`) reaches T's
+    declaration and every method declared on T, as a value of T may run any of them by dynamic dispatch (sort.Sort, a
+    Stringer, an error; L3 on #6946), and T's declaration is a member, so an edit to it that re-points a call (an
+    embedded field swapped, an alias retargeted, a field's type changed) re-opens the entry (Security on #6946). An
+    init func is never used by name."""
     index = collections.defaultdict(list)
     for i, n in enumerate(nodes):
-        if n.get("kind") in CLOSURE_KINDS and not (n["kind"] == "func" and n["name"] == "init"):
+        if n.get("kind") == "type":
+            for x in _decl_names(n):
+                index[x + ".*"].append(i)
+        elif n.get("kind") in CLOSURE_KINDS and not (n["kind"] == "func" and n["name"] == "init"):
             for x in _decl_names(n):
                 index[x].append(i)
                 if "." in x:
-                    index["*." + x.split(".", 1)[1]].append(i)
+                    recv, meth = x.split(".", 1)
+                    index["*." + meth].append(i)
+                    index[recv + ".*"].append(i)
     start = [i for i, n in enumerate(nodes) if n["path"] == path and name in _decl_names(n)]
     seen, todo = set(start), list(start)
     while todo:

@@ -159,12 +159,14 @@ func declKind(d ast.Decl) string {
 }
 
 // declRefs is, for each top-level declaration of files (each [file, decl] pair), the package-level
-// funcs, vars and consts of its own package its text uses, as go/types resolves them (#6847): `name`
-// for a func, var or const, `Recv.Name` for a method of a named type, and `*.Name` for a use it cannot
-// pin to one method (an interface method, or a selector whose operand's type is unresolved, such as a
-// value of a type from a non-standard import, which stdImports leaves unread): any method of that
-// name. An identifier left unresolved is listed as itself. Files of one directory are checked
-// together, grouped by package name; type errors are ignored, as only resolved uses narrow a ref.
+// funcs, vars, consts and types of its own package its text uses, as go/types resolves them (#6847):
+// `name` for a func, var or const; `T.*` for a type T, its declaration and every method declared on
+// it, as a value of T may run any of them by dynamic dispatch (L3 and Security on #6946); `Recv.Name`
+// for a method of a named type; and `*.Name` for a use it cannot pin to one method (an interface
+// method, or a selector whose operand's type is unresolved, such as a value of a type from a
+// non-standard import, which stdImports leaves unread): any method of that name. An identifier left
+// unresolved is listed as itself. Files of one directory are checked together, grouped by package
+// name; type errors are ignored, as only resolved uses narrow a ref.
 func declRefs(fset *token.FileSet, files []*ast.File) map[ast.Decl][]string {
 	out := map[ast.Decl][]string{}
 	groups := map[string][]*ast.File{}
@@ -238,6 +240,12 @@ func useName(pkg *types.Package, info *types.Info, id *ast.Ident) string {
 		return ""
 	}
 	switch o := o.(type) {
+	case *types.TypeName:
+		// A value of a local type may reach any of its methods without naming one: passed as an interface
+		// (sort.Sort, fmt's Stringer, an error), embedded, or held in a field (#6847, L3 on #6946).
+		if o.Parent() == pkg.Scope() {
+			return o.Name() + ".*"
+		}
 	case *types.Var, *types.Const:
 		if o.Parent() == pkg.Scope() {
 			return o.Name()
