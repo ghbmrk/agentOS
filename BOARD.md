@@ -466,7 +466,6 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | IMG-core-capbound | IMG-core-capbound: agentosd.service drops CAP_SYS_ADMIN, CAP_BPF and every unused capability, from an image-boot measurement. Release. | #6826, #6827 | queued (release; tier A) |
 | IMG-layer-ops-beneath | IMG-layer-ops-beneath: overlay and vm layer operations (Put, Copy, ensureParents, Setxattr, writeSeed, RemoveAll) run beneath the layer through os.Root, so no path race leaves it. Release. | #6827 | building (release; tier A) |
 | IMG-guest-sockets-machine-range | IMG-guest-sockets-machine-range: the guest plane, egress worker routes and sign-in host sockets are reachable by the machine id range and by no one new. Release. | #6827 | building (release; tier A) |
-| IMG-bpf-deny-by-class | IMG-bpf-deny-by-class: every agentos-* unit and any CAP_SYS_ADMIN/CAP_BPF unit denies bpf() unless listed. Release. | 2026-11-29 image build check | building (release; tier A) |
 | VULN-debian-r13-f4-fu2 | VULN-debian-r13-f4-fu2: kill the glibc-path-only mutant; name systemd-executor in the initrd -126765 record and every tree holder in the image record. Release. | #6449, #6816 | queued (release; tier A) |
 | MUT-kill-5974-owner-7 | MUT-kill-5974-owner-7: kill or prove waiting.go:211's owner survivor. | #6670, #6744 | queued (release; tier A) |
 | KRN-proc-fu4 | KRN-proc-fu4: clear FileKeys.Get's refused plaintext, and replace Backup's single-call OnceFunc with a plain call. Release. | #6427, #6814 | queued (release; tier A) |
@@ -534,4 +533,7 @@ issue #6908: board-row block: 'section'
 issue #6911: board-row block: 'section'
 issue #6912: board-row block: 'section'
 issue #6916: board-row block: 'section'
+issue #6919: board-row block: 'section'
+issue #6921: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
+issue #6923: board-row block: 'section'
 ```
