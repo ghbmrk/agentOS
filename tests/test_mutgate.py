@@ -4844,7 +4844,11 @@ class ReadState(unittest.TestCase):
               'func mapper(r rune) rune { table["k"] = "x"; return r }\n\n'
               'func pick(f func(), m map[string]string) map[string]string { f(); return m }\n\n'
               'var mh = func(r rune) rune { table["k"] = "x"; return r }\n\n'
-              'func relay(s string) { apply(hk, s) }\n\nvar clean = func() { seen = "x" }\n')
+              'func relay(s string) { apply(hk, s) }\n\nvar clean = func() { seen = "x" }\n\n'
+              'type H struct{ f func(string) }\n\ntype Fn func(string)\n\nvar hv = registry.add\n\nvar ha Fn\n\nvar hh H\n\n'
+              'var hs []func(string)\n\nvar hm2 = map[string]func(string){}\n\n'
+              'func init() { ha = registry.add; hh.f = registry.add; hs = append(hs, registry.add); hm2["a"] = registry.add }\n\n'
+              'func runv(s string) { apply(hv, s) }\n')
         use = ('package r\n\nimport "testing"\n\n'
                'func TestUse(t *testing.T) { _, _, _, _, _ = table, cache, registry, seen, &sb }\n')
         for name, more in (
@@ -4854,6 +4858,17 @@ class ReadState(unittest.TestCase):
                 ("a method value a literal returns", 'g := func() func(string) { return registry.add }()\n\tg(string(b))'),
                 ("a method value passed", 'apply(registry.add, string(b))'),
                 ("a method value in a func var", 'hk = registry.add\n\thk(string(b))'),
+                # Whatever its declared type, a package var's value is whatever was ever put in it.
+                ("a var a method value initialises, passed", 'apply(hv, string(b))'),
+                ("a var of a named func type, called", 'ha(string(b))'),
+                ("a var of a named func type, passed", 'apply(ha, string(b))'),
+                ("a var's field, passed", 'apply(hh.f, string(b))'),
+                ("a var's slice element, passed", 'apply(hs[0], string(b))'),
+                ("a var's map element, passed", 'apply(hm2["a"], string(b))'),
+                ("a var's map element, called", 'hm2["a"](string(b))'),
+                ("a var a callee passes", 'runv(string(b))'),
+                ("a local copy of a var, called", 'f := hv\n\tf(string(b))'),
+                ("a local copy of a var, passed", 'f := ha\n\tapply(f, string(b))'),
                 ("a func copied", 'f := remember\n\tg := f\n\tg(string(b))'),
                 ("a func var passed on", 'hk = registry.add\n\tapply(hk, string(b))'),
                 ("a func var a callee passes on", 'hk = registry.add\n\trelay(string(b))'),
@@ -4905,7 +4920,7 @@ class ReadState(unittest.TestCase):
         helper = ('\n\nfunc spec(t *testing.T) string {\n\tb, err := os.ReadFile("cases.txt")\n\tif err != nil {\n'
                   '\t\tt.Fatal(err)\n\t}\n\treturn string(b)\n}\n')
         for body, want in (('s := spec(t)\n\t_ = strings.Fields(s)', ["TestRead"]),
-                           ('s := spec(t)\n\ttable["k"] = s', ["TestRead", "TestUse"])):
+                           ('s := spec(t)\n\tcache = append(cache, s)', ["TestRead", "TestUse"])):
             with self.subTest(body):
                 self.assertEqual(self.reach({**STATE_PKG, "r/read_test.go": read_test(body, '"os"\n\t"strings"') + helper}),
                                  want)
@@ -4937,6 +4952,8 @@ class ReadState(unittest.TestCase):
                 ("a call of a func whose address is taken",
                  '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tf := func(string) {}\n\tp := &f\n\t*p = remember\n'
                  '\tf(string(b))\n\t_ = lookup\n}\n', 'fill()'),
+                ("a var a declaration fills from its own param",
+                 '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\ttable["k"] = string(b)\n\t_ = lookup\n}\n', 'fill()'),
                 ("a func literal's result used where it is made",
                  '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tm := func() map[string]string { return nil }()\n'
                  '\tm["k"] = string(b)\n\t_ = lookup\n}\n', 'fill()')):

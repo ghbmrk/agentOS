@@ -2311,8 +2311,10 @@ def reaching_tests(files, changed, state=None):
 # writes as its statements do; a type's methods run where a value of it goes to code outside the package;
 # a func var runs whatever any declaration puts there. A func value writes through what it was made from
 # (a method value's receiver) and runs the funcs named where it, or anything it may point into, was
-# assigned: called from a local, a param or a package var (or its field or element), or a package func
-# var passed on. A func literal held in a local joins the flow that calls or passes it on. Not read: a
+# assigned. Every exit of a package var's value (a write through it, a call, a pass on) is one of
+# whatever was ever put in it or its fields or elements, whatever its declared type: its initializer and
+# every assignment run and are written through, transitively; one a declaration fills from its own param
+# is not read. A func literal held in a local joins the flow that calls or passes it on. Not read: a
 # func through a pointer ((*p)(x), g := *p, a local whose address is taken), one an expression or call
 # gives ((<-ch)(x), f()(x)), a func literal's result where it is made. A declaration the flow runs or
 # calls whose own statements are not read writes, and returns, every var it reaches through any param.
@@ -2376,10 +2378,11 @@ class _Flow:
             raise _Unsure
         self.back = {c: o for o, c in self.pairs.items()}
         self.blocks, self.stmts, self.lits = [], [], []
-        if not (m := re.search(r"^func\b", bare, re.M)):  # a var: its func literals only, each run when called
-            self.pos, self.variadic, self.results = {}, False, False
-            self._funcs(0, len(bare), self._block(None, "func", []), None)
+        if not (m := re.search(r"^func\b", bare, re.M)):  # a var: its spec, a statement
+            self.pos, self.variadic, self.results, self.var = {}, False, False, True
+            self._list(0, len(bare), self._block(None, "func", []))
         else:
+            self.var = False
             self._func(m)
         self._scopes()
 
@@ -2404,7 +2407,7 @@ class _Flow:
             self.scope.append(opens[0] if opens else blk)
             for s, e in heads:  # whole heads: `x, y := func() {}, z` declares y
                 for targets, rhs, declares in self.assigns(s, e):
-                    for ts, te in targets if declares else ():
+                    for ts, te in targets if declares and not (self.var and n == 0 and blk == 0) else ():
                         if r := WORD.search(bare, ts, te):
                             for k in opens or [blk]:
                                 self.names[k].add(r[0])
@@ -2716,7 +2719,15 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         if rhs and r and f.bind(r[0], f.scope[n]) == x and f.bare[rhs[0]:rhs[1]].lstrip()[:1] in "*<":
                             raise _Unsure
 
+    stores = {}
+
     def stored(name):
+        if name not in stores:
+            stores[name] = frozenset(), True  # a cycle reads what is known so far
+            stores[name] = frozenset(stored_raw(name)), False
+        return stores[name][0]
+
+    def stored_raw(name):
         """The package vars a value put in package var name (or in its fields or elements) may point into,
         from every assignment to it."""
         out = set()
@@ -2738,8 +2749,6 @@ def read_state(decls, files, hit, lines, edges, by_name):
                                         out.add(x)
         return out
 
-    fvars = {n for n in pvars if any(FUNC_WORD.search("\n".join(_uncommented(files[decls[i][0]]).split("\n")[decls[i][6] - 1:decls[i][7]]))
-                                    for i in by_name[n] if decls[i][1] == "var")}
     sealed = {}
     for d in decls:
         if d[1] == "var":
@@ -2928,8 +2937,10 @@ def read_state(decls, files, hit, lines, edges, by_name):
                             raise _Unsure  # a write through what the reader is given
                         wparams.add(f.pos[x[1]])
                 elif x in pvars:
+                    # Every exit of a package var's value (a write through it, a call of it, a pass on)
+                    # is one of whatever was ever put in it: run that, and write through it, transitively.
                     written.add(x)
-                    if x in fvars and x not in seen:  # a func var passed on may be called: what it holds
+                    if x not in seen:
                         seen.add(x)
                         runs.add(x)
                         through(stored(x))
@@ -2939,6 +2950,8 @@ def read_state(decls, files, hit, lines, edges, by_name):
             k = f.scope[n]
             for s, e in f.parts(n):
                 runs.update(f.words(s, e) & runnable - {w for w in f.words(s, e) if f.bind(w, k)})
+                if f.var and n == 0:
+                    continue  # a var's spec runs at init: calling the var runs what it names
                 for targets, rhs, _ in f.assigns(s, e):
                     for ts, te in targets:
                         if not (r := WORD.search(b, ts, te)):
@@ -2981,8 +2994,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         through(org.get(got[1], set()))
                         through(every)
                     elif got[0] == "var":
-                        runs.add(got[1])
-                        through(stored(got[1]))
+                        through({got[1]})
                         through(every)
                     elif got[0] == "unknown":
                         through(every)
