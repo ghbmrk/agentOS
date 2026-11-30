@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghbmrk/agentos/broker/bridgeclient"
 	"github.com/ghbmrk/agentos/broker/budget"
 	"github.com/ghbmrk/agentos/broker/kernel/key"
 	"github.com/ghbmrk/agentos/broker/localapi"
@@ -352,6 +353,10 @@ func mut4SetupAnswersShutdownAndItsStepsErrors(t *testing.T) {
 	if owner, err := newSetupMode(t).run(ctx); !errors.Is(err, context.Canceled) || owner != "" {
 		t.Errorf("shut down during setup: %q, %v", owner, err)
 	}
+	mut4SetupWaitsForItsOpsBeforeReturning(t)
+	// A finished setup stops its sockets itself (run's stop()), with no
+	// shutdown to end them.
+	TestAgentosdServesSetupUntilFinishThenReadsTheRecord(t)
 	want := errors.New("card reader gone")
 	if _, err := (setupMode{Card: func() (cardHold, error) { return nil, want }}).cardStep(); !errors.Is(err, want) {
 		t.Errorf("Owner Card step failed: %v", err)
@@ -485,5 +490,54 @@ func mut4LostCardTappedFailuresAreTheirOwn(t *testing.T) {
 		if c, err := r.l.LostCard(ctx, ad, cd, sig); code(err) != want || c.Card != nil {
 			t.Errorf("RecoveryCard answering %v: %v, %v", kerr, c, err)
 		}
+	}
+}
+
+// setup.go: run returns only once the ops it was serving have answered
+// (srv.Wait), so nothing serves setup after it.
+func mut4SetupWaitsForItsOpsBeforeReturning(t *testing.T) {
+	m := newSetupMode(t)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	m.Progress = func() localapi.SetupProgress {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return localapi.SetupProgress{Phase: "ready"}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { m.run(ctx); close(done) }()
+	c := bridgeclient.Client{Path: filepath.Join(m.Dir, localapi.Socket)}
+	go func() {
+		for ctx.Err() == nil {
+			cctx, end := context.WithTimeout(context.Background(), 5*time.Second)
+			err := c.Call(cctx, localapi.OpSetupProgress, nil, nil)
+			end()
+			if err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("setup never served a progress call")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Error("run returned while it was still answering an op")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return once its last op answered")
 	}
 }
