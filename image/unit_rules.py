@@ -1250,6 +1250,14 @@ PID1_NAME_SPECIFIERS = "abBgGHijlmMnNopuUvwWA"
 PID1_HEX_SPECIFIERS = "mb"  # 32 hex digits: never empty, '.' or '..'
 
 
+def may_vanish(c):
+    """Whether path component C (%% as NUL), holding a specifier, may expand to '', '.' or '..': its fixed
+    bytes are all dots and it holds no hex specifier. systemd's path_simplify drops a '' or '.' component of
+    a *Directory= path after expansion (and refuses '..'); elsewhere the kernel would read it."""
+    return "%" in c and not re.sub(r"%.", "", c).strip(".") and not set(re.findall(r"%(.?)", c)) & set(
+        PID1_HEX_SPECIFIERS)
+
+
 def specifier_word(q, dirs=False):
     """Absolute word Q (%% as NUL) holding a specifier, as a made path: PID1_UNREAD if a specifier in it may
     hold a '/' (not in PID1_NAME_SPECIFIERS), if a .. step follows the cut, or, unless DIRS (a *Directory=
@@ -1264,9 +1272,11 @@ def specifier_word(q, dirs=False):
         letters = re.findall(r"%(.?)", c)
         if any(x not in PID1_NAME_SPECIFIERS for x in letters):
             return PID1_UNREAD
-        if not dirs and not re.sub(r"%.", "", c).strip(".") and not set(letters) & set(PID1_HEX_SPECIFIERS):
+        if not dirs and may_vanish(c):
             return PID1_UNREAD
-    return PrefixPath(q.split("%")[0].replace("\0", "%"))
+    out = PrefixPath(q.split("%")[0].replace("\0", "%"))
+    out.whole = q  # planted_ways reads the steps after the cut
+    return out
 
 
 def specifier_paths(v):
@@ -1344,6 +1354,10 @@ def env_made_refusal(p, made):
                     else "write it as a plain absolute path, or drop it")
             return ("%s holds a path PID 1 may make that the lint does not read (a specifier, quote, escape, '..' "
                     "or relative path), which may be on its way; %s" % (why, step))
+        if isinstance(m, PlantedWay):
+            return ("%s names %s, which steps below %s, a directory a non-root user writes at run time, where a "
+                    "link planted on its way may lead PID 1 anywhere when it starts the unit; move that path out of "
+                    "it, or remove that setting from that unit" % (why, m, m.under))
         if isinstance(m, PrefixPath):
             hit = top.startswith(m) or m.startswith(top + "/")  # P begins with top
         else:
@@ -1365,7 +1379,7 @@ def env_made_refusal(p, made):
 # link can bring a made path into such a tree only if it ends at /, at a directory above the tree, or at or
 # under the tree. Such a link fails the run, whatever its kind; every other end cannot reach the tree.
 # Links into what a non-root user writes are mkosi.finalize's link_refusal's (WORLD_WRITABLE, SERVICE_DIRS,
-# box mounts), and links planted at run time are #6519's.
+# box mounts), and links planted at run time are planted_ways' (#6519).
 
 
 def link_refusals(finals):
@@ -1385,6 +1399,113 @@ def link_refusals(finals):
     return out
 
 
+# #6519: a link planted at run time is in no build's tree, so it is refused where it may sit: below a
+# directory a non-root user writes on the box (mkosi.finalize's WORLD_WRITABLE and SERVICE_DIRS, and every
+# directory a unit's *Directory= makes, whoever runs that unit). PID 1's mkdir_parents_label follows a link
+# at any step between such a directory and a made path (and at some paths themselves, WAY_LEAF_KEYS), so a
+# made path whose way steps below one may land anywhere. Root's user manager's runtime
+# directory (/run/user/0) is root's.
+ROOT_RUNTIME = "/run/user/0"
+# The settings whose own path PID 1 takes through a link there: a *Directory= (setup_exec_directory) and a
+# mount's What= and Where= (a mount follows a link at either); a socket binds, a FIFO opens and a Symlinks=
+# link is made at the path itself, none through a link already there.
+WAY_LEAF_KEYS = set(FINALIZE.UNIT_MADE_DIRS) | {"What", "Where"}
+
+
+class PlantedWay(str):
+    """A made path (pid1_made) whose way steps below UNDER, a directory a non-root user writes at run time."""
+
+    def __new__(cls, made, under):
+        s = str.__new__(cls, made)
+        s.under = under
+        return s
+
+
+def canonical(p, finals):
+    """Path P with each link at its head (FINALS, boot_links with every) replaced by its end, so /var/lock/x
+    reads as /run/lock/x. At most 41 steps (a longer chain boot_links refuses)."""
+    for _ in range(41):
+        k = max((k for k in finals if p == k or p.startswith(k + "/")), key=len, default=None)
+        if k is None or finals[k] == k:
+            break
+        p = finals[k].rstrip("/") + p[len(k):]
+    return p
+
+
+def way_steps(m):
+    """Made path M (pid1_made) as its steps after /, each (text, open, gone): a step holding a specifier is
+    open, any name its fixed text begins (a name specifier holds no '/'), and GONE if it may expand to nothing
+    (may_vanish: systemd's path_simplify then drops it from a *Directory= path)."""
+    whole = getattr(m, "whole", None)
+    return ([(c.split("%")[0].replace("\0", "%"), "%" in c, may_vanish(c)) for c in whole.split("/")[1:]]
+            if whole is not None else [(c, False, False) for c in m.split("/")[1:] if c])
+
+
+def step_meets(a, b):
+    """Whether steps A and B (way_steps) may name one directory entry."""
+    (x, xo), (y, yo) = a, b
+    return x == y if not (xo or yo) else (x.startswith(y) or y.startswith(x)) if xo and yo else \
+        y.startswith(x) if xo else x.startswith(y)
+
+
+def way_entries(steps, n, links):
+    """The entries PID 1 may step on walking the first N of STEPS (way_steps; None, all), and every way those N may
+    resolve. A specifier step is read as each thing its expansion may be (#6822 L3 rounds 1-3): nothing (a GONE
+    step, which leaves the way as it was), any one entry its fixed text begins, or any link at that entry's
+    path (LINKS, by depth: (its steps, its end's)), whose resolved end the walk then goes on from; a fixed
+    step is its entry, or the link's end if a link is there. Each step of the walk consumes one of STEPS, so
+    it ends within N."""
+    seen, ways = set(), {()}
+    for t, o, gone in steps[:n]:
+        t = (t, o)
+        nxt = set(ways) if gone else set()
+        for r in ways:
+            raw = r + (t,)
+            seen.add(raw)
+            ends = [es for ks, es in links.get(len(raw), ()) if all(map(step_meets, ks, raw))]
+            if not ends or any(o for _, o in raw):
+                nxt.add(raw)  # an entry no link is at, or an open one that may name another (a closed one meets
+                # a link only by its path)
+            seen.update(ends)
+            nxt.update(ends)
+        ways = nxt
+    return seen, ways
+
+
+def planted_ways(made, finals):
+    """MADE (pid1_made) with each path whose way steps below a directory a non-root user writes at run time
+    as a PlantedWay: an entry PID 1 makes or walks (the directories above it, and a WAY_LEAF_KEYS path itself),
+    through every link FINALS (boot_links with every) holds, that may lie below one, a step holding a specifier
+    counting as any name its fixed text begins and any link at it (way_entries)."""
+    links = {}
+    for k, e in finals.items():
+        e = canonical(e.rstrip("/") or "/", finals)
+        if e != k:
+            ks = tuple((c, False) for c in k.split("/") if c)
+            links.setdefault(len(ks), []).append((ks, tuple((c, False) for c in e.split("/") if c)))
+    dirs = [("/" + d, steps, None) for d in FINALIZE.WORLD_WRITABLE + FINALIZE.SERVICE_DIRS
+            for steps in way_entries(way_steps("/" + d), None, links)[1]]
+    dirs += [(m, steps, i) for i, (m, why) in enumerate(made)
+             if m is not PID1_UNREAD and why.split("=", 1)[0] in FINALIZE.UNIT_MADE_DIRS
+             for steps in way_entries(way_steps(m), None, links)[1]]
+    out = []
+    for i, (m, why) in enumerate(made):
+        if m is PID1_UNREAD:
+            out.append((m, why))
+            continue
+        steps = way_steps(m)
+        walked = len(steps) - (why.split("=", 1)[0] not in WAY_LEAF_KEYS)
+        entries = sorted(way_entries(steps, walked, links)[0])
+        hit = next((d for d, ds, j in dirs for x in entries
+                    if j != i  # a *Directory= is not below itself
+                    and len(x) > len(ds) and all(map(step_meets, x, ds))
+                    # root's user manager's runtime directory is root's
+                    and not (d == os.path.dirname(ROOT_RUNTIME)
+                             and x[len(ds)] == (os.path.basename(ROOT_RUNTIME), False))), None)
+        out.append((PlantedWay(m, hit), why) if hit else (m, why))
+    return out
+
+
 def env_files(view, units, packaged=lambda p: True, usr_view=None, uid=0):
     """Two {path: text} maps, by the path an EnvironmentFile= line gives, of the env files the tree holds
     at boot as a regular file. Every EnvironmentFile= value of every unit file in UNITS (ours or a
@@ -1396,7 +1517,12 @@ def env_files(view, units, packaged=lambda p: True, usr_view=None, uid=0):
     boot, out, pkg = BootView(view), {}, {}
     lines = tmpfiles_way_lines(boot, packaged, usr_view)
     mounts = mount_points(view)
-    made = pid1_made(units)
+    # #6519: every link's end, for planted_ways; a refusal boot_links raises waits for each value's own
+    try:
+        finals, deferred = boot_links(view, usr_view, every=True), None
+    except SystemExit as e:
+        finals, deferred = {}, e
+    made = planted_ways(pid1_made(units), finals)
     for u in units:
         for f in u["files"]:
             for v in env_values(f):
@@ -1424,7 +1550,9 @@ def env_files(view, units, packaged=lambda p: True, usr_view=None, uid=0):
                 elif p not in pkg and not packaged(p):
                     pkg[p] = boot.text(p)
     # after each value's own refusal, which names the unit; a made path's rests on this (env_made_refusal)
-    bad = link_refusals(boot_links(view, usr_view, every=True))
+    if deferred:
+        raise deferred
+    bad = link_refusals(finals)
     if bad:
         raise SystemExit("unit rules: " + "\nunit rules: ".join(bad))
     return out, pkg
