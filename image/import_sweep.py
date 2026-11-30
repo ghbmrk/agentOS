@@ -18,11 +18,13 @@ initrd of the boot entry (OUT/initrd/, every cpio member).
 It also reads, for the openssl records (#5341), which files hold the name of a by-name OpenSSL cipher
 selector or spell GCM-SIV or KRB5KDF, as selecting AES-GCM-SIV takes one of its names (see CIPHER_NAMES
 and SPELT), and counts their references to each selector and their spellings.
-And, for the openssl QUIC records (#6671), it reads which files import or look up OpenSSL's QUIC entry
-points (QUIC_NAMES), which only the openssl CLI may, and its datagram or connect BIO constructors
-(DGRAM_NAMES), which only the files [dgram] names may (OPENSSL_USES).
+And, for the openssl QUIC records (#6671), it reads which files hold the name of an OpenSSL QUIC entry
+point (QUIC_NAMES), which only the openssl CLI may, or of a datagram or connect BIO constructor
+(DGRAM_NAMES), which only the files [dgram] names may (OPENSSL_USES), each group's definer aside (#6673).
 And, for the expat record (DEBIAN-CVE-2026-134703, #6545), which files load expat's wide build, libexpatw.so.1,
-which alone runs the UTF-16 converters the record accepts as unreached (EXPATW).
+which alone runs the UTF-16 converters the record accepts as unreached (EXPATW); and, for the pam record
+(DEBIAN-CVE-2026-137898, #6759), which files load libeconf, which a pam built with USE_ECONF reads its
+config through (LIBECONF).
 
 The JSON maps each place ("tree", and "initrd:<path>" for each initrd) to: "scanned", the ELF files read;
 "imports", each file importing an affected glibc symbol and those symbols; "lookups", each file that holds
@@ -38,12 +40,13 @@ file or symbolic link of the place answers to, and those names (each place's lin
 loader does; resolve()); "packed", each file whose code is not in its bytes as stored,
 and why (packed()); "cipher", each file whose bytes hold a CIPHER_NAMES or SPELT name and its references
 to each (cipher_sites); "sha256", the SHA-256 of each file reaching a group or held under "cipher";
-"quic" and "dgram", each file importing a name of that OPENSSL_USES group, or importing glibc's dlsym
-or dlvsym and holding one's name at the end of a string, and those names (#6671); "expatw", each file whose
+"quic" and "dgram", each file but that OPENSSL_USES group's definer (OPENSSL_DEFINER) holding one of its
+names at the end of a string, whatever it imports, and those names (#6671, #6673); "expatw", each file whose
 NEEDED closure holds a name or a library (by file name or SONAME) of expat's wide build, or, unless it is that
 build, whose bytes hold its name anywhere, terminated or not (a dlopen argument: Rust and Go literals carry no
 NUL), and those names and libraries (#6545; a static copy of expat is not told apart from the UTF-8 build, nor
-a name built at run time from pieces); "unread", each ELF file objdump failed on; and, for an initrd, "others", its executable members that are not ELF files. Only symbols bound to a GLIBC_ version count, so a library's own
+a name built at run time from pieces); "econf", the same for libeconf (#6759; a static copy of libeconf is not
+seen); "unread", each ELF file objdump failed on; and, for an initrd, "others", its executable members that are not ELF files. Only symbols bound to a GLIBC_ version count, so a library's own
 re_* names do not.
 
 --summary exits 1 when a claim the glibc records rest on stops holding: any file, in any place, imports
@@ -60,7 +63,8 @@ entry matches nothing; on any packed file; on any unresolved NEEDED name that no
 the file accepts (unresolved_refusals); when a file in "quic" or "dgram" matches no entry of the allow
 section of that name, or an entry matches no such file, so the openssl QUIC records' claim that only the files
 named there make a QUIC object or a datagram BIO is read from the tree (#6671); on any file in "expatw", so the expat record's "nothing loads the wide build" is read
-from the tree (#6545); and on an ALLOW it cannot read (read_allow). The control is the
+from the tree (#6545); on any file in "econf", so the pam record's "Debian builds pam without libeconf" is read
+from the tree (#6759); and on an ALLOW it cannot read (read_allow). The control is the
 scan itself: it also exits 1 when objdump failed on a file, the main tree or an initrd with executable
 members read no ELF file, the main tree has no importer of regcomp (bash and grep always import it), or no
 call site of EVP_CIPHER_fetch (libcryptsetup and libcrypto always hold one), no glibc, or no file carrying
@@ -139,8 +143,12 @@ DYNAMIC = re.compile(r"^\s+(NEEDED|SONAME)\s+(\S+)$")
 # [wrapper] entry can hold that library to its own names and a caller of the export is still read: OpenSSL
 # 3.5's libcrypto exports DSO_bind_func and DSO_global_lookup, which pass the name they are given to dlsym
 # (crypto/dso/dso_dlfcn.c), and DSO_METHOD_openssl, the table that holds both. Its other dlsym calls take
-# fixed names (provider_core.c, eng_dyn.c, conf_mod.c, the comp/ and rand_unix.c loaders).
-LOOKUP_FUNCS = ("dlsym", "dlvsym", "DSO_bind_func", "DSO_global_lookup", "DSO_METHOD_openssl")
+# fixed names (provider_core.c, eng_dyn.c, conf_mod.c, the comp/ and rand_unix.c loaders). systemd 257's
+# libsystemd-shared exports every symbol (src/shared/libshared.sym) and so dlsym_many_or_warn_sentinel and
+# dlopen_many_sym_or_warn_sentinel, which pass each name their caller gives to dlsym (src/basic/dlfcn-util.c;
+# #6484); its other dlsym calls take fixed names (userdb.c, tpm2-util.c).
+LOOKUP_FUNCS = ("dlsym", "dlvsym", "DSO_bind_func", "DSO_global_lookup", "DSO_METHOD_openssl",
+                "dlsym_many_or_warn_sentinel", "dlopen_many_sym_or_warn_sentinel")
 # glibc exports these only under a hidden compat version (misc/regexp.c, compat_symbol since 2.23), and
 # dlsym never returns a hidden version (elf/dl-lookup.c check_match), so only dlvsym can reach them.
 COMPAT_ONLY = ("step", "advance")
@@ -173,6 +181,13 @@ GLIBC_PATH = re.compile(r"^(/usr/lib/agentos/images/[^/]+)?/usr/lib/x86_64-linux
 # (a dlopen argument) that names it. libexpat1 installs the library itself; nothing may load it.
 EXPATW = re.compile(r"^libexpatw\.so(\.[0-9]+)*$")
 EXPATW_NAME = re.compile(rb"libexpatw\.so(?:\.[0-9]+)*")
+# libeconf, which pam reads its config through only when built with USE_ECONF (pam_econf_readconfig() for
+# pam_env, pam_modutil_search_key in libpam itself), the code DEBIAN-CVE-2026-137898 is in (#6759). Debian
+# builds pam without it; nothing may load it, wherever it is installed.
+LIBECONF = re.compile(r"^libeconf\.so(\.[0-9]+)*$")
+LIBECONF_NAME = re.compile(rb"libeconf\.so(?:\.[0-9]+)*")
+# Each library nothing may load (key in a place's record: file-name or SONAME pattern, by-name string).
+BANNED = {"expatw": (EXPATW, EXPATW_NAME), "econf": (LIBECONF, LIBECONF_NAME)}
 # A guest root in the main tree: a process there sees it as /, so its absolute links resolve under it.
 GUEST_ROOT = re.compile(r"^/usr/lib/agentos/images/[^/]+(?=/)")
 
@@ -213,11 +228,9 @@ def resolve(path, links, hops=40):
 # CLI (s_client -quic, which nothing on the box runs) reaching OpenSSL's QUIC stack. A QUIC connection,
 # listener or domain needs an SSL_CTX made with one of the QUIC methods (ssl/quic/quic_method.c, 3.5.9;
 # TLS_method and the other TLS and DTLS methods make no QUIC object), and SSL_new_listener is 3.5's
-# server entry. A file importing one, under any version or none, counts; so does a file importing dlsym or
-# dlvsym that holds one's name at the end of a NUL-terminated string (GNU ld may store a name as the tail
-# of a longer one), unless it defines that name itself: libssl, the one file implementing them, holds them
-# all in its own dynamic table (libcrypto the datagram BIO's, below). A static copy of OpenSSL is not
-# libssl3t64 and is outside these records.
+# server entry. A file holding one's name at the end of a NUL-terminated string counts (GNU ld may store a
+# name as the tail of a longer one; an import, under any version or none, is held so), but for libssl, the
+# one file implementing them (libcrypto the datagram BIO's, below; OPENSSL_DEFINER).
 QUIC_NAMES = ("OSSL_QUIC_client_method", "OSSL_QUIC_client_thread_method", "OSSL_QUIC_server_method",
               "SSL_new_listener")
 QUIC_RECORDS = "DEBIAN-CVE-2026-88822, -95691, -124709, -107494 and -84785"
@@ -238,6 +251,14 @@ OPENSSL_USES = {"quic": (QUIC_NAMES, "OpenSSL's QUIC entry points",
                          "the openssl QUIC records (%s)" % QUIC_RECORDS),
                 "dgram": (DGRAM_NAMES, "OpenSSL's datagram or connect BIO constructors",
                           "the DEBIAN-CVE-2026-88822 records")}
+# #6673 (Security 7157885119 item 1, L3 7157966663 item 4): a file holding a name counts, whatever it
+# imports: one importing no dlsym can hand the name to a loaded library's lookup helper, a static copy holds
+# the names, and a shim defining a name can forward it through dlsym(RTLD_NEXT, ...). So only each group's
+# definer is not counted: libssl for [quic], libcrypto for [dgram], each by its SONAME at the path Debian
+# installs it (as GLIBC_PATH), since a SONAME alone is any file's to claim. libssl still holds [dgram] names
+# (it imports BIO_s_connect and BIO_s_datagram and defines BIO_new_ssl_connect) and is listed there.
+OPENSSL_DEFINER = {"quic": "libssl.so.3", "dgram": "libcrypto.so.3"}
+OPENSSL_PATH = re.compile(r"^(/usr/lib/agentos/images/[^/]+)?/usr/lib/x86_64-linux-gnu/lib(ssl|crypto)\.so\.3$")
 OPENSSL_HELD = re.compile(b"(?:%s)(?=\0)" % b"|".join(n.encode() for names, _w, _r in OPENSSL_USES.values()
                                                       for n in names))
 
@@ -398,28 +419,16 @@ def unwrapped(places, wrappers):
     return out, sorted(set(errs), key=errs.index)
 
 
-def openssl_uses(path):
-    """({group: the names of that OPENSSL_USES group the ELF file at PATH imports or looks up, sorted} for each
-    group it uses; read). A file whose bytes end no string with one of the names is not read further. It looks
-    one up when it imports glibc's dlsym or dlvsym, holds the name (OPENSSL_HELD) and does not define it. READ
-    is False when objdump fails on it for any reason but its having no dynamic section, so a file it cannot
-    read is never counted clean."""
-    with open(path, "rb") as f:
-        held = {m.group().decode() for m in OPENSSL_HELD.finditer(f.read())}
-    if not held:
-        return {}, True
-    r = subprocess.run(["objdump", "-T", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, errors="replace")
-    imports, defines, dl = set(), set(), False
-    for line in r.stdout.splitlines():
-        t = line.split()
-        if t and t[-1] in held:
-            (imports if "*UND*" in t else defines).add(t[-1])
-        m = UND.search(line)
-        dl = dl or bool(m and m.group(2) in LOOKUP_FUNCS)
-    used = imports | (held - defines if dl else set())
-    groups = {g: sorted(used & set(names)) for g, (names, _w, _r) in OPENSSL_USES.items()}
-    return {g: n for g, n in groups.items() if n}, r.returncode == 0 or "not a dynamic object" in r.stderr
+def openssl_uses(data, shown, soname):
+    """{group: the names of that OPENSSL_USES group the bytes DATA of the file shown at SHOWN, with SONAME
+    (or None), hold at the end of a string, sorted} for each group it holds a name of (#6673): what it
+    imports, its lookups, its wrappers' and its own copy alike. Only a group's definer (OPENSSL_DEFINER) is
+    not counted in that group."""
+    held = {m.group().decode() for m in OPENSSL_HELD.finditer(data)}
+    groups = {g: sorted(held & set(names)) for g, (names, _w, _r) in OPENSSL_USES.items()
+              if not (soname == OPENSSL_DEFINER[g] and os.path.basename(shown) == soname
+                      and OPENSSL_PATH.match(shown))}
+    return {g: n for g, n in groups.items() if n}
 
 
 def own(v, p):
@@ -433,14 +442,16 @@ def sweep(files, links=None):
     to its target, so a NEEDED name a link answers to resolves to the file the link names (resolve()).
     Returns the place's record (module docstring)."""
     imports, needed, by_name, unread, cipher, digest = {}, {}, {}, [], {}, {}
-    dl, names, carries, glibc, opaque, sonames, wide_names = {}, {}, {}, {}, {}, {}, {}
+    dl, names, carries, glibc, opaque, sonames = {}, {}, {}, {}, {}, {}
+    banned_names = {k: {} for k in BANNED}
     uses = {g: {} for g in OPENSSL_USES}
     for shown, real in files.items():
         syms, needed[shown], soname, read, dl[shown], _static = read_elf(real)
         sonames[shown] = soname
         with open(real, "rb") as f:
             data = f.read()
-        wide_names[shown] = {m.group().decode() for m in EXPATW_NAME.finditer(data)}
+        for k, (_, by_string) in BANNED.items():
+            banned_names[k][shown] = {m.group().decode() for m in by_string.finditer(data)}
         digest[shown] = hashlib.sha256(data).hexdigest()
         names[shown] = {m.group().decode() for m in LOOKUP.finditer(data)}
         marks = sorted({name for mark, name in CARRIES.items() if mark in data})
@@ -454,10 +465,9 @@ def sweep(files, links=None):
         sites, disassembled = cipher_sites(real)
         if sites is not None:
             cipher[shown] = sites
-        groups, openssl_read = openssl_uses(real)
-        for g, used in groups.items():
+        for g, used in openssl_uses(data, shown, soname).items():
             uses[g][shown] = used
-        if not (read and disassembled and openssl_read):
+        if not (read and disassembled):
             unread.append(shown)
         if syms:
             imports[shown] = syms
@@ -487,15 +497,19 @@ def sweep(files, links=None):
                 todo += needed.get(lib, [])
         return seen if names else libs - {shown}
     reached = {shown: closure(shown) for shown in files}
-    # #6545: each file loading expat's wide build: a NEEDED name in its closure naming it, a library in its
-    # closure that is it (by file name or SONAME, so a link of another name still counts), or, for a file
-    # that is not itself the wide build, its name anywhere in its bytes (a dlopen argument; dlopen maps it by
+    # #6545, #6759: each file loading a BANNED library: a NEEDED name in its closure naming it, a library in
+    # its closure that is it (by file name or SONAME, so a link of another name still counts), or, for a file
+    # that is not itself that library, its name anywhere in its bytes (a dlopen argument; dlopen maps it by
     # name). No NUL is required after it: Rust and Go keep literals unterminated (L3 on #6733).
-    def is_wide(p):
-        return bool(EXPATW.match(os.path.basename(p)) or EXPATW.match(sonames.get(p) or ""))
-    expatw = {shown: sorted({n for n in closure(shown, True) if EXPATW.match(n)}
-                            | {lib for lib in reached[shown] if is_wide(lib)}
-                            | (set() if is_wide(shown) else wide_names[shown])) for shown in files}
+    def loaders(key):
+        pat = BANNED[key][0]
+
+        def is_it(p):
+            return bool(pat.match(os.path.basename(p)) or pat.match(sonames.get(p) or ""))
+        users = {shown: sorted({n for n in closure(shown, True) if pat.match(n)}
+                               | {lib for lib in reached[shown] if is_it(lib)}
+                               | (set() if is_it(shown) else banned_names[key][shown])) for shown in files}
+        return {p: w for p, w in sorted(users.items()) if w}
     # A NEEDED name no file or link of the place answers to (Security R4 on #6382): what that library would
     # import or look up is not read, so it fails unless an [unresolved] entry says why it never loads there.
     unresolved = {shown: sorted(set(n for n in needed[shown] if (root_of(shown), n) not in by_name))
@@ -517,7 +531,7 @@ def sweep(files, links=None):
             "carries": dict(sorted(carries.items())),
             "glibc": dict(sorted(glibc.items())), "packed": dict(sorted(opaque.items())),
             "unresolved": {p: n for p, n in sorted(unresolved.items()) if n},
-            "expatw": {p: w for p, w in sorted(expatw.items()) if w},
+            **{k: loaders(k) for k in BANNED},
             "unread": sorted(unread), "cipher": dict(sorted(cipher.items())),
             "sha256": {p: d for p, d in sorted(digest.items()) if p in pinned}, **{g: dict(sorted(u.items())) for g, u in uses.items()}}
 
@@ -649,6 +663,11 @@ def problems(places):
     errs += ["%s: %s loads expat's wide build (%s), which runs the UTF-16 converters DEBIAN-CVE-2026-134703 "
              "(#6542) accepts as unreached; drop that user or the library, or read its reach and amend the record"
              % (k, p, " ".join(w)) for k, v in places.items() for p, w in v.get("expatw", {}).items()]
+    # #6759: the pam record (DEBIAN-CVE-2026-137898) holds only while nothing loads libeconf.
+    errs += ["%s: %s loads libeconf (%s), which a pam built with USE_ECONF reads config through and which "
+             "DEBIAN-CVE-2026-137898 (#6757) accepts as not compiled in; drop that user or the library, or read "
+             "its reach and amend the record"
+             % (k, p, " ".join(w)) for k, v in places.items() for p, w in v.get("econf", {}).items()]
     # #6299: a file whose code is not in its bytes as stored can hide any import, lookup or copy.
     errs += ["%s: %s is packed (%s): its code cannot be read for imports, lookups or carried copies"
              % (k, p, why) for k, v in places.items() for p, why in v.get("packed", {}).items()]
@@ -865,11 +884,11 @@ def openssl_refusals(places, entries):
                 hit = [e for e in entries.get(g, []) if fnmatch.fnmatchcase(p, e)]
                 used.update(hit)
                 if not hit:
-                    errs.append("%s: %s imports or looks up %s (%s) and is not in import_sweep.allow [%s]; %s "
+                    errs.append("%s: %s holds the name of %s (%s) and is not in import_sweep.allow [%s]; %s "
                                 "rest on no other file doing so: review what it does with them, update those "
                                 "records, then add the entry: %s" % (place, p, what, " ".join(names), g, records, p))
         # L3 7157966663 item 3: an entry is also the control that this read still works.
-        errs += ["import_sweep.allow: [%s] %s matches no file importing or looking up %s; each entry is also "
+        errs += ["import_sweep.allow: [%s] %s matches no file holding the name of %s; each entry is also "
                  "the control that this scan still reads them, so remove it only once that file has left the "
                  "image or stopped using them, and otherwise treat the scan as broken" % (g, e, what)
                  for e in entries.get(g, []) if e not in used]
@@ -955,14 +974,14 @@ def summary(places):
         lines += ["  looks up through %s: %s" % (p, " ".join("%s=%s" % (lib, "+".join(f)) for lib, f in src.items()))
                   for p, src in v.get("through", {}).items()]
         lines += ["  unresolved %s: %s" % (p, " ".join(n)) for p, n in v.get("unresolved", {}).items()]
-        lines += ["  expatw %s: %s" % (p, " ".join(w)) for p, w in v.get("expatw", {}).items()]
+        lines += ["  %s %s: %s" % (k, p, " ".join(w)) for k in BANNED for p, w in v.get(k, {}).items()]
         cipher = v.get("cipher", {})
         lines.append("%s cipher: %d files hold a by-name cipher selector or spell %s"
                      % (place, len(cipher), " or ".join(SPELT)))
         lines += ["  sites %s" % entry_line(p, v.get("sha256", {}).get(p), s) for p, s in cipher.items()]
         for g, (_names, what, _records) in OPENSSL_USES.items():
             u = v.get(g, {})
-            lines.append("%s %s: %d files import or look up %s" % (place, g, len(u), what))
+            lines.append("%s %s: %d files hold the name of %s" % (place, g, len(u), what))
             lines += ["  %s %s: %s" % (g, p, " ".join(names)) for p, names in u.items()]
     return lines
 
