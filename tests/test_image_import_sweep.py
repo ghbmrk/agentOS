@@ -1042,9 +1042,10 @@ class UnimportedReachTest(unittest.TestCase):
             cc(name + ".c", code, cls.tree / "usr/sbin" / name, "-static", "-s")
         cc("pie.c", STATIC_GLOB, cls.tree / "usr/sbin/spie", "-static-pie", "-fPIE", "-s")
         cc("marks.c", MARKS_ONLY, cls.tree / "usr/bin/marks")
-        # It calls puts, so it names libc.so.6 (a library calling nothing in libc names no library).
+        # It calls puts, so it names libc.so.6 (a library calling nothing in libc names no library). It has
+        # a SONAME of its own (#6449), so the glibc exemption is read for a library that has one.
         cc("libmarks.c", "#include <stdio.h>\n" + MARKS_ONLY.replace("return m[c][0];", "return puts(m[c]);")
-           .replace("main", "f"), lib / "libmarks.so.1", "-shared", "-fPIC")
+           .replace("main", "f"), lib / "libmarks.so.1", "-shared", "-fPIC", "-Wl,-soname,libmarks.so.1")
         cc("interp.c", INTERP_ONLY, cls.tree / "usr/bin/interp", "-nostdlib", "-pie", "-fPIE",
            "-Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2")
         cc("lookup.c", LOOKS_UP, cls.tree / "usr/bin/lookup", "-ldl")
@@ -1078,6 +1079,15 @@ class UnimportedReachTest(unittest.TestCase):
         for p in ("/usr/bin/marks", "/usr/lib/libmarks.so.1", "/usr/bin/interp"):
             self.assertNotIn(p, got["imports"])
         self.assertEqual((got["unread"], got["packed"]), ([], {}))
+
+    def test_a_library_with_a_soname_is_no_glibc(self):
+        # #6449: the glibc exemption from carries is by SONAME and path, so a library that has a SONAME of
+        # its own (not libc.so.6) is held to the marks it carries; marks and interp cover a file with none.
+        soname = sweep.read_elf(str(self.tree / "usr/lib/libmarks.so.1"))[2]
+        self.assertEqual(soname, "libmarks.so.1")
+        got = self.got["tree"]
+        self.assertIn("/usr/lib/libmarks.so.1", got["carries"])
+        self.assertNotIn("/usr/lib/libmarks.so.1", got["glibc"])
 
     def test_lookups_are_whole_group_names_beside_dlsym(self):
         got = self.got["tree"]
