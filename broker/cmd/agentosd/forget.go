@@ -331,7 +331,7 @@ func (f forgetFound) Text() string {
 	} else {
 		line := fmt.Sprintf("Found %s named %s", plural(f.Items, "item"), f.Name)
 		if len(f.Kinds) > 0 {
-			line += " (" + kindList(f.Kinds) + ")"
+			line += " (" + kernelsock.KindList(f.Kinds) + ")"
 		}
 		out = append(out, line+". Confirm to forget them.")
 	}
@@ -339,15 +339,6 @@ func (f forgetFound) Text() string {
 		out = append(out, fmt.Sprintf("Some things could not be checked, so anything named %s in them is still kept.", f.Name))
 	}
 	return strings.Join(out, " ")
-}
-
-// kindList is counts by kind, as the readback shows them: "message 3, photo 1".
-func kindList(kinds map[string]int) string {
-	var out []string
-	for _, k := range slices.Sorted(maps.Keys(kinds)) {
-		out = append(out, fmt.Sprintf("%s %d", k, kinds[k]))
-	}
-	return strings.Join(out, ", ")
 }
 
 // kept says the result left some of what was found kept: nothing erased,
