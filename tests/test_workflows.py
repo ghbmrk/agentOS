@@ -1014,6 +1014,17 @@ def soak_env_problems(ci, soak):
     timeouts = lambda body: re.findall(r"go test [^\n]*?-timeout (\S+)", body)
     if not timeouts(job) or set(timeouts(job)) != set(timeouts(race)):
         problems.append("go test timeouts %r, ci's %r" % (timeouts(job), timeouts(race)))
+    # CI-soak-green-fu (#6728): CI makes a test fail, not skip, on a missing tool only where its
+    # AGENTOS_REQUIRE_* key is set, so both test steps set the same keys.
+    names = ("Tests (race detector)", "Soak (full runs, shuffled, until time is up)")
+    tests = [body.split("      - name: %s\n" % n, 1) for body, n in zip((race, job), names)]
+    if any(len(t) < 2 for t in tests):
+        problems.append("no test step named %r in broker-race and %r in soak" % names)
+    else:
+        race_keys, soak_keys = (set(re.findall(r"\b(AGENTOS_REQUIRE_\w+)\s*[:=]", re.split(r"\n      - ", t[1], maxsplit=1)[0]))
+                                for t in tests)
+        problems += ["soak lacks %s" % k for k in sorted(race_keys - soak_keys)]
+        problems += ["broker-race lacks %s" % k for k in sorted(soak_keys - race_keys)]
     return problems
 
 
@@ -1026,6 +1037,45 @@ def soak_target_problems(soak, broker):
         if not re.search(r"(?m)^func %s\(\w+ \*testing\.F\)" % target, src):
             problems.append("%s %s" % (pkg, target))
     return problems
+
+
+# CI-soak-green-fu (#6728): each broker Fuzz function that no soak.yml matrix entry runs, and why.
+# ci's `go test` runs every one's seed corpus; only the matrix fuzzes for hours.
+_SLOT = "reads bytes from outside the trusted base; waits for a soak slot (one 3 h target at a time, #6854)"
+_OLD = "old core, frozen and being deleted (D-139)"
+_MODEL = "a model check of the package's own state over generated operations, not a parser of outside bytes"
+SOAK_UNFUZZED = {
+    "camwire FuzzBundle": _SLOT, "camwire FuzzFrame": _SLOT, "camwire FuzzManifest": _SLOT,
+    "clerk/camera FuzzStatusFrame": _SLOT, "clerk/devslot FuzzWire": _SLOT,
+    "clerk/homekit FuzzAccessoriesJSON": _SLOT, "clerk/homekit FuzzResponse": _SLOT,
+    "clerk/homekit FuzzSessionFrame": _SLOT, "clerk/homekit FuzzSessionRoundTrip": _SLOT,
+    "clerk/homekit FuzzTLV8": _SLOT, "clerk/inbox FuzzPostURL": _SLOT,
+    "clerk/inbox/imapsmtp FuzzPreauth": _SLOT, "clerk/inbox/imapsmtp FuzzServerFraming": _SLOT,
+    "clerk/inbox/imapsmtp FuzzTheFilter": _SLOT, "clerk/seal FuzzParse": _SLOT,
+    "clerk/withings FuzzReassemble": _SLOT, "cmd/agentos-camdecode/camdecode FuzzH264Feed": _SLOT,
+    "cmd/agentos-camdecode/camdecode FuzzThermalFrame": _SLOT, "edgelink FuzzReadFrame": _SLOT,
+    "enforcer/channel FuzzParse": _SLOT, "enforcer/mdns FuzzParse": _SLOT, "enforcer/radio FuzzUp": _SLOT,
+    "enforcer/radio/ble FuzzDecode": _SLOT, "netguard FuzzCheck": _SLOT, "netguard FuzzSourcesRead": _SLOT,
+    "speech FuzzClient": _SLOT, "vision FuzzVisionReply": _SLOT,
+    "grants FuzzApprovals": _OLD, "vault FuzzSlots": _OLD,
+    "localsrv FuzzSessions": _MODEL, "netguard FuzzGatewayPolicy": _MODEL, "test/keydiff FuzzKeyDiff": _MODEL,
+}
+
+
+def soak_coverage_problems(soak, broker, unfuzzed):
+    """Broker Fuzz functions in neither the soak fuzz matrix nor `unfuzzed`, and `unfuzzed`
+    entries that the matrix runs or that name no Fuzz function; empty when none."""
+    found = set()
+    for f in broker.rglob("*_test.go"):
+        rel = f.parent.relative_to(broker)
+        if rel.parts[:1] in (("vendor",), ("third_party",)):
+            continue
+        found |= {"%s %s" % (rel.as_posix(), t) for t in
+                  re.findall(r"(?m)^func (Fuzz\w*)\(\w+ \*testing\.F\)", f.read_text())}
+    matrix = {"%s %s" % m for m in re.findall(r"\{ pkg: ([\w/-]+), target: (\w+) \}", job_body(soak, "fuzz"))}
+    return (["not fuzzed and not listed: %s" % t for t in sorted(found - matrix - set(unfuzzed))]
+            + ["listed but in the matrix: %s" % t for t in sorted(matrix & set(unfuzzed))]
+            + ["listed but no such Fuzz function: %s" % t for t in sorted(set(unfuzzed) - found)])
 
 
 def step_script(text, job, step):
@@ -2037,6 +2087,17 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotEqual(soak_env_problems(ci, bad), [])
         newtool = ci.replace("run: sudo apt-get $APT_OPTS install -yq dnsmasq-base", "run: sudo apt-get $APT_OPTS install -yq newtool", 1)
         self.assertEqual(soak_env_problems(newtool, soak), ["soak lacks newtool"])
+        # CI-soak-green-fu (#6728, Potency 1 on #6725): a REQUIRE key on one test step and not the other.
+        env = '\n          AGENTOS_REQUIRE_SWTPM: "1"\n'
+        self.assertEqual(soak_env_problems(ci.replace(env, env + '          AGENTOS_REQUIRE_SYSTEMD: "1"\n', 1), soak),
+                         ["soak lacks AGENTOS_REQUIRE_SYSTEMD"])
+        self.assertEqual(soak_env_problems(ci, soak.replace(env, env + '          AGENTOS_REQUIRE_BWRAP: "1"\n', 1)),
+                         ["broker-race lacks AGENTOS_REQUIRE_BWRAP"])
+        self.assertEqual(soak_env_problems(ci, soak.replace(env, "\n", 1)), ["soak lacks AGENTOS_REQUIRE_SWTPM"])
+        inline = "        run: AGENTOS_REQUIRE_IPV6=1 python3 -I ../tools/race_reads.py run"
+        self.assertEqual(soak_env_problems(ci.replace("        run: python3 -I ../tools/race_reads.py run", inline, 1), soak),
+                         ["soak lacks AGENTOS_REQUIRE_IPV6"])
+        self.assertNotEqual(soak_env_problems(ci, soak.replace("      - name: Soak (full runs", "      - name: Run (full runs", 1)), [])
 
     def test_soak_failures_become_annotations(self):
         # CI-soak-green (#190): run 54's race failures were readable only from its artifact and step
@@ -2079,6 +2140,25 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(soak_target_problems(bad, broker), ["mail FuzzParse"])
         bad = soak.replace("target: FuzzParseReply }", "target: FuzzGone }", 1)
         self.assertEqual(soak_target_problems(bad, broker), ["owner FuzzGone"])
+
+    def test_soak_fuzzes_or_lists_every_fuzz_target(self):
+        # CI-soak-green-fu (#6728, Potency 3 on #6725): 33 broker Fuzz functions, the imapsmtp mail
+        # parsers among them, were in no matrix entry and nothing said so. Each is now fuzzed or listed.
+        broker = WORKFLOWS.parent.parent / "broker"
+        soak = (WORKFLOWS / "soak.yml").read_text()
+        self.assertEqual(soak_coverage_problems(soak, broker, SOAK_UNFUZZED), [])
+        self.assertTrue(all(SOAK_UNFUZZED.values()))
+        entry = "          - { pkg: clerk/inbox/imapsmtp, target: FuzzIMAPReplies }\n"
+        self.assertIn(entry, soak)
+        self.assertEqual(soak_coverage_problems(soak.replace(entry, "", 1), broker, SOAK_UNFUZZED),
+                         ["not fuzzed and not listed: clerk/inbox/imapsmtp FuzzIMAPReplies"])
+        self.assertEqual(soak_coverage_problems(soak, broker, {**SOAK_UNFUZZED, "owner FuzzParseReply": "x"}),
+                         ["listed but in the matrix: owner FuzzParseReply"])
+        self.assertEqual(soak_coverage_problems(soak, broker, {**SOAK_UNFUZZED, "mail FuzzParse": "x"}),
+                         ["listed but no such Fuzz function: mail FuzzParse"])
+        unlisted = dict(SOAK_UNFUZZED)
+        del unlisted["clerk/homekit FuzzTLV8"]
+        self.assertEqual(soak_coverage_problems(soak, broker, unlisted), ["not fuzzed and not listed: clerk/homekit FuzzTLV8"])
 
     def test_steps_finds_steps(self):
         sample = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          x: 1\n      - run: echo\n"
