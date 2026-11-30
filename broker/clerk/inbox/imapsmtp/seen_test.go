@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -274,16 +276,14 @@ func TestAStalledHandshakeTimesOut(t *testing.T) {
 // A dial that fails, refused or never answered until the timeout, says the
 // server could not be reached, not that it stopped answering; a dial the
 // address policy refuses says so instead (TestMailDialsRefusePrivateAndReboundAnswers).
+// The refusal is the error a dialer returns for a reset SYN, built here
+// rather than dialed at a closed port: a freed port can be taken by another
+// test's listener before the dial reaches it.
 func TestADialThatFailsSaysTheServerWasNotReached(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := ln.Addr().String()
-	ln.Close()
 	for name, connect := range map[string]func(ctx context.Context, network string) (net.Conn, error){
-		"refused": func(ctx context.Context, network string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, closed)
+		"refused": func(_ context.Context, network string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: network, Addr: &net.TCPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 993},
+				Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 		},
 		"silent": func(ctx context.Context, _ string) (net.Conn, error) {
 			<-ctx.Done()
