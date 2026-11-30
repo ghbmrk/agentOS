@@ -5184,7 +5184,7 @@ class TreeLinkTmpfilesTest(unittest.TestCase):
         self.assertEqual(refused, [])
         # Pinned: the eight agentos entries SERVICE_DIRS no longer lists, the two root units' own, and the wipe's record (#6094).
         self.assertEqual(sorted(made), sorted((
-            "var/lib/agentos-localui", "var/lib/agentos-egress", "run/agentos-egress", "run/agentos-localui",
+            "var/lib/agentos-localui", "var/lib/agentos-egress", "run/agentos-egress", "run/agentos-port1",
             "run/agentos-mail", "run/agentos-link", "run/agentos-camera", "run/agentos-homekit",
             "var/lib/agentos-store", "var/lib/agentos/modem", "var/lib/agentos-wipe")))
 
@@ -7112,7 +7112,8 @@ class SetupServicesTest(unittest.TestCase):
             "ProtectProc": ["invisible"], "PrivateIPC": ["yes"], "RemoveIPC": ["yes"],
             "DevicePolicy": ["closed"], "DeviceAllow": ["/dev/tpmrm0 rw"],
             "RestrictAddressFamilies": ["AF_UNIX AF_INET AF_INET6 AF_NETLINK"],
-            "ExecStartPre": ["+/usr/lib/agentos/drive-id check", "+/usr/lib/agentos/egress-setup"],
+            # #6899: its root steps are agentos-egress-root.service's, under the type-wide bpf deny.
+            "ExecStartPre": [], "ExecStopPost": [],
             "AmbientCapabilities": [], "PrivateDevices": [],
             # Not ProcSubset=pid: netguard learns the gateway from /proc/net/route (B3 on #1302).
             "ProcSubset": [],
@@ -7254,7 +7255,9 @@ class SetupServicesTest(unittest.TestCase):
         s = ini(UNITS / "agentos-egress-setup.service")
         self.assertEqual(s["Service"]["Type"], "oneshot")
         self.assertEqual(s["Service"]["ExecStart"], "/usr/lib/agentos/egress-setup --restart")
-        self.assertIn("+/usr/lib/agentos/egress-setup", ini(UNITS / "agentos-egress.service")["Service"]["ExecStartPre"])
+        # Before each start of the vault process too, as root, in its root unit (#6899).
+        self.assertEqual(settings(UNITS / "agentos-egress-root.service")["ExecStart"],
+                         ["/usr/lib/agentos/drive-id check", "/usr/lib/agentos/egress-setup"])
 
     def test_the_setup_vault_s_oneshot_is_sandboxed(self):
         # #1387: the root oneshot keeps only what egress-setup uses (a lock and a temporary directory
@@ -7625,6 +7628,11 @@ UNIT_DEVICES = {
     "agentos-keeper-camera.service": ("agentos-camera", "private"),
     "agentos-keeper-homekit.service": ("agentos-homekit", "private"),
     "agentos-keeper-link-capture.service": ("root", "private"),
+    # The root steps' own units (#6899): fixed root commands, which open no device.
+    "agentos-keeper-link-capture-root.service": ("root", "closed"),
+    "agentos-link-root.service": ("root", "closed"),
+    "agentos-localui-root.service": ("root", "closed"),
+    "agentos-egress-root.service": ("root", "closed"),
     "agentos-keeper-wipe.service": ("root", "closed"),
     "agentos-link.service": ("agentos-link", "private"),
     "agentos-modem-env.service": ("root", "private"),
@@ -7932,17 +7940,23 @@ class EdgeLinkUnitsTest(unittest.TestCase):
                 self.assertEqual(iface, link["Link"]["Name"])
                 self.assertIn("    iifname @link tcp dport %s accept\n" % port, rules)
                 self.assertIn("{ \"%s\" }" % iface, LINK_ADMIT)
-                s = settings(unit)
-                # Full privileges for the one nft step, so neither process holds CAP_NET_ADMIN.
-                self.assertEqual(s["ExecStartPre"], ["+" + LINK_ADMIT])
+                # The nft steps run as root in the unit's root oneshot (#6899), bound to it and ordered before
+                # it, so neither process holds CAP_NET_ADMIN and neither step leaves the type-wide bpf deny.
+                root = unit.with_name(unit.name.replace(".service", "-root.service"))
+                s = settings(root)
+                self.assertEqual(s["ExecStart"], [LINK_ADMIT])
+                self.assertEqual((s["BindsTo"], s["Before"]), ([unit.name], [unit.name]))
+                self.assertEqual(settings(unit).get("ExecStartPre", []) + settings(unit).get("ExecStopPost", []), [])
                 # The capture empties the set only before the store: after it, the served unit owns the
                 # set, and the capture's exit must not race the served unit's admit (#3834 Security).
                 close = LINK_CLOSE if unit == LINK_SERVED else \
                     "/usr/bin/sh -c '[ -e %s ] || exec %s'" % (arg(self.cap, "store"), LINK_CLOSE)
-                self.assertEqual(s["ExecStopPost"], ["+" + close])
-                u = ini(unit)["Unit"]
-                self.assertIn("agentos-inbound.service", u["Requires"].split())
-                self.assertIn("agentos-inbound.service", u["After"].split())
+                self.assertEqual(s["ExecStopPost"], [close])
+                for u in (ini(unit)["Unit"], ini(root)["Unit"]):
+                    self.assertIn("agentos-inbound.service", u["Requires"].split())
+                    self.assertIn("agentos-inbound.service", u["After"].split())
+                self.assertIn(root.name, ini(unit)["Unit"]["Requires"].split())
+                self.assertIn(root.name, ini(unit)["Unit"]["After"].split())
         # The link's network: the fixed address, and nothing taken from or sent to the edge.
         self.assertEqual(dict(net["Network"]), {"DHCP": "no", "LinkLocalAddressing": "no", "Address": "fe80::1/64",
                                                 "IPv6AcceptRA": "no", "LLDP": "no", "EmitLLDP": "no"})

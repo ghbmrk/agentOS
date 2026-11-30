@@ -327,16 +327,18 @@ class NoRoutingThroughTheDrop(unittest.TestCase):
         self.assertFalse(reaches(LAN, "192.0.2.3"), "the box bridged a home host to another link")
 
 
-LINK_UNIT = ROOT / "image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-link.service"
+# The link unit's firewall steps, in its root unit since #6899: ExecStart= before each start, ExecStopPost= at
+# every stop.
+LINK_UNIT = ROOT / "image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-link-root.service"
 EDGE = "agentos-t-edge"
 
 
 def unit_command(unit, key):
-    """The one KEY= command of UNIT, as the argv systemd runs, its "+" taken off."""
+    """The one KEY= command of UNIT, as the argv systemd runs."""
     import shlex
     lines = [l.split("=", 1)[1] for l in unit.read_text().splitlines() if l.startswith(key + "=")]
     assert len(lines) == 1, lines
-    return shlex.split(lines[0].lstrip("+"))
+    return shlex.split(lines[0])
 
 
 @unittest.skipUnless(os.geteuid() == 0 and shutil.which("ip") and shutil.which("nft"),
@@ -405,8 +407,8 @@ class EdgeLinkOnTheLinkOnly(unittest.TestCase):
             self.assertFalse(reaches(EDGE, addr, self.LINK_PORT), "the empty link set admits %s" % addr)
         self.assertFalse(self.reply_on_link(), "a reply on the link passed with the link set empty")
         # The unit's start: the link's port answers the edge on the link, and nothing else does.
-        self.run_unit("ExecStartPre")
-        self.run_unit("ExecStartPre")
+        self.run_unit("ExecStart")
+        self.run_unit("ExecStart")
         listed = sh("nft", "list", "set", "inet", "agentos_inbound", "link", ns=BOX).stdout
         self.assertIn('elements = { "agentos-link" }', listed)
         for addr in self.edge_addrs():
@@ -433,7 +435,7 @@ class EdgeLinkOnTheLinkOnly(unittest.TestCase):
         # bound to the device and start again with it (tests/test_image.py); the firewall's link rules
         # match the name, so the new device gets the same port and the same drop.
         sh("nft", "-f", str(RULES), ns=BOX)
-        self.run_unit("ExecStartPre")
+        self.run_unit("ExecStart")
         self.assertTrue(reaches(EDGE, "198.51.100.1", self.LINK_PORT), "control: before the replug")
         sh("ip", "link", "del", "agentos-link", ns=BOX)
         sh("ip", "link", "add", "agentos-link", "netns", BOX, "type", "veth", "peer", "name", "e0", "netns", EDGE)

@@ -1,0 +1,37 @@
+# agentos-localui.service's root step (IMG-bpf-allowed-empty, #6899; HW12-port1-set): the inbound
+# firewall boots with the page's ports closed on every link, and agentos-port1, as root, takes port 1:
+# it refuses a radio or a missing link, makes port 1 the page set's only element, and writes its name
+# to /run/agentos-port1/port1, which the page reads; the page serves only if that is its port 1. It is
+# its own small binary, so the trusted core counts what root runs (tools/trusted_core.txt, #5678), and
+# it runs in a unit of its own rather than as a "+" line of the page's, so it stays under the type-wide
+# bpf deny (service.d/99-agentos-bpf.conf) like every other command. Bound to the page and ordered
+# before it: each start of the page, restarts included, runs it first, and every stop of the page,
+# failed starts included, empties the set. It passes no -iface: the manager's environment
+# (DefaultEnvironment=, systemd.setenv=) could fill a variable and choose the link the firewall opens
+# (#4816). A test harness replaces the line in a drop-in of its own.
+[Unit]
+Description=agentOS owner page's port 1 step
+Requires=agentos-inbound.service
+After=agentosd.service agentos-egress.service agentos-localui-claim.service agentos-inbound.service agentos-keeper-pageca.service
+BindsTo=agentos-localui.service
+Before=agentos-localui.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Root's, readable by the page; made afresh for each start and removed at each stop.
+RuntimeDirectory=agentos-port1
+RuntimeDirectoryMode=0755
+ExecStart=/usr/lib/agentos/agentos-port1 -port1-file /run/agentos-port1/port1
+ExecStopPost=/usr/sbin/nft flush set inet agentos_inbound page
+# A box without exactly one fixed PCI Ethernet port has no port 1 yet: this unit retries, and its start
+# starts the page again (BindsTo=), which serves nothing until port 1 is admitted.
+Restart=on-failure
+RestartSec=5
+# The page's mask: none of the broker's state.
+TemporaryFileSystem=/var/lib/agentos:ro
+DevicePolicy=closed
+IPAddressDeny=any
+# No code from writable storage (UPD-10): only the read-only, verity-checked /usr executes.
+NoExecPaths=/
+ExecPaths=/usr

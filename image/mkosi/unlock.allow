@@ -8,11 +8,14 @@
 # "start agentos-keeper-kernel.service" the root, and "generator G failed" a generator that found nothing
 # to read in the build's tree. Regenerate with, as root, after an image build:
 #   python3 image/unlock_graph.py --allowlist OUT VERSION > image/mkosi/unlock.allow
+restart agentos-egress-root.service Restart on-failure
 restart agentos-egress-setup.service TriggeredBy agentos-egress-setup.path
 restart agentos-egress.service Restart on-failure
 restart agentos-keeper-enroll.service TriggeredBy agentos-keeper-enroll.path
 restart agentos-keeper-kernel.service Restart on-failure
+restart agentos-keeper-link-capture-root.service Restart on-failure
 restart agentos-keeper-link-capture.service Restart on-failure
+restart agentos-link-root.service Restart on-failure
 restart agentos-link.service Restart on-failure
 restart agentos-modem-env.service TriggeredBy agentos-modem-env.path
 restart agentos-reboot.service TriggeredBy agentos-reboot.timer
@@ -41,16 +44,23 @@ start -.slice Requires from sys-kernel-config.mount
 start -.slice Requires from sys-kernel-debug.mount
 start -.slice Requires from sys-kernel-tracing.mount
 start -.slice Requires from system.slice
+start agentos-egress-root.service Requires from agentos-egress.service
+start agentos-egress.service BindsTo from agentos-egress-root.service
 start agentos-egress.service Wants from agentosd.service
 start agentos-fallback.service OnFailure from agentos-health.service
+start agentos-inbound.service Requires from agentos-egress-root.service
 start agentos-inbound.service Requires from agentos-egress.service
+start agentos-inbound.service Requires from agentos-keeper-link-capture-root.service
 start agentos-inbound.service Requires from agentos-keeper-link-capture.service
+start agentos-inbound.service Requires from agentos-link-root.service
 start agentos-inbound.service Requires from agentos-link.service
 start agentos-inbound.service Requires from agentosd.service
 start agentos-inbound.service Requires from systemd-resolved.service
 start agentos-inbound.service Wants from sysinit.target
 start agentos-keeper-kernel.service
 start agentos-keeper-kernel.service Wants from agentos-keeper-enroll.service
+start agentos-keeper-link-capture-root.service Requires from agentos-keeper-link-capture.service
+start agentos-keeper-link-capture.service BindsTo from agentos-keeper-link-capture-root.service
 start agentos-keeper-link-capture.service Wants from sys-subsystem-net-devices-agentos\x2dlink.device
 start agentos-keeper-pageca.service Wants from agentos-keeper-enroll.service
 start agentos-keeper-wipe.service Wants from agentos-keeper-enroll.service
@@ -58,9 +68,12 @@ start agentos-keeper-wipe.service Wants from agentos-keeper-link-capture.service
 start agentos-keeper-wipe.service Wants from agentos-keeper-pageca.service
 start agentos-keeper.slice Requires from agentos-keeper-enroll.service
 start agentos-keeper.slice Requires from agentos-keeper-kernel.service
+start agentos-keeper.slice Requires from agentos-keeper-link-capture-root.service
 start agentos-keeper.slice Requires from agentos-keeper-link-capture.service
 start agentos-keeper.slice Requires from agentos-keeper-pageca.service
 start agentos-keeper.slice Requires from agentos-keeper-wipe.service
+start agentos-link-root.service Requires from agentos-link.service
+start agentos-link.service BindsTo from agentos-link-root.service
 start agentos-link.service Wants from agentos-keeper-kernel.service
 start agentos-link.service Wants from sys-subsystem-net-devices-agentos\x2dlink.device
 start agentos-mor.service Wants from sysinit.target
@@ -101,12 +114,15 @@ start sys-kernel-debug.mount Wants from sysinit.target
 start sys-kernel-tracing.mount Wants from sysinit.target
 start sys-subsystem-net-devices-agentos\x2dlink.device BindsTo from agentos-keeper-link-capture.service
 start sys-subsystem-net-devices-agentos\x2dlink.device BindsTo from agentos-link.service
+start sysinit.target Requires from agentos-egress-root.service
 start sysinit.target Requires from agentos-egress-setup.service
 start sysinit.target Requires from agentos-egress.service
 start sysinit.target Requires from agentos-fallback.service
 start sysinit.target Requires from agentos-keeper-enroll.service
 start sysinit.target Requires from agentos-keeper-kernel.service
+start sysinit.target Requires from agentos-keeper-link-capture-root.service
 start sysinit.target Requires from agentos-keeper-link-capture.service
+start sysinit.target Requires from agentos-link-root.service
 start sysinit.target Requires from agentos-link.service
 start sysinit.target Requires from agentos-modem-env.service
 start sysinit.target Requires from agentos-reboot.service
@@ -122,10 +138,12 @@ start system-modprobe.slice Requires from modprobe@dm_mod.service
 start system-modprobe.slice Requires from modprobe@efi_pstore.service
 start system-modprobe.slice Requires from modprobe@fuse.service
 start system-modprobe.slice Requires from modprobe@loop.service
+start system.slice Requires from agentos-egress-root.service
 start system.slice Requires from agentos-egress-setup.service
 start system.slice Requires from agentos-egress.service
 start system.slice Requires from agentos-fallback.service
 start system.slice Requires from agentos-inbound.service
+start system.slice Requires from agentos-link-root.service
 start system.slice Requires from agentos-link.service
 start system.slice Requires from agentos-modem-env.service
 start system.slice Requires from agentos-mor.service
@@ -261,9 +279,14 @@ stop agentos-drill-report.service RequiredBy from system.slice
 stop agentos-drive-id.service RequiredBy from boot-complete.target
 stop agentos-drive-id.service RequiredBy from sysinit.target
 stop agentos-drive-id.service RequiredBy from system.slice
+stop agentos-egress-root.service BoundBy from agentos-egress.service
+stop agentos-egress-root.service RequiredBy from agentos-inbound.service
+stop agentos-egress-root.service RequiredBy from sysinit.target
+stop agentos-egress-root.service RequiredBy from system.slice
 stop agentos-egress-setup.path RequiredBy from sysinit.target
 stop agentos-egress-setup.service RequiredBy from sysinit.target
 stop agentos-egress-setup.service RequiredBy from system.slice
+stop agentos-egress.service RequiredBy from agentos-egress-root.service
 stop agentos-egress.service RequiredBy from agentos-inbound.service
 stop agentos-egress.service RequiredBy from sysinit.target
 stop agentos-egress.service RequiredBy from system.slice
@@ -283,8 +306,13 @@ stop agentos-keeper-homekit.service RequiredBy from agentos-keeper.slice
 stop agentos-keeper-homekit.service RequiredBy from sysinit.target
 stop agentos-keeper-kernel.service RequiredBy from agentos-keeper.slice
 stop agentos-keeper-kernel.service RequiredBy from sysinit.target
+stop agentos-keeper-link-capture-root.service BoundBy from agentos-keeper-link-capture.service
+stop agentos-keeper-link-capture-root.service RequiredBy from agentos-inbound.service
+stop agentos-keeper-link-capture-root.service RequiredBy from agentos-keeper.slice
+stop agentos-keeper-link-capture-root.service RequiredBy from sysinit.target
 stop agentos-keeper-link-capture.service BoundBy from sys-subsystem-net-devices-agentos\x2dlink.device
 stop agentos-keeper-link-capture.service RequiredBy from agentos-inbound.service
+stop agentos-keeper-link-capture.service RequiredBy from agentos-keeper-link-capture-root.service
 stop agentos-keeper-link-capture.service RequiredBy from agentos-keeper.slice
 stop agentos-keeper-link-capture.service RequiredBy from sysinit.target
 stop agentos-keeper-mail.service RequiredBy from agentos-keeper.slice
@@ -296,14 +324,24 @@ stop agentos-keeper-setup.socket RequiredBy from sysinit.target
 stop agentos-keeper-setup.socket RequiredBy from system.slice
 stop agentos-keeper-wipe.service RequiredBy from agentos-keeper.slice
 stop agentos-keeper.slice RequiredBy from agentos.slice
+stop agentos-link-root.service BoundBy from agentos-link.service
+stop agentos-link-root.service RequiredBy from agentos-inbound.service
+stop agentos-link-root.service RequiredBy from sysinit.target
+stop agentos-link-root.service RequiredBy from system.slice
 stop agentos-link.service BoundBy from sys-subsystem-net-devices-agentos\x2dlink.device
 stop agentos-link.service RequiredBy from agentos-inbound.service
+stop agentos-link.service RequiredBy from agentos-link-root.service
 stop agentos-link.service RequiredBy from sysinit.target
 stop agentos-link.service RequiredBy from system.slice
 stop agentos-localui-claim.service RequiredBy from sysinit.target
 stop agentos-localui-claim.service RequiredBy from system.slice
+stop agentos-localui-root.service BoundBy from agentos-localui.service
+stop agentos-localui-root.service RequiredBy from agentos-inbound.service
+stop agentos-localui-root.service RequiredBy from sysinit.target
+stop agentos-localui-root.service RequiredBy from system.slice
 stop agentos-localui.service RequiredBy from agentos-inbound.service
 stop agentos-localui.service RequiredBy from agentos-localui-claim.service
+stop agentos-localui.service RequiredBy from agentos-localui-root.service
 stop agentos-localui.service RequiredBy from agentosd.service
 stop agentos-localui.service RequiredBy from sysinit.target
 stop agentos-localui.service RequiredBy from system.slice

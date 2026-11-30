@@ -1,0 +1,30 @@
+# agentos-link.service's root steps (IMG-bpf-allowed-empty, #6899): the link's port opens in the inbound
+# firewall only while the link runs (netguard Link). The link's process holds no CAP_NET_ADMIN, so these
+# run as root, in a unit of their own rather than as "+" lines of the link's, so they stay under the
+# type-wide bpf deny (service.d/99-agentos-bpf.conf) like every other command. Bound to the link and
+# ordered before it: each start of the link, restarts included, runs ExecStart= first (it makes the link
+# interface the link set's only element in one nft transaction), and every stop of the link, failed
+# starts included, runs ExecStopPost= (the set empties).
+[Unit]
+Description=agentOS edge link's firewall steps
+ConditionPathExists=/var/lib/agentos-store/store
+Requires=agentos-inbound.service
+After=local-fs.target agentos-inbound.service
+BindsTo=agentos-link.service
+Before=agentos-link.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft 'flush set inet agentos_inbound link; add element inet agentos_inbound link { "agentos-link" }'
+ExecStopPost=/usr/sbin/nft flush set inet agentos_inbound link
+# A failed step fails the link's start, which then cannot restart by itself: this unit retries, and
+# its start starts the link again (BindsTo=).
+Restart=on-failure
+RestartSec=2
+DevicePolicy=closed
+IPAddressDeny=any
+# No code from writable storage (UPD-10): only the read-only, verity-checked /usr executes.
+NoExecPaths=/
+ExecPaths=/usr

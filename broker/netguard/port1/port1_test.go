@@ -104,9 +104,9 @@ func TestPort1IsFixedByHardwareNotRoutes(t *testing.T) {
 		}
 	}
 	// #4881 L3 1: the two-port refusal tells the operator to replace the root step, since a drop-in
-	// ExecStartPre= line alone appends after the image's, which refuses first.
+	// ExecStart= line alone appends after the image's, which refuses first (its root unit since #6899).
 	if _, err := Port1(tree(with(map[string]nic{"enp0s31f6": i219, "enp1s0": onboard1c0}))); err == nil ||
-		!strings.Contains(err.Error(), `an empty "ExecStartPre=" line, then "ExecStartPre=+/usr/lib/agentos/agentos-port1 -iface <port>`) ||
+		!strings.Contains(err.Error(), `agentos-localui-root.service that replaces its step: an empty "ExecStart=" line, then "ExecStart=/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-port1/port1"`) ||
 		!strings.Contains(err.Error(), `"Environment=AGENTOS_PAGE_IFACE=<port>"`) {
 		t.Errorf("two fixed ports: %v", err)
 	}

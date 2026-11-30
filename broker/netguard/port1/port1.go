@@ -84,7 +84,7 @@ func Port1(sys string) (string, error) {
 	case 1:
 		return found[0], nil
 	}
-	return "", errors.New("localui: more than one fixed Ethernet port (" + strings.Join(found, ", ") + "); name port 1 in a drop-in for agentos-localui.service that replaces its root step: an empty \"ExecStartPre=\" line, then \"ExecStartPre=+/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-localui/port1\", and \"Environment=AGENTOS_PAGE_IFACE=<port>\" with the same port")
+	return "", errors.New("localui: more than one fixed Ethernet port (" + strings.Join(found, ", ") + "); name port 1 in a drop-in for agentos-localui-root.service that replaces its step: an empty \"ExecStart=\" line, then \"ExecStart=/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-port1/port1\", and in one for agentos-localui.service \"Environment=AGENTOS_PAGE_IFACE=<port>\" with the same port")
 }
 
 // Settled is Port1 read twice, wait apart, and only when both reads

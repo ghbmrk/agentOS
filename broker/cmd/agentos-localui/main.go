@@ -130,7 +130,7 @@ const port1Recheck = 10 * time.Second
 // errMovedAdmit refuses agentos-localui -admit-port1, the root step's old
 // line, which a drop-in written before #5678 may still name: the page's
 // ports stay closed and the journal names the line that replaces it.
-var errMovedAdmit = errors.New("-admit-port1 moved to its own binary (#5678): replace the drop-in's line with \"ExecStartPre=+/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-localui/port1\"; the page's ports stay closed until then")
+var errMovedAdmit = errors.New("-admit-port1 moved to its own binary (#5678): replace the drop-in's line with one for agentos-localui-root.service: an empty \"ExecStart=\" line, then \"ExecStart=/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-port1/port1\"; the page's ports stay closed until then")
 
 // servedPort1 is the port the page serves on: the one the root step
 // admitted (file), which must be the page's own port 1, iface or one Port1
@@ -140,7 +140,7 @@ var errMovedAdmit = errors.New("-admit-port1 moved to its own binary (#5678): re
 func servedPort1(sys, iface, file string) (string, error) {
 	b, err := os.ReadFile(file)
 	if err != nil {
-		return "", errors.New("the inbound firewall has not opened the page's ports on any port (" + err.Error() + "); the unit's agentos-port1 step did not run, so the page serves nothing")
+		return "", errors.New("the inbound firewall has not opened the page's ports on any port (" + err.Error() + "); agentos-localui-root.service's agentos-port1 step did not run, so the page serves nothing")
 	}
 	admitted := strings.TrimSpace(string(b))
 	p := iface
@@ -150,7 +150,7 @@ func servedPort1(sys, iface, file string) (string, error) {
 		}
 	}
 	if p != admitted {
-		return "", errors.New("the inbound firewall admits the page on " + admitted + " but port 1 is " + p + "; the page serves nothing until its unit names the same port for both steps (a drop-in with an empty ExecStartPre= line, the root step with -iface, and AGENTOS_PAGE_IFACE)")
+		return "", errors.New("the inbound firewall admits the page on " + admitted + " but port 1 is " + p + "; the page serves nothing until its unit names the same port for both steps (a drop-in for agentos-localui-root.service with an empty ExecStart= line and the root step with -iface, and AGENTOS_PAGE_IFACE in one for agentos-localui.service)")
 	}
 	return p, nil
 }

@@ -9,8 +9,10 @@ Description=agentOS vault process
 # No wait for an uplink (#1416): with a cable in but no lease, or none at all, network-online
 # would hold this unit, and the page after it, for wait-online's whole timeout. The policy learns
 # the home network from netlink and its poll, not at start.
-Requires=agentos-inbound.service
-After=local-fs.target agentos-inbound.service
+# Only on the drive this PC booted, as the broker (drive-id), and with the setup vault made once the
+# claim is recorded (egress-setup): agentos-egress-root.service runs both as root before each start (#6899).
+Requires=agentos-inbound.service agentos-egress-root.service
+After=local-fs.target agentos-inbound.service agentos-egress-root.service
 Before=agentosd.service agentos-localui.service
 
 [Service]
@@ -24,9 +26,6 @@ RuntimeDirectory=agentos-egress
 RuntimeDirectoryMode=0711
 # Kept across stops and restarts (#1628), so a mount another unit holds on it never detaches.
 RuntimeDirectoryPreserve=yes
-# Only on the drive this PC booted, as the broker (drive-id).
-ExecStartPre=+/usr/lib/agentos/drive-id check
-ExecStartPre=+/usr/lib/agentos/egress-setup
 # agentosd runs as root; the page has its own user. No machine is granted a model and no provider
 # is allowed private data here: the owner grants them at setup (CAP-9).
 ExecStart=/usr/lib/agentos/with-uids /usr/lib/agentos/agentos-egress serve -broker-uid 0 \
@@ -44,9 +43,8 @@ LimitCORE=0
 Environment=GOMEMLIMIT=1536MiB
 MemoryHigh=1792M
 MemoryMax=2G
-# At least the page's and the modem bridge's sandbox (Security B1 on #1302). The + steps above run
-# outside it, as root (egress-setup drops to the page's and the vault's users itself), except the
-# device policy, which binds the whole unit: drive-id reads partitions from sysfs and udev, not /dev.
+# At least the page's and the modem bridge's sandbox (Security B1 on #1302). Its root steps run in
+# agentos-egress-root.service.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict

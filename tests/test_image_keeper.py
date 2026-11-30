@@ -121,8 +121,10 @@ class KeeperTreeTest(unittest.TestCase):
         self.assertEqual(check.KEEPER_UNITS, ("agentos-keeper-enroll.service", "agentos-keeper-kernel.service",
                                               "agentos-keeper-rotate@.service", "agentos-keeper-pageca.service",
                                               "agentos-keeper-setup@.service", "agentos-keeper-mail.service",
-                                              "agentos-keeper-link-capture.service", "agentos-keeper-camera.service",
-                                              "agentos-keeper-homekit.service", "agentos-keeper-wipe.service"))
+                                              "agentos-keeper-link-capture.service",
+                                              "agentos-keeper-link-capture-root.service",
+                                              "agentos-keeper-camera.service", "agentos-keeper-homekit.service",
+                                              "agentos-keeper-wipe.service"))
         self.assertEqual(check.UNLOCK_UNITS, ("agentos-keeper-kernel.service",))
         # The recovery-key rotation, the page authority's staging and the card's hand-off are the
         # keeper's but open no TPM (MIG-4-recovery-r2, OWN-card-flow).
@@ -2307,21 +2309,18 @@ class KeeperTreeTest(unittest.TestCase):
         self.add("agentos-boot-report.service", "Service", "ExecStartPre=+/usr/bin/true")
         self.assertEqual(self.v(), ["agentos-boot-report.service: ExecStartPre=+/usr/bin/true runs with full privileges, "
                                     "outside its device policy and namespace (STO-2c)"])
-        self.assertEqual(check.FULL_PRIVILEGE_EXEMPT, ("agentos-egress.service",))
-        # HW12-port1-set: the page's unit runs exactly its two firewall commands as root, and nothing else;
-        # so does the edge link's (EDGE-link-core c2c).
-        self.assertEqual([(u, k) for u, k, _ in check.FULL_PRIVILEGE_COMMANDS],
-                         [("agentos-localui.service", "ExecStartPre"), ("agentos-localui.service", "ExecStopPost"),
-                          ("agentos-link.service", "ExecStartPre"), ("agentos-link.service", "ExecStopPost"),
-                          ("agentos-keeper-link-capture.service", "ExecStartPre"),
-                          ("agentos-keeper-link-capture.service", "ExecStopPost")])
-        self.add("agentos-localui.service", "Service", "ExecStartPost=+/usr/bin/true")
-        self.assertIn("agentos-localui.service: ExecStartPost=+/usr/bin/true runs with full privileges, "
-                      "outside its device policy and namespace (STO-2c)", self.v())
-        self.edit("agentos-localui.service", "+/usr/sbin/nft flush set inet agentos_inbound page",
-                  "+/usr/sbin/nft flush ruleset")
-        self.assertIn("agentos-localui.service: ExecStopPost=+/usr/sbin/nft runs with full privileges, "
-                      "outside its device policy and namespace (STO-2c)", self.v())
+        # IMG-bpf-allowed-empty (#6899): nothing is exempt; the root steps are root units of their own.
+        self.assertFalse(hasattr(check, "FULL_PRIVILEGE_EXEMPT") or hasattr(check, "FULL_PRIVILEGE_COMMANDS"))
+        for name, line in (("agentos-egress.service", "ExecStartPre=+/usr/lib/agentos/drive-id check"),
+                           ("agentos-link.service", "ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound link")):
+            with self.subTest(name):
+                self.add(name, "Service", line)
+                k, v = line.split("=", 1)
+                self.assertIn("%s: %s=%s runs with full privileges, outside its device policy and namespace (STO-2c)"
+                              % (name, k, v.split()[0]), self.v())
+        self.add("agentos-egress.service", "Service", "PermissionsStartOnly=yes")
+        self.assertIn("agentos-egress.service: PermissionsStartOnly=yes runs commands with full privileges, outside its "
+                      "device policy and namespace (STO-2c)", self.v())
 
     # #2899: the unlock unit.
 
@@ -2830,6 +2829,10 @@ class KeeperUnitsTest(unittest.TestCase):
         self.assertLess("50-main-side.conf", "99-ci-unmask.conf")
         preset = (MK / "mkosi.extra/usr/lib/systemd/system-preset/50-agentos.preset").read_text().splitlines()
         for n in check.KEEPER_UNITS:
+            if n.endswith("-root.service"):
+                # A root step's unit is pulled in by the unit it serves (#6899), never enabled itself.
+                self.assertNotIn("enable " + n, preset)
+                continue
             # A template starts from its socket.
             self.assertIn("enable " + n.replace("@.service", ".socket"), preset)
 

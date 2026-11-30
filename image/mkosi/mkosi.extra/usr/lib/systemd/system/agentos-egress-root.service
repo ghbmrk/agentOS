@@ -1,0 +1,28 @@
+# agentos-egress.service's root steps (IMG-bpf-allowed-empty, #6899): drive-id check (the vault runs only
+# on the drive this PC booted, as the broker), then egress-setup (the setup vault, made before a start
+# once the page has recorded the claim; it drops to the page's and the vault's users itself). The vault
+# process holds no capability, so these run as root, in a unit of their own rather than as "+" lines of
+# the vault's, so they stay under the type-wide bpf deny (service.d/99-agentos-bpf.conf) like every other
+# command. Bound to the vault process and ordered before it: each of its starts, restarts included, runs
+# them first, in order, and a failure of either fails that start.
+[Unit]
+Description=agentOS vault process's root steps
+Requires=agentos-inbound.service
+After=local-fs.target agentos-inbound.service
+BindsTo=agentos-egress.service
+Before=agentos-egress.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/agentos/drive-id check
+ExecStart=/usr/lib/agentos/egress-setup
+# A failed step fails the vault's start, which then cannot restart by itself: this unit retries, and
+# its start starts the vault again (BindsTo=).
+Restart=on-failure
+RestartSec=5
+# drive-id reads partitions from sysfs and udev, not /dev.
+DevicePolicy=closed
+# No code from writable storage (UPD-10): only the read-only, verity-checked /usr executes.
+NoExecPaths=/
+ExecPaths=/usr

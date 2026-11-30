@@ -1,0 +1,33 @@
+# agentos-keeper-link-capture.service's root steps (IMG-bpf-allowed-empty, #6899): the link's port opens
+# in the inbound firewall only while the capture listens (netguard Link). The capture's process holds
+# no CAP_NET_ADMIN, so these run as root, in a unit of their own rather than as "+" lines of the
+# capture's, so they stay under the type-wide bpf deny (service.d/99-agentos-bpf.conf) like every other
+# command. Bound to the capture and ordered before it: each start of the capture, restarts included,
+# runs ExecStart= first, and every stop of it, failed starts included, runs ExecStopPost=. It is the
+# keeper's, as the capture is: it reads whether the store exists, which the main side's mask hides.
+[Unit]
+Description=agentOS first edge capture's firewall steps
+ConditionPathExists=!/var/lib/agentos-store/store
+Requires=agentos-inbound.service
+After=local-fs.target agentos-inbound.service
+BindsTo=agentos-keeper-link-capture.service
+Before=agentos-keeper-link-capture.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft 'flush set inet agentos_inbound link; add element inet agentos_inbound link { "agentos-link" }'
+# Once the store exists, the served link owns the set: a flush after the capture's exit would race its
+# admit and leave the served link's port closed until reboot (#3834 Security), so only a stop before
+# the store empties it.
+ExecStopPost=/usr/bin/sh -c '[ -e /var/lib/agentos-store/store ] || exec /usr/sbin/nft flush set inet agentos_inbound link'
+# A failed step fails the capture's start, which then cannot restart by itself: this unit retries, and
+# its start starts the capture again (BindsTo=).
+Restart=on-failure
+RestartSec=2
+DevicePolicy=closed
+IPAddressDeny=any
+# No code from writable storage (UPD-10): only the read-only, verity-checked /usr executes.
+NoExecPaths=/
+ExecPaths=/usr

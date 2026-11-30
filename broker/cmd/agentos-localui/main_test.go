@@ -516,8 +516,9 @@ func TestTheUnitWiresTheSetupFiles(t *testing.T) {
 		"StateDirectoryMode": {"0700"},
 		"LimitCORE":          {"0"},
 		// #1688: the mask below binds `+` commands too, so the hand-over is a unit of its own;
-		// the one `+` step is port 1's admission, which reads no state (HW12-port1-set).
-		"ExecStartPre": {"+/usr/lib/agentos/agentos-port1 -port1-file /run/agentos-localui/port1"},
+		// so is port 1's admission since #6899 (agentos-localui-root.service): no `+` step is left.
+		"ExecStartPre": nil,
+		"ExecStopPost": nil,
 	} {
 		if got := set[k]; strings.Join(got, "|") != strings.Join(want, "|") {
 			t.Errorf("%s = %q, want %q", k, got, want)
@@ -1124,7 +1125,7 @@ func TestTheOldAdmitLineFailsNamingItsReplacement(t *testing.T) {
 	if err == nil {
 		t.Fatalf("agentos-localui -admit-port1 exited 0: %s", out)
 	}
-	if !strings.Contains(string(out), "ExecStartPre=+/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-localui/port1") {
+	if !strings.Contains(string(out), `"ExecStart=/usr/lib/agentos/agentos-port1 -iface <port> -port1-file /run/agentos-port1/port1"`) {
 		t.Fatalf("the refusal does not name the replacement line: %s", out)
 	}
 }
@@ -1157,54 +1158,79 @@ func fakeLinks(t *testing.T) (string, func(name, dev string, radio bool)) {
 	}
 }
 
-// HW12-port1-set (CH-9): the unit runs the admit step as root before the
-// page, with the page's -iface, hands its name over a runtime directory
-// the stop removes, makes the page check it, and empties the page set at
-// every stop, so a page that is not serving leaves its ports closed.
+// HW12-port1-set (CH-9): the admit step runs as root before each start of
+// the page, in a root unit of its own bound to it (agentos-localui-root
+// .service, #6899, so the type-wide bpf deny reaches it), hands port 1's name
+// over that unit's runtime directory, which each stop removes, makes the page
+// check it, and empties the page set at every stop, so a page that is not
+// serving leaves its ports closed.
 // REQ: CH-9, HW-12
 func TestUnitAdmitsPort1AsRootAndClosesOnStop(t *testing.T) {
-	b, err := os.ReadFile("agentos-localui.service")
-	if err != nil {
-		t.Fatal(err)
-	}
-	set := map[string][]string{}
-	for _, l := range strings.Split(strings.ReplaceAll(string(b), "\\\n", " "), "\n") {
-		l = strings.TrimSpace(l)
-		if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "[") {
-			continue
+	read := func(name string) map[string][]string {
+		t.Helper()
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
 		}
-		k, v, _ := strings.Cut(l, "=")
-		set[k] = append(set[k], strings.Join(strings.Fields(v), " "))
+		set := map[string][]string{}
+		for _, l := range strings.Split(strings.ReplaceAll(string(b), "\\\n", " "), "\n") {
+			l = strings.TrimSpace(l)
+			if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "[") {
+				continue
+			}
+			k, v, _ := strings.Cut(l, "=")
+			set[k] = append(set[k], strings.Join(strings.Fields(v), " "))
+		}
+		return set
 	}
-	const file = "/run/agentos-localui/port1"
-	for k, want := range map[string][]string{
-		"RuntimeDirectory":     {"agentos-localui"},
-		"RuntimeDirectoryMode": {"0700"},
-		"ExecStartPre":         {"+/usr/lib/agentos/agentos-port1 -port1-file " + file},
-		"ExecStopPost":         {"+/usr/sbin/nft flush set inet agentos_inbound page"},
+	page := read("agentos-localui.service")
+	root := read("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-localui-root.service")
+	const file = "/run/agentos-port1/port1"
+	for _, c := range []struct {
+		set  map[string][]string
+		k    string
+		want []string
+	}{
+		{root, "Type", []string{"oneshot"}},
+		{root, "RemainAfterExit", []string{"yes"}},
+		{root, "RuntimeDirectory", []string{"agentos-port1"}},
+		{root, "RuntimeDirectoryMode", []string{"0755"}},
+		{root, "ExecStart", []string{"/usr/lib/agentos/agentos-port1 -port1-file " + file}},
+		{root, "ExecStopPost", []string{"/usr/sbin/nft flush set inet agentos_inbound page"}},
+		{root, "BindsTo", []string{"agentos-localui.service"}},
+		{root, "Before", []string{"agentos-localui.service"}},
+		{root, "Restart", []string{"on-failure"}},
+		{root, "User", nil},
+		{page, "RuntimeDirectory", nil},
+		{page, "ExecStartPre", nil},
+		{page, "ExecStopPost", nil},
 	} {
-		if got := set[k]; strings.Join(got, "|") != strings.Join(want, "|") {
-			t.Errorf("%s = %q, want %q", k, got, want)
+		if got := c.set[c.k]; strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("%s = %q, want %q", c.k, got, c.want)
 		}
 	}
 	// #4816: a root command takes nothing the manager's environment can set
 	// (DefaultEnvironment=, systemd.setenv=), so it cannot choose the link.
-	for _, k := range []string{"ExecStartPre", "ExecStopPost"} {
-		for _, l := range set[k] {
-			if strings.HasPrefix(l, "+") && strings.ContainsAny(l, "$%") {
+	for _, k := range []string{"ExecStart", "ExecStopPost"} {
+		for _, l := range root[k] {
+			if strings.ContainsAny(l, "$%") {
 				t.Errorf("root %s takes a substitution: %s", k, l)
 			}
 		}
 	}
-	if len(set["ExecStart"]) != 1 || !strings.Contains(set["ExecStart"][0], " -port1-file "+file+" ") {
-		t.Errorf("the page does not check the admitted port: ExecStart=%q", set["ExecStart"])
+	if len(page["ExecStart"]) != 1 || !strings.Contains(page["ExecStart"][0], " -port1-file "+file+" ") {
+		t.Errorf("the page does not check the admitted port: ExecStart=%q", page["ExecStart"])
 	}
-	for _, k := range []string{"Requires", "After"} {
-		if len(set[k]) != 1 || !strings.Contains(" "+set[k][0]+" ", " agentos-inbound.service ") {
-			t.Errorf("%s=%q does not name agentos-inbound.service", k, set[k])
+	names := func(vs []string) []string { return strings.Fields(strings.Join(vs, " ")) }
+	for _, s := range []map[string][]string{page, root} {
+		if !slices.Contains(names(s["Requires"]), "agentos-inbound.service") || !slices.Contains(names(s["After"]), "agentos-inbound.service") {
+			t.Errorf("Requires=%q After=%q do not name agentos-inbound.service", s["Requires"], s["After"])
 		}
 	}
-	if close := strings.TrimPrefix(set["ExecStopPost"][0], "+/usr/sbin/nft ") + "\n"; close != inbound.InboundPageClose {
+	if !slices.Contains(names(page["Requires"]), "agentos-localui-root.service") || !slices.Contains(names(page["After"]), "agentos-localui-root.service") {
+		t.Errorf("the page does not require its root unit and start after it: Requires=%q After=%q", page["Requires"], page["After"])
+	}
+	if close := strings.TrimPrefix(root["ExecStopPost"][0], "/usr/sbin/nft ") + "\n"; close != inbound.InboundPageClose {
 		t.Errorf("the stop runs %q, not inbound.InboundPageClose %q", close, inbound.InboundPageClose)
 	}
 }

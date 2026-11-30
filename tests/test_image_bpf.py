@@ -8,7 +8,6 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_image import MK, check, write, nodump  # noqa: E402
@@ -16,8 +15,32 @@ from test_image import MK, check, write, nodump  # noqa: E402
 UNITS = "usr/lib/systemd/system/"
 # The units image/build.sh installs from their commands' directories.
 SHIPPED = {"agentos-localui.service": MK.parent.parent / "broker/cmd/agentos-localui/agentos-localui.service"}
+# The "+" lines #6836 allowed (BPF_ALLOWED), each now its unit's root oneshot's (#6899).
+ROOT_STEPS = (
+    ("agentos-egress.service", "ExecStartPre=+/usr/lib/agentos/drive-id check"),
+    ("agentos-egress.service", "ExecStartPre=+/usr/lib/agentos/egress-setup"),
+    ("agentos-link.service", "ExecStartPre=+/usr/sbin/nft 'flush set inet agentos_inbound link; add element inet "
+     "agentos_inbound link { \"agentos-link\" }'"),
+    ("agentos-link.service", "ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound link"),
+    ("agentos-keeper-link-capture.service", "ExecStartPre=+/usr/sbin/nft 'flush set inet agentos_inbound link; add "
+     "element inet agentos_inbound link { \"agentos-link\" }'"),
+    ("agentos-keeper-link-capture.service", "ExecStopPost=+/usr/bin/sh -c '[ -e /var/lib/agentos-store/store ] || "
+     "exec /usr/sbin/nft flush set inet agentos_inbound link'"),
+    ("agentos-localui.service", "ExecStartPre=+/usr/lib/agentos/agentos-port1 -port1-file /run/agentos-port1/port1"),
+    ("agentos-localui.service", "ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound page"),
+)
 SYSCTL_WHY = ("must be 1, so no unprivileged process loads an eBPF program and root cannot allow one again "
               "(#6826)")
+
+
+class Text:
+    """A unit file's text, as bpf_unprivileged_why reads one."""
+
+    def __init__(self, text):
+        self.name, self.text = "f", text.encode()
+
+    def content(self):
+        return self.text
 
 
 class BpfTest(unittest.TestCase):
@@ -34,7 +57,7 @@ class BpfTest(unittest.TestCase):
         return "99-agentos-bpf.conf: kernel.unprivileged_bpf_disabled is %s; %s" % (v, SYSCTL_WHY)
 
     def unit_refusal(self, name, why):
-        return "%s: %s; or list the unit in BPF_ALLOWED with why (#6836)" % (name, why)
+        return "%s: %s (#6836)" % (name, why)
 
     def none(self):
         return "no SystemCallFilter=; %s must reach it" % check.BPF_DROPIN
@@ -47,7 +70,7 @@ class BpfTest(unittest.TestCase):
 
     def outside(self, name, line):
         return ("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the \"+\" or "
-                "PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)" % (name, line))
+                "PermissionsStartOnly=, and run a root step as a root unit of its own (#6899)" % (name, line))
 
     def got(self, *files):
         """bpf_violations with FILES ((path, text) pairs) written, beyond the clean tree's; then removed."""
@@ -207,7 +230,7 @@ class BpfTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(check.bpf_filter_why([F("[Service]\n" + text + "\n")]) is None, denied)
 
-    def test_a_command_outside_the_filter_is_refused_unless_listed(self):
+    def test_a_command_outside_the_filter_is_refused(self):
         unit = UNITS + "x-y.service"
         for text, line in (("[Service]\nExecStartPre=+/usr/bin/true\nExecStart=/usr/bin/true\n",
                             "ExecStartPre=+/usr/bin/true"),
@@ -218,30 +241,61 @@ class BpfTest(unittest.TestCase):
                             "ExecStartPre=/usr/bin/true")):
             with self.subTest(text=text):
                 self.assertEqual(self.got((unit, text)), [self.outside("x-y.service", line)])
-                with mock.patch.dict(check.BPF_ALLOWED, {"x-y.service " + line: "a test's reason"}):
-                    self.assertEqual(self.got((unit, text)), [])
         # An argument that starts with "+" is not a command; nor is ExecStart= under PermissionsStartOnly=.
         self.assertEqual(self.got((unit, "[Service]\nExecStart=/usr/bin/date +%s\n")), [])
         self.assertEqual(self.got((unit, "[Service]\nPermissionsStartOnly=no\nExecStartPre=/usr/bin/true\n")), [])
         self.assertEqual(self.got((unit, "[Service]\nPermissionsStartOnly=yes\nExecStart=/usr/bin/true\n")), [])
 
-    def test_every_listed_command_is_one_the_image_ships(self):
-        # A stale entry would let a later line of the same text pass unreviewed, so each is in the tree.
-        for key, why in check.BPF_ALLOWED.items():
-            with self.subTest(key=key):
-                name, _, line = key.partition(" ")
-                k, _, v = line.partition("=")
-                unit = SHIPPED.get(name, MK / "mkosi.extra" / UNITS / name)
-                self.assertTrue(unit.exists(), name)
-                self.assertIn(("Service", k, v), tuple(check.config_lines(unit.read_bytes())))
-                self.assertTrue(why)
-
-    def test_a_listed_unit_passes_without_a_filter(self):
+    def test_nothing_is_exempt(self):
+        # IMG-bpf-allowed-empty (#6899): the allow list is gone, so each root step #6836 listed, put back as a
+        # "+" line of its unit, is refused like any other, and so is a unit whose filter a later file resets.
+        self.assertFalse(hasattr(check, "BPF_ALLOWED"))
+        for name, line in ROOT_STEPS:
+            with self.subTest(line=line):
+                text = "[Service]\nExecStart=/usr/bin/true\n" + line + "\n"
+                self.assertEqual(self.got((UNITS + name, text)), [self.outside(name, line)])
         files = ((UNITS + "x-y.service", "[Service]\nExecStart=/usr/bin/true\n"),
                  (UNITS + "x-y.service.d/zz.conf", "[Service]\nSystemCallFilter=\n"))
         self.assertEqual(self.got(*files), [self.unit_refusal("x-y.service", self.after(UNITS + "x-y.service.d/zz.conf"))])
-        with mock.patch.dict(check.BPF_ALLOWED, {"x-y.service": "a test's reason"}):
-            self.assertEqual(self.got(*files), [])
+
+    def test_no_unit_the_image_ships_runs_a_command_outside_its_filter(self):
+        # Every service and socket file of the image, as written: no "+" command and no PermissionsStartOnly=,
+        # so the type-wide drop-in reaches every command (#6899).
+        units = [u for u in sorted((MK / "mkosi.extra" / UNITS).iterdir()) + sorted(SHIPPED.values())
+                 if u.suffix in (".service", ".socket") and u.is_file()]
+        self.assertGreater(len(units), 20)
+        for unit in units:
+            with self.subTest(unit=unit.name):
+                section = "Socket" if unit.suffix == ".socket" else "Service"
+                self.assertEqual(check.bpf_unprivileged_why([Text(unit.read_text())], section), [])
+        self.assertEqual(check.bpf_unprivileged_why([Text("[Service]\n" + ROOT_STEPS[0][1] + "\n")]),
+                         [ROOT_STEPS[0][1]])
+
+    def test_each_root_step_runs_in_a_root_unit_bound_to_the_unit_it_serves(self):
+        # #6899: what each "+" line did, its unit's root oneshot now does, under the drop-in like any service:
+        # ExecStart= before each start of the unit it serves, ExecStopPost= at every stop of it.
+        steps = {}
+        for name, line in ROOT_STEPS:
+            k, _, v = line.partition("=")
+            steps.setdefault(name, []).append(("ExecStart" if k == "ExecStartPre" else k, v[1:]))
+        for name, want in steps.items():
+            with self.subTest(unit=name):
+                served = SHIPPED.get(name, MK / "mkosi.extra" / UNITS / name)
+                root = MK / "mkosi.extra" / UNITS / name.replace(".service", "-root.service")
+                lines = tuple(check.config_lines(root.read_bytes()))
+                self.assertEqual([(k, v) for s, k, v in lines if s == "Service" and k.startswith("Exec")
+                                  and k != "ExecPaths"], want)
+                for k, v in (("Type", "oneshot"), ("RemainAfterExit", "yes"), ("BindsTo", name), ("Before", name),
+                             ("Restart", "on-failure")):
+                    self.assertEqual([vv for _, kk, vv in lines if kk == k], [v], k)
+                self.assertEqual([kk for _, kk, _ in lines if kk in ("User", "DynamicUser")], [])
+                own = tuple(check.config_lines(served.read_bytes()))
+                for k in ("Requires", "After"):
+                    self.assertIn(root.name, " ".join(vv for s, kk, vv in own if (s, kk) == ("Unit", k)).split(), k)
+                # The served unit's own conditions hold for its root steps too.
+                self.assertEqual([(k, v) for s, k, v in own if k.startswith("Condition")],
+                                 [(k, v) for s, k, v in lines if k.startswith("Condition")])
+                self.assertEqual(self.got((UNITS + root.name, root.read_text())), [])
 
     def test_a_masked_service_is_not_held(self):
         link = self.root / "etc/systemd/system/x-y.service"

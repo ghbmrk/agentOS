@@ -1,5 +1,5 @@
 // Command agentos-port1 is the owner page's root step (HW12-port1-set; CH-9, HW-12): run as
-// root before each start of agentos-localui.service (its ExecStartPre=+), it chooses port 1 as
+// root before each start of agentos-localui.service (agentos-localui-root.service), it chooses port 1 as
 // the page does, opens the page's ports in the inbound firewall on it alone, writes its name to
 // -port1-file for the page, and exits. It was agentos-localui's -admit-port1 step; it is its
 // own binary so that the trusted core counts exactly what root runs here and none of the page's

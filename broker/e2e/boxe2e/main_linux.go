@@ -55,12 +55,15 @@ const (
 	sysroot   = "/run/agentos-e2e-sysroot"
 	claimDst  = "/var/lib/agentos-localui/claim.json"
 	cardLatch = "/var/lib/agentos-localui/card-latch.json"
-	// pageDropIn names the page's interface: the page's through
-	// AGENTOS_PAGE_IFACE, and the root step's by replacing its ExecStartPre,
+	// pageDropIn and rootDropIn name the page's interface: the page's
+	// through AGENTOS_PAGE_IFACE, and the root step's by replacing the
+	// ExecStart of its root unit (agentos-localui-root.service, #6899),
 	// which on the image passes no -iface (#4816).
 	pageDropIn = "/run/systemd/system/agentos-localui.service.d/e2e-page.conf"
-	pageConf   = "[Service]\nEnvironment=AGENTOS_PAGE_IFACE=enowner0\nExecStartPre=\n" +
-		"ExecStartPre=+/usr/lib/agentos/agentos-port1 -iface enowner0 -port1-file /run/agentos-localui/port1\n"
+	pageConf   = "[Service]\nEnvironment=AGENTOS_PAGE_IFACE=enowner0\n"
+	rootDropIn = "/run/systemd/system/agentos-localui-root.service.d/e2e-page.conf"
+	rootConf   = "[Service]\nExecStart=\n" +
+		"ExecStart=/usr/lib/agentos/agentos-port1 -iface enowner0 -port1-file /run/agentos-port1/port1\n"
 )
 
 // publishedAuthority is the first-boot page certificate
@@ -187,11 +190,13 @@ func (d *driver) harness() error {
 			return err
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(pageDropIn), 0o755); err != nil {
-		return err
-	}
-	if err := writeNoFollow(pageDropIn, []byte(pageConf), 0o644); err != nil {
-		return err
+	for _, d := range [][2]string{{pageDropIn, pageConf}, {rootDropIn, rootConf}} {
+		if err := os.MkdirAll(filepath.Dir(d[0]), 0o755); err != nil {
+			return err
+		}
+		if err := writeNoFollow(d[0], []byte(d[1]), 0o644); err != nil {
+			return err
+		}
 	}
 	if err := run("systemctl", "daemon-reload"); err != nil {
 		return err

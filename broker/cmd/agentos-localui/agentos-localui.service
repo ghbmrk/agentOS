@@ -11,13 +11,14 @@
 Description=agentOS owner page
 # The first-boot page authority is published before the page starts, so the Owner Card prints it
 # (HW-1; brief OWN-card-flow). After=, never Requires=: an enrolled box skips the staging, and the
-# page must still start; with no published certificate the card takes agentosd's.
-After=agentosd.service agentos-egress.service agentos-localui-claim.service agentos-inbound.service agentos-keeper-pageca.service
+# page must still start; with no published certificate the card takes agentosd's. Port 1's admit runs as
+# root before each start, and the page set empties at every stop, in agentos-localui-root.service (#6899).
+After=agentosd.service agentos-egress.service agentos-localui-claim.service agentos-inbound.service agentos-keeper-pageca.service agentos-localui-root.service
 # Requires=, not Wants=, on the claim hand-over: if the move fails, the page
 # must not start without its claim state, or a preloaded box would serve
 # setup without the sticker code. A hand-over skipped by its condition
 # (already moved, or a download box) still counts as success.
-Requires=agentosd.service agentos-localui-claim.service agentos-inbound.service
+Requires=agentosd.service agentos-localui-claim.service agentos-inbound.service agentos-localui-root.service
 Wants=agentos-egress.service
 
 [Service]
@@ -32,22 +33,15 @@ StateDirectoryMode=0700
 # with none or several, the page serves nothing (netguard/port1.Port1). AGENTOS_PAGE_IFACE, unset on the image, lets a test harness
 # name another for the page (broker/e2e/boxe2e).
 # The inbound firewall boots with the page's ports closed on every link (an empty page set,
-# netguard/inbound InboundPageSet). Before each start, one step runs as root (+), agentos-port1, its own small
-# binary so the trusted core counts what root runs (tools/trusted_core.txt, #5678), and takes port 1 itself:
-# it refuses a radio or a missing link, makes port 1 the set's only element and hands its name to
-# the page through the runtime directory; the page serves only if that is its port 1. Every stop,
-# failed starts included, empties the set (HW12-port1-set). The root step passes no -iface: the
-# manager's environment (DefaultEnvironment=, systemd.setenv=) could fill a variable and choose
-# the link the firewall opens (#4816). A test harness replaces this line in a drop-in of its own.
-RuntimeDirectory=agentos-localui
-RuntimeDirectoryMode=0700
-ExecStartPre=+/usr/lib/agentos/agentos-port1 -port1-file /run/agentos-localui/port1
+# netguard/inbound InboundPageSet). Before each start, agentos-localui-root.service runs agentos-port1 as
+# root, which takes port 1, makes it the set's only element and writes its name to
+# /run/agentos-port1/port1; the page serves only if that is its port 1. Every stop, failed starts
+# included, empties the set (HW12-port1-set).
 ExecStart=/usr/lib/agentos/agentos-localui -sock /run/agentos/localui.sock -iface ${AGENTOS_PAGE_IFACE} \
-        -port1-file /run/agentos-localui/port1 \
+        -port1-file /run/agentos-port1/port1 \
         -vault-sock /run/agentos-egress/unlock.sock -claim-state /var/lib/agentos-localui/claim.json \
         -card-latch /var/lib/agentos-localui/card-latch.json \
         -page-ca-cert /run/agentos-page-ca/authority.der -keeper-setup-sock /run/agentos-keeper/setup.sock
-ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound page
 Restart=always
 RestartSec=5
 # A box without exactly one fixed PCI Ethernet port serves no page: it

@@ -47,7 +47,7 @@ var (
 // own temporary directories.
 var (
 	writeDirs  = []string{"/run/agentos-e2e", "/run/agentos-e2e-sysroot"}
-	writeFiles = []string{pageDropIn}
+	writeFiles = []string{pageDropIn, rootDropIn}
 )
 
 // mayWrite says whether the resolved path real is one the driver writes.
