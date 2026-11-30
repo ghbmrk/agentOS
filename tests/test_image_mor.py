@@ -474,7 +474,8 @@ class MorUnitTest(unittest.TestCase):
         # stop key, or a second IgnoreOnIsolate=, in a drop-in fails the pin.
         self.assertEqual(ini(UNIT)["Unit"]["IgnoreOnIsolate"], "yes")
         self.assertEqual(isolate_pin(UNITS), [])
-        self.assertEqual([f.name for f in applied_dropins(UNITS, UNIT.name)], ["50-main-side.conf"])
+        # And every service's bpf() denial (#6836), which has no [Unit] section.
+        self.assertEqual([f.name for f in applied_dropins(UNITS, UNIT.name)], ["50-main-side.conf", "99-agentos-bpf.conf"])
         cases = {key: "[Unit]\n%s=%s\n" % (key, "yes" if key == "StopWhenUnneeded" else "/run" if key ==
                                             "RequiresMountsFor" else "x.service") for key in STOP_LINKS}
         cases.update({"IgnoreOnIsolate=no": "[Unit]\nIgnoreOnIsolate=no\n",
