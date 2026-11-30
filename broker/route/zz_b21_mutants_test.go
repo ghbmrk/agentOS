@@ -852,3 +852,20 @@ func TestDeniedFirstRouteReportsNothing(t *testing.T) {
 		t.Fatalf("%d %+v", w.Code, reports)
 	}
 }
+
+// TestMutUsageMergeKeepsAnEarlierOutputCount: a later report's zero
+// output count replaces only a missing one (anthropic.go:312): an earlier
+// nonzero count stays, and a first zero count is still a report.
+func TestMutUsageMergeKeepsAnEarlierOutputCount(t *testing.T) {
+	five, zero := int64(5), int64(0)
+	u := aUsage{OutputTokens: &five}
+	u.merge(aUsage{OutputTokens: &zero})
+	if got := u.usage(); !got.Reported || got.Output != 5 {
+		t.Errorf("after a zero report over 5: %+v, want reported output 5", got)
+	}
+	var v aUsage
+	v.merge(aUsage{OutputTokens: &zero})
+	if got := v.usage(); !got.Reported || got.Output != 0 {
+		t.Errorf("after a first zero report: %+v, want reported output 0", got)
+	}
+}
