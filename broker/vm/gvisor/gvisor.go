@@ -8,7 +8,8 @@
 // network; ARC-6 services reach it through broker sockets (P1-7).
 //
 // This package launches one program, the configured runsc binary, with a
-// fixed set of verbs (TestOnlyRunscIsExecuted).
+// fixed set of verbs, or the configured mount helper exec'ing that runsc
+// (TestOnlyRunscIsExecuted).
 package gvisor
 
 import (
@@ -59,6 +60,15 @@ type Runtime struct {
 	// a clerk under its own user (CLK-1). runsc takes it for run, not for
 	// create, so only streams and one-shot runs use it.
 	Rootless bool
+	// IDMap, when set, runs every runsc call in a fresh user namespace
+	// whose ids 0.. map to the host ids it names (machineuid.IDMap; #6827
+	// design §2.1), as that namespace's root and with no capability
+	// outside it. run and restore go through Helper, which mounts the
+	// machine's root inside the namespace and execs runsc. Unset, runsc
+	// runs as agentosd and agentosd mounts the root.
+	IDMap []syscall.SysProcIDMap
+	// Helper is the agentos-machine-root binary IDMap's launches use.
+	Helper string
 	// KillTimeout bounds the Kill that cleans up after a failed start, so
 	// a cancelled command's kill stuck in it cannot hang the start (V37);
 	// vm's own cleanup kills again under vm.Config.KillTimeout. Zero
@@ -102,7 +112,36 @@ func (r *Runtime) platform() string {
 }
 
 func (r *Runtime) cmd(ctx context.Context, o childproc.Options, args ...string) *childproc.Cmd {
+	o.SysProcAttr = r.inNamespace(o.SysProcAttr, 0)
 	return childproc.Command(ctx, childproc.NewEnv(runscEnv...), o, r.Bin, r.argv(args...)...)
+}
+
+// mounted is cmd for run and restore under IDMap: Helper, in a fresh user
+// and mount namespace, mounts the overlay opts at root and execs runsc
+// with args (broker/cmd/agentos-machine-root).
+func (r *Runtime) mounted(ctx context.Context, o childproc.Options, root, opts string, args ...string) *childproc.Cmd {
+	o.SysProcAttr = r.inNamespace(o.SysProcAttr, syscall.CLONE_NEWNS)
+	return childproc.Command(ctx, childproc.NewEnv(runscEnv...), o, r.Helper, append([]string{root, opts, r.Bin}, r.argv(args...)...)...)
+}
+
+// inNamespace is a copy of a with, under IDMap, a fresh user namespace
+// (and the namespaces in more) mapped by IDMap, entered as its uid and
+// gid 0. The cgroup placement a carries is kept: clone3 takes both.
+func (r *Runtime) inNamespace(a *syscall.SysProcAttr, more uintptr) *syscall.SysProcAttr {
+	if r.IDMap == nil {
+		return a
+	}
+	out := &syscall.SysProcAttr{}
+	if a != nil {
+		c := *a
+		out = &c
+	}
+	out.Cloneflags |= syscall.CLONE_NEWUSER | more
+	out.UidMappings = slices.Clone(r.IDMap)
+	out.GidMappings = slices.Clone(r.IDMap)
+	out.GidMappingsEnableSetgroups = true
+	out.Credential = &syscall.Credential{Uid: 0, Gid: 0}
+	return out
 }
 
 // argv is runsc's argv after its name: args with the runtime's global
@@ -186,6 +225,12 @@ func (r *Runtime) launch(ctx context.Context, l vm.Launch, args ...string) error
 	// upper layer with its mounter's credentials, and ext4 lets that
 	// capability past the machine's disk quota (RES-4).
 	opts := overlay.MountOptions(l.Lower, l.Upper, l.Work)
+	if r.IDMap != nil {
+		// The helper mounts inside the machine's namespaces
+		// (startConsole), where it has no capability over the host's:
+		// none passes the disk quota.
+		return r.startConsole(ctx, l, childproc.Options{}, args...)
+	}
 	if err := quota.Enforced(func() error {
 		return syscall.Mount("overlay", l.Root, "overlay", syscall.MS_NOSUID|syscall.MS_NODEV, opts)
 	}); err != nil {
@@ -195,7 +240,17 @@ func (r *Runtime) launch(ctx context.Context, l vm.Launch, args ...string) error
 		syscall.Unmount(l.Root, syscall.MNT_DETACH)
 		return fmt.Errorf("mount %s private: %w", l.Root, err)
 	}
-	var o childproc.Options
+	return r.startConsole(ctx, l, childproc.Options{}, args...)
+}
+
+// startConsole runs runsc's run or restore with the machine's console as
+// its stdout and stderr. The guest's console reaches the log through the
+// broker, which caps it: given the file itself, a guest printing without
+// end would fill the disk (RES-4). When runsc fails, the console's last
+// runscMsgMax bytes, runsc's own message among them, go to the exec log,
+// since vm removes the machine's directory and its console.log with it
+// (#1701).
+func (r *Runtime) startConsole(ctx context.Context, l vm.Launch, o childproc.Options, args ...string) error {
 	if l.Cgroup != "" {
 		fd, err := syscall.Open(l.Cgroup, syscall.O_DIRECTORY|syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 		if err != nil {
@@ -207,17 +262,6 @@ func (r *Runtime) launch(ctx context.Context, l vm.Launch, args ...string) error
 		// the machine's group from its first instruction.
 		o.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
 	}
-	return r.startConsole(ctx, l, o, args...)
-}
-
-// startConsole runs runsc's run or restore with the machine's console as
-// its stdout and stderr. The guest's console reaches the log through the
-// broker, which caps it: given the file itself, a guest printing without
-// end would fill the disk (RES-4). When runsc fails, the console's last
-// runscMsgMax bytes, runsc's own message among them, go to the exec log,
-// since vm removes the machine's directory and its console.log with it
-// (#1701).
-func (r *Runtime) startConsole(ctx context.Context, l vm.Launch, o childproc.Options, args ...string) error {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		syscall.Unmount(l.Root, syscall.MNT_DETACH)
@@ -230,7 +274,11 @@ func (r *Runtime) startConsole(ctx context.Context, l vm.Launch, o childproc.Opt
 		keepConsole(pr, console, maxConsoleLog)
 	}()
 	o.Stdout, o.Stderr = pw, pw
-	err = r.cmd(ctx, o, args...).Run()
+	if r.IDMap != nil {
+		err = r.mounted(ctx, o, l.Root, overlay.MountOptions(l.Lower, l.Upper, l.Work), args...).Run()
+	} else {
+		err = r.cmd(ctx, o, args...).Run()
+	}
 	if err == nil {
 		pw.Close() // the sandbox holds its own copy
 		return nil

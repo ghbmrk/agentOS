@@ -28,8 +28,9 @@ import (
 // REQ: REV-1, REV-4, ARC-4, RES-1, RES-2, ARC-6, CAP-1, CAP-8, A15
 
 // TestOnlyRunscIsExecuted: in the whole machine plane, the one process that
-// may be started is the configured runsc binary, from one call site (ARC-2
-// review aid: the guest launcher is not a back door to other programs).
+// may be started is the configured runsc binary, from one call site, or
+// the mount helper exec'ing that binary, from one other (ARC-2 review aid:
+// the guest launcher is not a back door to other programs; #6827).
 func TestOnlyRunscIsExecuted(t *testing.T) {
 	launchers := map[string]bool{
 		"childproc.Command": true, "exec.Command": true, "exec.CommandContext": true, "os.StartProcess": true,
@@ -38,7 +39,7 @@ func TestOnlyRunscIsExecuted(t *testing.T) {
 	files, _ := filepath.Glob("../*.go")
 	more, _ := filepath.Glob("../*/*.go")
 	files = append(files, more...)
-	n := 0
+	n, bins, helpers := 0, 0, 0
 	for _, path := range files {
 		if strings.HasSuffix(path, "_test.go") || strings.Contains(path, "testdata") {
 			continue
@@ -66,15 +67,43 @@ func TestOnlyRunscIsExecuted(t *testing.T) {
 				t.Errorf("%s: %s.%s", fs.Position(call.Pos()), id.Name, sel.Sel.Name)
 				return true
 			}
-			if s, ok := call.Args[3].(*ast.SelectorExpr); !ok || s.Sel.Name != "Bin" {
-				t.Errorf("%s: executes something other than r.Bin", fs.Position(call.Pos()))
+			s, ok := call.Args[3].(*ast.SelectorExpr)
+			switch {
+			case ok && s.Sel.Name == "Bin":
+				bins++
+			case ok && s.Sel.Name == "Helper" && helperExecsBin(call):
+				helpers++
+			default:
+				t.Errorf("%s: executes something other than r.Bin, or the helper exec'ing r.Bin", fs.Position(call.Pos()))
 			}
 			return true
 		})
 	}
-	if n != 1 {
-		t.Fatalf("%d process-launch call sites in vm/..., want exactly 1", n)
+	if n != 2 || bins != 1 || helpers != 1 {
+		t.Fatalf("%d process-launch call sites in vm/... (%d runsc, %d helper), want one of each", n, bins, helpers)
 	}
+}
+
+// helperExecsBin reports whether a childproc.Command of r.Helper passes
+// the helper append([]string{root, opts, r.Bin}, ...): the program the
+// helper execs (agentos-machine-root's third argument) is r.Bin (#6827).
+func helperExecsBin(call *ast.CallExpr) bool {
+	if len(call.Args) != 5 || call.Ellipsis == token.NoPos {
+		return false
+	}
+	app, ok := call.Args[4].(*ast.CallExpr)
+	if !ok || len(app.Args) < 1 {
+		return false
+	}
+	if id, ok := app.Fun.(*ast.Ident); !ok || id.Name != "append" {
+		return false
+	}
+	lit, ok := app.Args[0].(*ast.CompositeLit)
+	if !ok || len(lit.Elts) != 3 {
+		return false
+	}
+	s, ok := lit.Elts[2].(*ast.SelectorExpr)
+	return ok && s.Sel.Name == "Bin"
 }
 
 // rig is a real broker-side setup: runsc, overlay mounts, admission, and a
