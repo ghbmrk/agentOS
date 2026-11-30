@@ -18,7 +18,7 @@ import (
 	"github.com/ghbmrk/agentos/broker/e2e/boxe2e/codexstub"
 )
 
-// REQ: HW-10, CRED-5
+// REQ: HW-10
 
 // The guest-task and plan sign-in paths' own checks, one failure each:
 // every page planSignIn reads after the post, its reloads, the guest
