@@ -26,7 +26,9 @@ DEFAULT_CALIBRATE = 20000
 # Executions go may spend minimizing each new input (CI-soak-green, #6571). Its default, 60s per
 # input, held every worker at 0 execs/s for most of a chunk (FuzzDecode: 68 of 80 progress lines
 # in 4 min, 25 new inputs), so chunks overran their caps and found little; at 100x the same 4 min
-# ran with none at 0/s, found 1231 new inputs and a crasher in 2 min. A count, never a duration.
+# ran with none at 0/s, found 1231 new inputs and a crasher in 2 min; at 1000x, the value kept,
+# 3 min ran 3.5M execs with one line at 0/s (#6725's body): 10 times 100x's minimizing executions
+# per new input, so a kept input can shrink further, for one stalled line. A count, never a duration.
 MINIMIZE = 1000
 # go test's `ok  \tpkg\t0.337s`: the run without the build, which a cold cache makes far longer
 OK_LINE = re.compile(r"^ok\s+\S+\s+([\d.]+)s\b")

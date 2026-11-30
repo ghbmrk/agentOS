@@ -1369,6 +1369,24 @@ MERGED_LOOKUP = ('#include <stdio.h>\n#include <dlfcn.h>\n'
                  'int main(void) { puts("safe_glob"); return dlsym(RTLD_DEFAULT, "glob") != 0; }\n')
 MERGED_WRAPPED = 'int f(const char *);\nint puts(const char *);\nint main(void) { puts("safe_glob"); return f("glob"); }\n'
 LIB_WRAPS = '#include <dlfcn.h>\nint f(const char *n) { return dlsym(RTLD_DEFAULT, n) != 0; }\n'
+# #6484 R5: a wrapper's own lookup of a group name.
+WRAPPER_OWN = 'int own(void) { return dlsym(RTLD_DEFAULT, "glob") != 0; }\n'
+# #6484 R6: systemd 257's src/basic/dlfcn-util.c forwarders, cut to their dlsym calls, and their callers
+# spelling a name as DLSYM_ARG does.
+SD_FORWARDS = ('#include <dlfcn.h>\n#include <stdarg.h>\n'
+               'static int many(void *dl, va_list ap) { void (**fn)(void);\n'
+               '  while ((fn = va_arg(ap, void (**)(void)))) { const char *s = va_arg(ap, const char *);\n'
+               '    if (!(*fn = (void (*)(void))dlsym(dl, s))) return -1; } return 0; }\n'
+               'int dlsym_many_or_warn_sentinel(void *dl, int l, ...) { va_list ap; va_start(ap, l);\n'
+               '  int r = many(dl, ap); va_end(ap); return r; }\n'
+               'int dlopen_many_sym_or_warn_sentinel(void **dlp, const char *f, int l, ...) {\n'
+               '  void *dl = dlopen(f, RTLD_NOW); va_list ap; va_start(ap, l); int r = many(dl, ap); va_end(ap);\n'
+               '  *dlp = dl; return r; }\n')
+SD_SYM_CALLER = ('int dlsym_many_or_warn_sentinel(void *, int, ...);\nvoid (*sym_glob)(void);\n'
+                 'int main(void) { return dlsym_many_or_warn_sentinel(0, 7, &sym_glob, "glob", (void *)0); }\n')
+SD_OPEN_CALLER = ('int dlopen_many_sym_or_warn_sentinel(void **, const char *, int, ...);\nvoid (*sym_glob)(void);\n'
+                  'void *dl;\nint main(void) { return dlopen_many_sym_or_warn_sentinel(&dl, "libc.so.6", 7, &sym_glob, '
+                  '"glob", (void *)0); }\n')
 MERGED_MARK = ('int puts(const char *);\n'
                'int main(void) { puts("my_glob_in_dir"); return puts("glob_in_dir"); }\n')
 
@@ -1640,6 +1658,18 @@ class WrapperTest(unittest.TestCase):
         built(WRAPPED_V.replace('"advance"', '"glob"'), t / "usr/bin/wv", "-L" + str(lib), "-l:libvlook.so.1")
         built(MERGED_LOOKUP, t / "usr/bin/own", "-O2", "-L" + str(lib), "-l:libwraps.so.1", "-ldl",
               "-Wl,--no-as-needed")
+        # #6484 R5: a wrapper that itself looks up a group name, and a file needing it.
+        built(LIB_WRAPS + WRAPPER_OWN, lib / "libownwrap.so.1", "-shared", "-fPIC", "-Wl,-soname,libownwrap.so.1",
+              "-ldl")
+        built(MERGED_WRAPPED, t / "usr/bin/wo", "-L" + str(lib), "-l:libownwrap.so.1")
+        # #6484 R6: a stand-in libsystemd-shared exporting, under SD_SHARED, the two dlfcn-util.c exports that
+        # pass their caller's names to dlsym, and a file calling each with a group name.
+        (t / "sd.map").write_text("SD_SHARED { global: *; };\n")
+        built(SD_FORWARDS, lib / "libsystemd-shared-257.so", "-shared", "-fPIC", "-ldl",
+              "-Wl,--version-script=" + str(t / "sd.map"))
+        (t / "sd.map").unlink()
+        for name, src in (("sdsym", SD_SYM_CALLER), ("sdopen", SD_OPEN_CALLER)):
+            built(src, t / "usr/bin" / name, "-L" + str(lib), "-l:libsystemd-shared-257.so")
         cls.got = sweep.run_tree(str(t))
         cls.sha = cls.got["tree"]["sha256"]
 
@@ -1657,9 +1687,33 @@ class WrapperTest(unittest.TestCase):
         got, errs = sweep.unwrapped(self.got, self.wrap("/usr/lib/libwraps.so.1", "/usr/lib/libvlook.so.1"))
         self.assertEqual(errs, [])
         # w looked up only through libwraps; own imports dlsym itself; wv's names go with libvlook's dlvsym.
-        self.assertEqual({p: n for p, n in got["tree"]["lookups"].items() if p.startswith("/usr/bin/")},
+        self.assertEqual({p: n for p, n in got["tree"]["lookups"].items() if p in ("/usr/bin/w", "/usr/bin/own",
+                                                                                 "/usr/bin/wv")},
                          {"/usr/bin/own": ["glob"]})
         self.assertEqual(self.got["tree"]["lookups"]["/usr/bin/w"], ["glob"])
+
+    def test_a_wrappers_own_names_still_count(self):
+        # #6484 R5: the entry drops its library as a source for the files needing it, never for itself.
+        lib = "/usr/lib/libownwrap.so.1"
+        self.assertEqual(self.got["tree"]["through"][lib], {lib: ["dlsym"]})
+        got, errs = sweep.unwrapped(self.got, self.wrap(lib))
+        self.assertEqual(errs, [])
+        self.assertEqual(got["tree"]["lookups"][lib], ["glob"])
+        self.assertNotIn("/usr/bin/wo", got["tree"]["lookups"])
+
+    def test_an_export_forwarding_its_callers_names_stays_a_lookup(self):
+        # #6484 R6: systemd 257's dlsym_many_or_warn_sentinel and dlopen_many_sym_or_warn_sentinel pass the
+        # names their caller spells to dlsym, and libsystemd-shared exports every symbol (libshared.sym), so
+        # a file importing one is a lookup source of its own, whatever [wrapper] says of the library.
+        sd = "/usr/lib/libsystemd-shared-257.so"
+        for name, func in (("sdsym", "dlsym_many_or_warn_sentinel"), ("sdopen", "dlopen_many_sym_or_warn_sentinel")):
+            p = "/usr/bin/" + name
+            with self.subTest(func=func):
+                self.assertIn(func, sweep.LOOKUP_FUNCS)
+                self.assertEqual(self.got["tree"]["through"][p], {p: [func], sd: ["dlsym"]})
+                got, errs = sweep.unwrapped(self.got, self.wrap(sd))
+                self.assertEqual(errs, [])
+                self.assertEqual(got["tree"]["lookups"][p], ["glob"])
 
     def test_a_wrapper_holding_other_bytes_accepts_nothing(self):
         stale = [sweep.Entry("/usr/lib/libwraps.so.1", False, ("cd" * 32,))]
@@ -1747,6 +1801,93 @@ QUIC_SHIM = ('#define _GNU_SOURCE\n#include <dlfcn.h>\nvoid *OSSL_QUIC_client_me
 SPOOF_SSL = "void *SSL_new_listener(void *c, unsigned long f) { return c; }\n"
 QUIC_ID_RE = re.compile(r"DEBIAN-CVE-2026-(\d+)")
 LIB = "/usr/lib/x86_64-linux-gnu"
+
+
+# #6832: the exports of each [wrapper] library that reach its dlsym calls in the pinned Debian build (its
+# -dbgsym symbols' call graph), with the fixed name each call spells (import_sweep.allow [wrapper]):
+# (file name, SONAME, exports, name). libcrypto's forwarders are FORWARDS.
+WRAPPER_READS = (
+    ("libpam.so.0.85.1", "libpam.so.0", ("pam_start", "pam_start_confdir", "pam_authenticate", "pam_setcred",
+                                          "pam_acct_mgmt", "pam_open_session", "pam_close_session",
+                                          "pam_chauthtok"), "pam_sm_authenticate"),
+    ("libselinux.so.1", "libselinux.so.1", ("selinux_mkload_policy", "selinux_init_load_policy"),
+     "sepol_policydb_read"),
+    ("libmount.so.1.1.0", "libmount.so.1", ("mnt_context_prepare_mount", "mnt_context_do_mount",
+                                             "mnt_context_mount", "mnt_context_next_mount",
+                                             "mnt_context_next_remount", "mnt_context_next_umount",
+                                             "mnt_reset_context", "mnt_free_context"), "crypt_init_data_device"),
+    ("libcrypto.so.3", "libcrypto.so.3", ("CONF_modules_load", "CONF_modules_load_file", "OSSL_PROVIDER_load",
+                                           "ENGINE_ctrl_cmd_string"), "OSSL_provider_init"),
+)
+FORWARDS = ('void *DSO_bind_func(void *h, const char *n) { return dlsym(h, n); }\n'
+            'void *DSO_global_lookup(const char *n) { return dlsym(RTLD_DEFAULT, n); }\n'
+            'static void *bind(void *h, const char *n) { return dlsym(h, n); }\n'
+            'void *(*const dso_meth[])(void *, const char *) = { bind };\n'
+            'const void *DSO_METHOD_openssl(void) { return dso_meth; }\n')
+FORWARD_CALLERS = {
+    "DSO_bind_func": 'void *DSO_bind_func(void *, const char *);\nint main(void) { return !DSO_bind_func(0, "glob"); }\n',
+    "DSO_global_lookup": 'void *DSO_global_lookup(const char *);\nint main(void) { return !DSO_global_lookup("glob"); }\n',
+    "DSO_METHOD_openssl": ('typedef void *(*bind_fn)(void *, const char *);\nconst bind_fn *DSO_METHOD_openssl(void);\n'
+                           'int main(void) { return !DSO_METHOD_openssl()[0](0, "glob"); }\n'),
+}
+
+
+@NEEDS_CC
+class WrapperReadTest(unittest.TestCase):
+    """#6832: stand-ins for libpam, libselinux, libmount and libcrypto, each exporting the functions that
+    reach its dlsym calls in the pinned build and spelling a fixed name there, as the real library does.
+    Under the allow file's own [wrapper] entry for it, a file calling those exports and holding a group
+    name is no lookup; libcrypto's forwarding exports stay lookups under its entry."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = pathlib.Path(cls.tmp.name)
+        lib = t / "usr/lib/x86_64-linux-gnu"
+        lib.mkdir(parents=True)
+        (t / "usr/bin").mkdir()
+        for name, soname, exports, fixed in WRAPPER_READS:
+            src = ('#include <dlfcn.h>\nstatic int look(void) { return dlsym(RTLD_DEFAULT, "%s") != 0; }\n' % fixed
+                   + "".join("int %s(void) { return look(); }\n" % e for e in exports)
+                   + (FORWARDS if soname == "libcrypto.so.3" else ""))
+            built(src, lib / name, "-shared", "-fPIC", "-Wl,-soname," + soname, "-ldl")
+            built("".join("int %s(void);\n" % e for e in exports) + "int puts(const char *);\n"
+                  "int main(void) { puts(\"glob\"); return %s; }\n" % " + ".join(e + "()" for e in exports),
+                  t / "usr/bin" / soname, "-L" + str(lib), "-l:" + name)
+        for func, src in FORWARD_CALLERS.items():
+            built(src, t / "usr/bin" / func, "-L" + str(lib), "-l:libcrypto.so.3")
+        cls.got = sweep.run_tree(str(t))
+        sha = cls.got["tree"]["sha256"]
+        # The allow file's [wrapper] entries, each held to the stand-in's bytes in place of the real ones.
+        cls.wrappers = [sweep.Entry(e.glob, e.via, (sha.get("/usr/lib/x86_64-linux-gnu/" + n, "cd" * 32),))
+                        for e in sweep.read_allow(sweep.ALLOW)[3]
+                        for n, *_ in WRAPPER_READS if fnmatch.fnmatchcase("/usr/lib/x86_64-linux-gnu/" + n, e.glob)]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_each_read_library_forwards_no_callers_name(self):
+        got, errs = sweep.unwrapped(self.got, self.wrappers)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(self.wrappers), len(WRAPPER_READS))
+        for name, soname, exports, _fixed in WRAPPER_READS:
+            p, lib = "/usr/bin/" + soname, "/usr/lib/x86_64-linux-gnu/" + name
+            with self.subTest(library=soname):
+                self.assertEqual(set(exports) & set(sweep.LOOKUP_FUNCS), set())
+                self.assertEqual(self.got["tree"]["through"][p], {lib: ["dlsym"]})
+                self.assertEqual(self.got["tree"]["lookups"][p], ["glob"])
+                self.assertNotIn(p, got["tree"]["lookups"])
+
+    def test_libcryptos_forwarders_stay_lookups_under_its_entry(self):
+        got, _errs = sweep.unwrapped(self.got, self.wrappers)
+        for func in FORWARD_CALLERS:
+            p = "/usr/bin/" + func
+            with self.subTest(func=func):
+                self.assertIn(func, sweep.LOOKUP_FUNCS)
+                self.assertEqual(self.got["tree"]["through"][p],
+                                 {p: [func], "/usr/lib/x86_64-linux-gnu/libcrypto.so.3": ["dlsym"]})
+                self.assertEqual(got["tree"]["lookups"][p], ["glob"])
 
 
 @NEEDS_CC
@@ -2087,3 +2228,99 @@ class ExpatWideTest(unittest.TestCase):
             built(USES_EXPAT, t / "usr/bin/x", "-L" + str(lib), "-lx")
             got = sweep.run_tree(str(t))["tree"]
         self.assertEqual(got["expatw"], {"/usr/bin/x": ["/usr/lib/libexpatw.so.1"]})
+
+
+# #6759: stand-ins for libeconf0 and for libpam0g and libpam-modules as Debian builds them (no libeconf), and
+# for a pam built with USE_ECONF, whose libpam (pam_modutil_search_key) and pam_env.so link libeconf.
+ECONF_LIB = "int econf_readConfig(void) { return 1; }\n"
+USES_ECONF = "int econf_readConfig(void);\nint pam_f(void) { return econf_readConfig(); }\n"
+DLOPENS_ECONF = ('#include <dlfcn.h>\nint main(void) { return dlopen("libeconf.so.0", RTLD_NOW) != 0; }\n')
+
+
+@NEEDS_CC
+class EconfTest(unittest.TestCase):
+    """VULN-debian-pam-libeconf (#6759): the DEBIAN-CVE-2026-137898 record accepts pam on the grounds that
+    Debian builds it without libeconf, so pam_econf_readconfig() and pam_modutil_search_key's econf path are
+    not compiled in; the sweep reads that from the tree. A file whose NEEDED closure holds libeconf, or that
+    names it in a string (dlopen), fails --summary; Debian's pam linking no libeconf passes, and libeconf
+    installed but unused passes too."""
+
+    WHY = ("loads libeconf (%s), which a pam built with USE_ECONF reads config through and which "
+           "DEBIAN-CVE-2026-137898 (#6757) accepts as not compiled in; drop that user or the library, or read "
+           "its reach and amend the record")
+    LIBPAM = "/usr/lib/x86_64-linux-gnu/libpam.so.0.85.1"
+    E = "/usr/lib/x86_64-linux-gnu/libeconf.so.0.4.1"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = cls.t = pathlib.Path(cls.tmp.name)
+        lib = t / "usr/lib/x86_64-linux-gnu"
+        (lib / "security").mkdir(parents=True)
+        (t / "usr/bin").mkdir()
+        built(ECONF_LIB, lib / "libeconf.so.0.4.1", "-shared", "-fPIC", "-Wl,-soname,libeconf.so.0")
+        os.symlink("libeconf.so.0.4.1", lib / "libeconf.so.0")
+        built("int pam_f(void) { return 0; }\n", lib / "libpam.so.0.85.1", "-shared", "-fPIC",
+              "-Wl,-soname,libpam.so.0")
+        os.symlink("libpam.so.0.85.1", lib / "libpam.so.0")
+        built("int pam_f(void);\nint g(void) { return pam_f(); }\n", lib / "security/pam_env.so", "-shared",
+              "-fPIC", "-L" + str(lib), "-l:libpam.so.0")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def errs(self, got):
+        return [e for e in sweep.problems({"tree": got}) if "libeconf" in e]
+
+    def test_debian_pam_without_libeconf_passes(self):
+        got = sweep.run_tree(str(self.t))["tree"]
+        self.assertEqual(got["econf"], {})
+        self.assertEqual(self.errs(got), [])
+        self.assertFalse([line for line in sweep.summary({"tree": got}) if "econf" in line])
+
+    def test_a_libeconf_user_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d) / "t"
+            shutil.copytree(self.t, t, symlinks=True)
+            lib = t / "usr/lib/x86_64-linux-gnu"
+            # libpam rebuilt with USE_ECONF: pam_env.so reaches libeconf through it, and a dlopen by name.
+            (lib / "libpam.so.0.85.1").unlink()
+            built(USES_ECONF, lib / "libpam.so.0.85.1", "-shared", "-fPIC", "-Wl,-soname,libpam.so.0",
+                  "-L" + str(lib), "-l:libeconf.so.0")
+            built(DLOPENS_ECONF, t / "usr/bin/opener", "-ldl")
+            got = sweep.run_tree(str(t))["tree"]
+        want = {self.LIBPAM: [self.E, "libeconf.so.0"],
+                "/usr/lib/x86_64-linux-gnu/security/pam_env.so": [self.E, "libeconf.so.0"],
+                "/usr/bin/opener": ["libeconf.so.0"]}
+        self.assertEqual(got["econf"], want)
+        self.assertEqual(self.errs(got), ["tree: %s %s" % (p, self.WHY % " ".join(w)) for p, w in sorted(want.items())])
+        self.assertIn("  econf /usr/bin/opener: libeconf.so.0", sweep.summary({"tree": got}))
+
+    def test_an_initrd_user_fails(self):
+        got = {"initrd:/boot/initrd.img": {"scanned": 1, "econf": {"/usr/lib/security/pam_env.so": ["libeconf.so.0"]}}}
+        self.assertIn("initrd:/boot/initrd.img: /usr/lib/security/pam_env.so " + self.WHY % "libeconf.so.0",
+                      sweep.problems(got))
+
+    def test_a_library_is_read_by_soname(self):
+        # pam_env.so's NEEDED libfoo.so now names a file that is libeconf, told apart only by its SONAME.
+        with tempfile.TemporaryDirectory() as d:
+            t = pathlib.Path(d)
+            lib = t / "usr/lib"
+            lib.mkdir(parents=True)
+            built(ECONF_LIB, lib / "libfoo.so", "-shared", "-fPIC")
+            built(USES_ECONF, lib / "pam_env.so", "-shared", "-fPIC", "-L" + str(lib), "-lfoo")
+            (lib / "libfoo.so").unlink()
+            built(ECONF_LIB, lib / "libfoo-real.so", "-shared", "-fPIC", "-Wl,-soname,libeconf.so.0")
+            os.symlink("libfoo-real.so", lib / "libfoo.so")
+            got = sweep.run_tree(str(t))["tree"]
+        self.assertEqual(got["econf"], {"/usr/lib/pam_env.so": ["/usr/lib/libfoo-real.so"]})
+
+    def test_the_pam_record_cites_the_check(self):
+        doc = __import__("json").loads((ROOT / "assurance/vulncheck.json").read_text())
+        recs = {r["where"]: r["why"] for r in doc["accepted"] if r["id"] == "DEBIAN-CVE-2026-137898"}
+        self.assertEqual(set(recs), {"image", "image/initrd"})
+        for why in recs.values():
+            self.assertIn("image/import_sweep.py", why)
+            self.assertIn("#6759", why)
+        self.assertIn("pam_modutil_search_key", recs["image"])
