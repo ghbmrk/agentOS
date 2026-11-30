@@ -20,6 +20,7 @@ import (
 	"github.com/ghbmrk/agentos/broker/clerk/seal"
 	"github.com/ghbmrk/agentos/broker/kernel/secret"
 	"github.com/ghbmrk/agentos/broker/pageca"
+	"github.com/ghbmrk/agentos/broker/tpmseal/swtpm"
 )
 
 // setupBox is a first boot after staging: the published certificate, the
@@ -38,8 +39,12 @@ func newSetupBox(t *testing.T) *setupBox {
 	noErr(t, s.stage())
 	state := filepath.Join(t.TempDir(), "store")
 	noErr(t, os.Mkdir(state, 0o700))
+	cmdline, eventLog := filepath.Join(t.TempDir(), "boot-cmdline"), filepath.Join(t.TempDir(), "event-log")
+	noErr(t, os.WriteFile(cmdline, []byte(testCmdline+"\n"), 0o644))
+	noErr(t, os.WriteFile(eventLog, swtpm.BootLog(cmdlineA, "initrd-A", 1), 0o600))
 	return &setupBox{t: t, s: s, fp: pageca.Fingerprint(get(os.ReadFile(s.published))),
-		c: config{state: state, setupDir: filepath.Dir(s.staged), pageCACert: s.published, takeFactors: true}}
+		c: config{state: state, setupDir: filepath.Dir(s.staged), pageCACert: s.published, takeFactors: true,
+			bootCmdline: cmdline, eventLog: eventLog}}
 }
 
 func newCard(t *testing.T) *card.Card {

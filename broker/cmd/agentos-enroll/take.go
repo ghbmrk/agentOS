@@ -18,6 +18,7 @@ import (
 	"github.com/ghbmrk/agentos/broker/clerk/seal"
 	"github.com/ghbmrk/agentos/broker/kernel/secret"
 	"github.com/ghbmrk/agentos/broker/pageca"
+	"github.com/ghbmrk/agentos/broker/tpmseal"
 )
 
 // -take-factors is the Owner Card confirm's hand-off (HW-1, STO-2; brief
@@ -54,6 +55,10 @@ var takeWords = []struct {
 	{errAuthority, "authority"},
 	{errTaken, "taken"},
 	{errKept, "kept"},
+	// A boot enrollment would refuse (#6908): Secure Boot off, or a start-up
+	// that is not the image's. Before ErrBootPath, which both are.
+	{tpmseal.ErrSecureBootOff, "secureboot"},
+	{tpmseal.ErrBootPath, "startup"},
 }
 
 func takeWord(err error) string {
@@ -114,7 +119,8 @@ func takeFactorsMain(c config, in io.Reader, out, errw io.Writer) int {
 // takeFactors validates the request, then: with a store in place, answers
 // ok if the passphrase opens its passphrase slot (the store was made from
 // this card) and kept if not, writing nothing; otherwise checks the
-// fingerprint against the published certificate and writes the passphrase,
+// fingerprint against the published certificate and the running boot
+// (tpmseal.CheckBoot), and writes the passphrase,
 // then the recovery key (32 bytes, hex, card.StoreRecoveryKey of the text),
 // each once (writeOnce). Factors already in place answer ok when they are
 // this card's and taken when not.
@@ -156,6 +162,16 @@ func takeFactors(c config, in io.Reader) error {
 	}
 	if pageca.Fingerprint(der) != r.Fingerprint {
 		return errAuthority
+	}
+	// Enrollment's SignBoot would refuse this boot, so say why now, while
+	// the page waits, and start nothing (#6908). It reads the log alone:
+	// enrollment replays it against the TPM.
+	b, err := tpmseal.ReadBoot(c.bootCmdline, c.eventLog)
+	if err != nil {
+		return err
+	}
+	if err := tpmseal.CheckBoot(b); err != nil {
+		return err
 	}
 	rec := make([]byte, hex.EncodedLen(len(rk)))
 	defer clear(rec)

@@ -46,6 +46,10 @@ const (
 // the event log does not account for the PCRs that measured them.
 var ErrBootPath = errors.New("tpmseal: this boot's measured inputs are not the image's")
 
+// ErrSecureBootOff is the ErrBootPath of a boot with Secure Boot off: the
+// one an owner can fix in the firmware's settings.
+var ErrSecureBootOff = fmt.Errorf("%w: Secure Boot was not on", ErrBootPath)
+
 // Boot is what SignBoot checks the running boot against.
 type Boot struct {
 	Log     []byte // the firmware's TCG2 event log, crypto-agile format
@@ -211,18 +215,19 @@ func secureBootOn(evs []event) bool {
 }
 
 // checkBoot finds in evs, which must account for values (PCRs 7, 9 and
-// 12), Secure Boot on, exactly the image's command line and one initrd
-// measured, and nothing else in PCRs 9 and 12.
+// 12; nil reads the log alone), Secure Boot on, exactly the image's
+// command line and one initrd measured, and nothing else in PCRs 9 and 12.
 func checkBoot(evs []event, values map[uint32][]byte, want string) error {
 	for _, p := range []uint32{secureBootPCR, initrdPCR, cmdlinePCR} {
-		if !bytes.Equal(replay(evs, p), values[p]) {
+		if values != nil && !bytes.Equal(replay(evs, p), values[p]) {
 			return fmt.Errorf("%w: the event log does not account for PCR %d", ErrBootPath, p)
 		}
 	}
 	if !secureBootOn(evs) {
-		return fmt.Errorf("%w: Secure Boot was not on", ErrBootPath)
+		return ErrSecureBootOff
 	}
 	var line []byte
+	var kernel [][]byte // the kernel's digests of the load options it was passed
 	initrds := 0
 	for _, e := range evs {
 		switch {
@@ -236,20 +241,16 @@ func checkBoot(evs []event, values map[uint32][]byte, want string) error {
 		case e.pcr == initrdPCR && e.typ == evEventTag && tag(e.data) == tagInitrd:
 			initrds++
 		case e.pcr == initrdPCR && e.typ == evEventTag && tag(e.data) == tagLoadOptions:
-			// The kernel hashes the load options it was passed; checked below.
+			kernel = append(kernel, e.digest)
 		default:
 			return fmt.Errorf("%w: PCR %d measured an input the image does not name (event type %#x)", ErrBootPath, e.pcr, e.typ)
 		}
 	}
-	if line == nil || initrds != 1 {
-		return fmt.Errorf("%w: want one command line and one initrd measured, got %d initrds", ErrBootPath, initrds)
+	if line == nil || initrds != 1 || len(kernel) != 1 {
+		return fmt.Errorf("%w: want one command line, one initrd and the kernel's measure of its command line, got %d initrds and %d", ErrBootPath, initrds, len(kernel))
 	}
-	for _, e := range evs {
-		if e.pcr == initrdPCR && e.typ == evEventTag && tag(e.data) == tagLoadOptions {
-			if h := sha256.Sum256(line); !bytes.Equal(h[:], e.digest) {
-				return fmt.Errorf("%w: the kernel was passed another command line than PCR 12 measured", ErrBootPath)
-			}
-		}
+	if h := sha256.Sum256(line); !bytes.Equal(h[:], kernel[0]) {
+		return fmt.Errorf("%w: the kernel was passed another command line than PCR 12 measured", ErrBootPath)
 	}
 	got, err := cmdline(line)
 	if err != nil {
@@ -289,32 +290,43 @@ func cmdline(b []byte) (string, error) {
 	return s, nil
 }
 
-// cmdlineWords requires got to be want's words, as many times each, plus
-// one usrhash= and one initrd= word.
+// cmdlineWords requires got to be want's words in want's order, with one
+// usrhash= and one initrd= word anywhere among them.
 func cmdlineWords(got, want string) error {
-	left := strings.Fields(want)
-	if len(left) == 0 {
+	w := strings.Fields(want)
+	if len(w) == 0 {
 		return fmt.Errorf("%w: the image names no command line", ErrBootPath)
 	}
+	var rest []string
 	usr, initrd := 0, 0
-	for _, w := range strings.Fields(got) {
-		if i := slices.Index(left, w); i >= 0 {
-			left = slices.Delete(left, i, i+1)
-		} else if usrhashWord.MatchString(w) {
+	for _, g := range strings.Fields(got) {
+		switch {
+		case usrhashWord.MatchString(g):
 			usr++
-		} else if initrdWord.MatchString(w) {
+		case initrdWord.MatchString(g):
 			initrd++
-		} else {
-			return fmt.Errorf("%w: the command line adds %.80q", ErrBootPath, w)
+		default:
+			rest = append(rest, g)
 		}
-	}
-	if len(left) > 0 {
-		return fmt.Errorf("%w: the command line drops %.80q", ErrBootPath, left[0])
 	}
 	if usr != 1 || initrd != 1 {
 		return fmt.Errorf("%w: want one usrhash= and one initrd=, got %d and %d", ErrBootPath, usr, initrd)
 	}
+	if !slices.Equal(rest, w) {
+		return fmt.Errorf("%w: the command line is not the image's words in order", ErrBootPath)
+	}
 	return nil
+}
+
+// CheckBoot reads b's log alone, as SignBoot does but without the TPM's
+// PCRs to replay it against: a check before setup takes the Owner Card's
+// factors, which SignBoot repeats in full at enrollment.
+func CheckBoot(b Boot) error {
+	evs, err := parseLog(b.Log)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrBootPath, err)
+	}
+	return checkBoot(evs, nil, b.Cmdline)
 }
 
 // SignBoot approves the boot path this PC is running now. The selection

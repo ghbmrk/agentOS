@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -100,13 +101,13 @@ func TestOnlyTheImagesCommandLineIsApproved(t *testing.T) {
 		if _, err := tpmseal.Unseal(s.TPM(), sealed, []tpmseal.Policy{p}, ""); !errors.Is(err, tpmseal.ErrNoPolicy) {
 			t.Fatalf("without %s: unseal got %v, want ErrNoPolicy", words[i], err)
 		}
-		refused(t, s, "without "+words[i], "drops")
+		refused(t, s, "without "+words[i], "words in order")
 	}
-	for _, extra := range []string{"init=/bin/sh", "rootflags=prjquota", "sysctl.net.ipv4.ip_forward=1", "rw", "usrhash=01", "initrd=\\a b"} {
+	for _, extra := range []string{"init=/bin/sh", "rootflags=prjquota", "sysctl.net.ipv4.ip_forward=1", "rw", "usrhash=01"} {
 		bootWith(s, bootedLine+" "+extra, "initrd-A")
-		refused(t, s, "with "+extra, "adds")
+		refused(t, s, "with "+extra, "words in order")
 	}
-	for _, extra := range []string{usrhash, initrdWord} {
+	for _, extra := range []string{usrhash, initrdWord, "initrd=\\a b"} {
 		bootWith(s, bootedLine+" "+extra, "initrd-A")
 		refused(t, s, "with a second "+extra, "want one usrhash= and one initrd=")
 	}
@@ -114,12 +115,16 @@ func TestOnlyTheImagesCommandLineIsApproved(t *testing.T) {
 		bootWith(s, missing, "initrd-A")
 		refused(t, s, "without usrhash= or initrd=: "+missing, "want one usrhash= and one initrd=")
 	}
-	// Spacing is not a word: the same words in another order and spacing
-	// are the same command line.
-	bootWith(s, "  "+initrdWord+"  "+usrhash+" "+imageCmdline+" ", "initrd-A")
+	// Spacing is not a word, and usrhash= and initrd= may stand anywhere,
+	// but the image's words keep their order.
+	bootWith(s, "  "+initrdWord+"  "+usrhash+"  "+imageCmdline+" ", "initrd-A")
 	if _, err := signBoot(t, s); err != nil {
-		t.Fatalf("the image's words reordered: %v", err)
+		t.Fatalf("the image's words, spaced: %v", err)
 	}
+	ws := strings.Fields(imageCmdline)
+	ws[0], ws[1] = ws[1], ws[0]
+	bootWith(s, strings.Join(ws, " ")+" "+usrhash+" "+initrdWord, "initrd-A")
+	refused(t, s, "two words swapped", "words in order")
 }
 
 func mustDigest(t *testing.T, s *swtpm.TPM) []byte {
@@ -254,16 +259,16 @@ func TestOnlyTheNamedInputsAreMeasured(t *testing.T) {
 		why, msg, _ := strings.Cut(name, "|")
 		refused(t, s, why, msg)
 	}
-	// The kernel's own measure of its command line may be absent; PCR 12
-	// still binds it.
+	// The kernel's own measure of its command line must be there, once.
 	s.Reboot()
 	s.LogEvent(4, evBootApp, []byte("vmlinuz"), nil)
 	secureBootOn(s)
 	s.LogEvent(12, evIPL, opts, opts)
 	s.LogEvent(9, evEventTag, []byte("initrd-A"), initrd)
-	if _, err := signBoot(t, s); err != nil {
-		t.Fatalf("no load-options event from the kernel: %v", err)
-	}
+	refused(t, s, "no load-options event from the kernel", "got 1 initrds and 0")
+	s.LogEvent(9, evEventTag, opts, loadOpts)
+	s.LogEvent(9, evEventTag, opts, loadOpts)
+	refused(t, s, "two load-options events", "got 1 initrds and 2")
 }
 
 // The command line is NUL-terminated UTF-16LE of printable ASCII, with no
@@ -288,6 +293,7 @@ func TestCommandLineEncoding(t *testing.T) {
 		s.Reboot()
 		secureBootOn(s)
 		s.LogEvent(12, evIPL, raw, raw)
+		s.LogEvent(9, evEventTag, raw, swtpm.Tagged(tagLoadOpts, "LOADED_IMAGE::LoadOptions"))
 		s.LogEvent(9, evEventTag, []byte("initrd-A"), initrd)
 		refused(t, s, name, "the command line")
 	}
@@ -416,19 +422,71 @@ func TestApprovalsReadTheBoot(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			if s, ok := n.(*ast.SelectorExpr); ok {
-				if x, ok := s.X.(*ast.Ident); ok && x.Name == "tpmseal" && (s.Sel.Name == "Sign" || s.Sel.Name == "SignCurrent") {
-					t.Errorf("%s: tpmseal.%s approves a boot path it did not read; use tpmseal.SignBoot", fset.Position(s.Pos()), s.Sel.Name)
-				}
-			}
-			return true
-		})
+		for _, u := range unreadApprovals(f) {
+			t.Errorf("%s: %s approves a boot path it did not read; use tpmseal.SignBoot", fset.Position(u.Pos()), u.name)
+		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The scan follows the name each file imports tpmseal under.
+	for src, want := range map[string]int{
+		"package p\nimport ts \"" + tpmsealPath + "\"\nvar _ = ts.Sign\nvar _ = ts.SignCurrent\n": 2,
+		"package p\nimport . \"" + tpmsealPath + "\"\nvar _ = SignBoot\n":                         1,
+		"package p\nimport \"" + tpmsealPath + "\"\nvar _ = tpmseal.Sign\n":                       1,
+		"package p\nimport \"" + tpmsealPath + "\"\nvar _ = tpmseal.SignBoot\n":                   0,
+		"package p\nimport tpmseal \"example.com/other\"\nvar _ = tpmseal.Sign\n":                 0,
+		"package p\nimport _ \"" + tpmsealPath + "\"\n":                                           0,
+	} {
+		f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(unreadApprovals(f)); got != want {
+			t.Errorf("%q: %d found, want %d", src, got, want)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+const tpmsealPath = "github.com/ghbmrk/agentos/broker/tpmseal"
+
+type unread struct {
+	ast.Node
+	name string
+}
+
+// unreadApprovals finds f's uses of tpmseal.Sign and tpmseal.SignCurrent
+// under whatever name f imports tpmseal as. A dot import is one by itself:
+// its uses cannot be told from the file's own names.
+func unreadApprovals(f *ast.File) []unread {
+	var out []unread
+	names := map[string]bool{}
+	for _, im := range f.Imports {
+		if path, _ := strconv.Unquote(im.Path.Value); path != tpmsealPath {
+			continue
+		}
+		switch {
+		case im.Name == nil:
+			names["tpmseal"] = true
+		case im.Name.Name == ".":
+			out = append(out, unread{im, "a dot import of tpmseal"})
+		case im.Name.Name != "_":
+			names[im.Name.Name] = true
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if s, ok := n.(*ast.SelectorExpr); ok {
+			if x, ok := s.X.(*ast.Ident); ok && names[x.Name] && (s.Sel.Name == "Sign" || s.Sel.Name == "SignCurrent") {
+				out = append(out, unread{s, "tpmseal." + s.Sel.Name})
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // Approval needs Secure Boot on: PCR 7 measured the SecureBoot variable

@@ -101,6 +101,10 @@ var (
 	errBootChanged  = uerr(http.StatusConflict, "This PC started me in a way it hasn't before. Unlock with your passphrase and a code.")
 	errNoSuchHost   = uerr(http.StatusNotFound, "no trusted host with that id")
 	errHostNotSaved = uerr(http.StatusInternalServerError, "could not make this PC trusted; nothing was changed")
+	// A boot tpmseal.SignBoot refuses (#6908): fixed reasons (CH-12), never
+	// the log's text, which the drive's writer may have chosen.
+	errSecureBootOff  = uerr(http.StatusConflict, noteSecureBootOff)
+	errStartupNotOurs = uerr(http.StatusConflict, noteStartupNotOurs)
 	// errHostNotDurable: a directory sync failed before the slot change
 	// was decided, so the PC is not trusted (#1558). It comes from either
 	// the vault's sync before the TPM takes the lockout authorization (PIN
@@ -147,6 +151,23 @@ const noteTPMSilent = "This PC's security chip didn't respond, so I stayed locke
 // noteKeepTrustedFailed is the owner's notice when "Keep this PC
 // trusted" could not approve the new boot path; the detail goes to the
 // log only (CH-12).
+const (
+	noteSecureBootOff  = "This PC started with Secure Boot off, so I won't trust it to start without your card. Turn Secure Boot back on in its firmware settings, restart, and trust it again."
+	noteStartupNotOurs = "This PC's start-up isn't the one I installed, so I won't trust it to start without your card. If you didn't change it, someone else may have: keep unlocking with your card, and restore my drive from the recovery stick."
+)
+
+// bootRefusal is the owner's fixed reason for a boot SignBoot refused, or
+// nil for any other error.
+func bootRefusal(err error) error {
+	switch {
+	case errors.Is(err, tpmseal.ErrSecureBootOff):
+		return errSecureBootOff
+	case errors.Is(err, tpmseal.ErrBootPath):
+		return errStartupNotOurs
+	}
+	return nil
+}
+
 const noteKeepTrustedFailed = "I couldn't keep this PC trusted after its start-up changed. I'm unlocked; to restart without your card, trust this PC again on my Wi-Fi page."
 
 // noteRolledBack is the owner's notice for an old copy of the drive (V6).
@@ -629,7 +650,11 @@ func (c *custody) confirmKeep(ticket, code string, keep bool) (bool, error) {
 		// The error goes to the log only; the owner's text has a fixed
 		// reason (CH-12).
 		log.Printf("keep this PC trusted: %v", err)
-		c.notify(noteKeepTrustedFailed)
+		if r := bootRefusal(err); r != nil {
+			c.notify(r.Error())
+		} else {
+			c.notify(noteKeepTrustedFailed)
+		}
 		return false, nil
 	}
 	c.notify("this PC stays trusted on the boot path it started with now")
@@ -1525,6 +1550,10 @@ func (c *custody) trustThis(v *vault.Vault, pin string) (string, error) {
 	}
 	if errors.Is(err, durable.ErrDirSync) {
 		return "", errHostNotDurable
+	}
+	if r := bootRefusal(err); r != nil {
+		log.Printf("trust this PC: %v", err)
+		return "", r
 	}
 	if err != nil {
 		return "", errHostNotSaved

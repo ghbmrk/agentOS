@@ -140,25 +140,32 @@ func (s *TPM) LogEvent(pcr, typ uint32, measured, data []byte) {
 	s.t.Helper()
 	d := sha256.Sum256(measured)
 	s.extend(uint(pcr), d[:])
+	s.log = event(s.log, pcr, typ, d[:], data)
+}
+
+// event appends one crypto-agile event, with its SHA-256 digest d, to log.
+func event(log []byte, pcr, typ uint32, d, data []byte) []byte {
 	e := binary.LittleEndian.AppendUint32(nil, pcr)
 	e = binary.LittleEndian.AppendUint32(e, typ)
 	e = binary.LittleEndian.AppendUint32(e, 1)
 	e = binary.LittleEndian.AppendUint16(e, 0x000b)
-	e = append(e, d[:]...)
+	e = append(e, d...)
 	e = binary.LittleEndian.AppendUint32(e, uint32(len(data)))
-	s.log = append(s.log, append(e, data...)...)
+	return append(log, append(e, data...)...)
 }
 
 // EventLog is this power cycle's TCG2 event log in the crypto-agile format:
 // the Spec ID event (SHA-1 and SHA-256 banks), then each LogEvent.
-func (s *TPM) EventLog() []byte {
+func (s *TPM) EventLog() []byte { return withSpecID(s.log) }
+
+func withSpecID(events []byte) []byte {
 	spec := append([]byte("Spec ID Event03\x00"), make([]byte, 8)...)
 	spec = binary.LittleEndian.AppendUint32(spec, 2)
 	spec = append(spec, 0x04, 0, 20, 0, 0x0b, 0, 32, 0, 0)
 	h := binary.LittleEndian.AppendUint32(make([]byte, 4), 0x3)
 	h = append(h, make([]byte, 20)...)
 	h = binary.LittleEndian.AppendUint32(h, uint32(len(spec)))
-	return append(append(h, spec...), s.log...)
+	return append(append(h, spec...), events...)
 }
 
 // UTF16 is s as systemd-boot passes load options: UTF-16LE with a NUL.
@@ -197,13 +204,28 @@ func Variable(name string, data []byte) []byte {
 // command line it passes into 12.
 func (s *TPM) MeasureBoot(cmdline, initrd string) {
 	s.t.Helper()
+	bootEvents(cmdline, initrd, 1, s.LogEvent)
+}
+
+// BootLog is the event log of MeasureBoot's boot with Secure Boot sb (1 on,
+// 0 off), made without a TPM.
+func BootLog(cmdline, initrd string, sb byte) []byte {
+	var log []byte
+	bootEvents(cmdline, initrd, sb, func(pcr, typ uint32, measured, data []byte) {
+		d := sha256.Sum256(measured)
+		log = event(log, pcr, typ, d[:], data)
+	})
+	return withSpecID(log)
+}
+
+func bootEvents(cmdline, initrd string, sb byte, add func(pcr, typ uint32, measured, data []byte)) {
 	opts := UTF16(cmdline)
-	s.LogEvent(4, 0x80000003, []byte("systemd-boot and vmlinuz"), nil)
-	sb := Variable("SecureBoot", []byte{1})
-	s.LogEvent(7, 0x80000001, sb, sb)
-	s.LogEvent(12, 0xd, opts, opts)
-	s.LogEvent(9, 0x6, opts, Tagged(0x8f3b22ed, "LOADED_IMAGE::LoadOptions"))
-	s.LogEvent(9, 0x6, []byte(initrd), Tagged(0x8f3b22ec, "Linux initrd"))
+	add(4, 0x80000003, []byte("systemd-boot and vmlinuz"), nil)
+	v := Variable("SecureBoot", []byte{sb})
+	add(7, 0x80000001, v, v)
+	add(12, 0xd, opts, opts)
+	add(9, 0x6, opts, Tagged(0x8f3b22ed, "LOADED_IMAGE::LoadOptions"))
+	add(9, 0x6, []byte(initrd), Tagged(0x8f3b22ec, "Linux initrd"))
 }
 
 // PredictBoot is what BootPCRs read (index order) after MeasureBoot.

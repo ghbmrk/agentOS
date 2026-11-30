@@ -3,6 +3,7 @@ package main
 // REQ: HW-5a, A8
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/ghbmrk/agentos/broker/tpmseal"
+	"github.com/ghbmrk/agentos/broker/tpmseal/swtpm"
 )
 
 // IMG-boot-inputs-signed (#6908): enrollment approves the boot it runs on
@@ -48,5 +50,37 @@ func TestBootInputDefaults(t *testing.T) {
 	}
 	if c.bootCmdline != "/usr/lib/agentos/boot-cmdline" || c.eventLog != "/sys/kernel/security/tpm0/binary_bios_measurements" {
 		t.Fatalf("boot inputs %q, %q", c.bootCmdline, c.eventLog)
+	}
+}
+
+// Setup's hand-off answers why enrollment would refuse the boot before it
+// takes the card's factors, and writes none (#6908): "secureboot" for
+// Secure Boot off, "startup" for a start-up that is not the image's. The
+// page shows each its fixed sentence.
+func TestTakeFactorsRefusesABootEnrollmentWould(t *testing.T) {
+	for _, c := range []struct {
+		log  []byte
+		word string
+	}{
+		{swtpm.BootLog(cmdlineA, "initrd-A", 0), "secureboot"},
+		{swtpm.BootLog(cmdlineA+" init=/bin/sh", "initrd-A", 1), "startup"},
+		{[]byte("not a log"), "startup"},
+	} {
+		b := newSetupBox(t)
+		noErr(t, os.WriteFile(b.c.eventLog, c.log, 0o600))
+		var out, errw bytes.Buffer
+		if code := takeFactorsMain(b.c, bytes.NewReader(setupRequestFor(newCard(t), b.fp)), &out, &errw); code != 1 || out.String() != c.word+"\n" {
+			t.Fatalf("%s: exit %d, answer %q, journal %q", c.word, code, out.String(), errw.String())
+		}
+		for _, f := range []string{passphraseFile, recoveryFile} {
+			if _, err := os.Stat(filepath.Join(b.c.setupDir, f)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: %s written: %v", c.word, f, err)
+			}
+		}
+	}
+	b := newSetupBox(t)
+	b.c.eventLog = filepath.Join(t.TempDir(), "none")
+	if err := takeFactors(b.c, bytes.NewReader(setupRequestFor(newCard(t), b.fp))); !errors.Is(err, os.ErrNotExist) || takeWord(err) != "" {
+		t.Fatalf("no event log: %v", err)
 	}
 }

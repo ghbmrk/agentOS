@@ -2,7 +2,8 @@
 # AgentOS boot health check (UPD-1). boot-complete.target requires it, so systemd-bless-boot
 # blesses this boot's entry only when it passes; a release that fails it on every try is
 # abandoned by systemd-boot's boot counting and the previous one boots instead.
-# Secure Boot off is reported, not failed: HW-5 allows PCs whose firmware has it off.
+# Secure Boot off is reported, not failed: the box still runs, unlocked by the owner's card,
+# but approval refuses to trust it to start alone (tpmseal.SignBoot, image/ASSUMPTIONS.md I1).
 # This is a reliability gate (it keeps a release that cannot run from being blessed), not a
 # security control: integrity of the boot path rests on Secure Boot, verity and the TPM seal.
 # AGENTOS_LIB and AGENTOS_HEALTH_ROOT exist for tests/test_image.py.
