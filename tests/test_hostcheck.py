@@ -1715,6 +1715,12 @@ class SeccompCheckTest(unittest.TestCase):
                               "inv-agentos-egress.service/running: pid 401 Seccomp 0;", lines)
         # Still the same run, and still running: the failure stands.
         self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 0"])
+        # The core has no "+" command, so a restart or a state change of its own excuses nothing.
+        for inv, sub in (("inv-2", "running"), ("inv-agentosd.service", "reload"), ("inv-2", "start-pre")):
+            with self.subTest(core=(inv, sub)):
+                lines, errors = self.check(self.core({101: 0}), after={"agentosd.service": (inv, sub)})
+                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0"])
+                self.assertFalse([ln for ln in lines if ln.startswith("HOSTCHECK-SECCOMP restarted:")], lines)
         # Each bad process of a unit gets its own line.
         two = dict(self.core({101: 0, 102: 1}))
         self.assertEqual(self.check(two)[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0",
@@ -2338,6 +2344,9 @@ class ImageTest(unittest.TestCase):
             self.assertEqual(len(checked), boots, (phase, checked))
             for line in checked:
                 self.assertRegex(line, rb"^ agentosd\.service:[1-9]", (phase, line))
+            # The core is never reported in place of a failure.
+            self.assertNotIn(b"HOSTCHECK-SECCOMP restarted: agentosd.service ",
+                             (self.dir / "untouched" / f"console-{phase}.log").read_bytes(), phase)
 
     def test_a_core_without_its_filter_fails_the_boot(self):
         # IMG-seccomp-at-boot (#6881): a drop-in resets agentosd.service's SystemCallFilter=, as a filter that
