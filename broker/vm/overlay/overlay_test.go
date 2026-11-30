@@ -360,11 +360,11 @@ func TestREV1CopyRefusesDevicesAndDropsOverlayPointers(t *testing.T) {
 	}
 	src = t.TempDir()
 	must(t, os.Mkdir(filepath.Join(src, "d"), 0o755))
-	must(t, syscall.Setxattr(filepath.Join(src, "d"), "trusted.overlay.redirect", []byte("/etc"), 0))
+	must(t, syscall.Setxattr(filepath.Join(src, "d"), "user.overlay.redirect", []byte("/etc"), 0))
 	must(t, syscall.Setxattr(filepath.Join(src, "d"), opaqueXattr, []byte("x"), 0))
 	dst := filepath.Join(t.TempDir(), "c")
 	must(t, Copy(src, dst))
-	for _, n := range []string{"trusted.overlay.redirect", opaqueXattr} {
+	for _, n := range []string{"user.overlay.redirect", opaqueXattr} {
 		if _, ok := getXattr(filepath.Join(dst, "d"), n); ok {
 			t.Errorf("%s survived the copy", n)
 		}

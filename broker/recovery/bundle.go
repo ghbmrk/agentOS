@@ -37,8 +37,14 @@ const bundleVersion = 2
 const chunkSize = 64 << 10
 
 // opaqueXattr is overlayfs's opaque-directory marker, the only xattr kept
-// (as in vm/overlay, V17).
-const opaqueXattr = "trusted.overlay.opaque"
+// (as in vm/overlay, V17). Machine layers keep it as a user xattr, since
+// their roots mount with userxattr (#6827).
+const opaqueXattr = "user.overlay.opaque"
+
+// opaqueRecord is the marker's PAX record in a backup. It keeps the name
+// backups have always carried, so a backup made before #6827 restores the
+// same, and only the layer on disk changes.
+const opaqueRecord = "SCHILY.xattr.trusted.overlay.opaque"
 
 // prefix is a backup's plaintext preamble: an ephemeral X25519 public key
 // and the chunk nonce prefix. Nothing in it relates to the vault's slots,
@@ -238,7 +244,7 @@ func canonHeader(hd *tar.Header) []byte {
 	field(strconv.Itoa(hd.Gid))
 	field(hd.Linkname)
 	field(strconv.FormatInt(hd.Size, 10))
-	opq, has := hd.PAXRecords["SCHILY.xattr."+opaqueXattr]
+	opq, has := hd.PAXRecords[opaqueRecord]
 	field(strconv.FormatBool(has))
 	field(opq)
 	field(strconv.FormatInt(hd.Devmajor, 10) + ":" + strconv.FormatInt(hd.Devminor, 10))
@@ -507,7 +513,7 @@ func writeTree(tw tarWriter, root, under string) error {
 		case m.IsDir():
 			hd.Typeflag, hd.Name = tar.TypeDir, rel+"/"
 			if v, ok := opaque(p); ok {
-				hd.PAXRecords = map[string]string{"SCHILY.xattr." + opaqueXattr: v}
+				hd.PAXRecords = map[string]string{opaqueRecord: v}
 			}
 		case m&fs.ModeSymlink != 0:
 			hd.Typeflag = tar.TypeSymlink
@@ -643,7 +649,7 @@ func (x *extractor) run(tr *tar.Reader) error {
 				return err
 			}
 			dirs[clean] = true
-			if v, ok := hd.PAXRecords["SCHILY.xattr."+opaqueXattr]; ok {
+			if v, ok := hd.PAXRecords[opaqueRecord]; ok {
 				if !layer {
 					return fmt.Errorf("recovery: opaque marker outside a machine layer: %q", clean)
 				}

@@ -72,8 +72,13 @@ func (e Entry) Same(o Entry) bool {
 
 func (e Entry) owner() [2]uint32 { return [2]uint32{e.Uid, e.Gid} }
 
+// overlayfs keeps its own xattrs in the user namespace (the mount's
+// userxattr option): a machine's root is mounted in its own user namespace
+// (#6827 design §2.4), where trusted.* needs a capability over the host's.
+// overlayfs hides user.overlay.* from the merged view, so a guest neither
+// reads nor sets them; Scan, Put and the copies treat them as before.
 const (
-	overlayXattrs = "trusted.overlay."
+	overlayXattrs = "user.overlay."
 	opaqueXattr   = overlayXattrs + "opaque"
 )
 
@@ -964,8 +969,12 @@ func syncGuestXattrs(src, dst string) {
 }
 
 // MountOptions are the overlayfs options for a machine's root: features
-// that follow xattr pointers to other paths are off.
+// that follow xattr pointers to other paths are off, and overlayfs's own
+// xattrs are user.overlay.* (userxattr), as overlayXattrs reads them.
+// redirect_dir=off would still follow a redirect (the module's
+// redirect_always_follow), which userxattr refuses; nofollow neither
+// makes nor follows one.
 func MountOptions(lower, upper, work string) string {
 	return "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work +
-		",redirect_dir=off,metacopy=off,index=off"
+		",redirect_dir=nofollow,metacopy=off,index=off,userxattr"
 }

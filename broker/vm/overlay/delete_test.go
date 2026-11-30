@@ -145,7 +145,7 @@ func TestDeleteOpaqueDirectorySaysTheBaseIsBack(t *testing.T) {
 	r.file(r.lower, "srv/x", "base")
 	r.file(r.upper, "srv/y", "mine")
 	if err := syscall.Setxattr(filepath.Join(r.upper, "srv"), opaqueXattr, []byte("y"), 0); err != nil {
-		t.Skipf("trusted xattrs need root: %v", err)
+		t.Skipf("overlay xattrs not supported: %v", err)
 	}
 	if out := r.del(false, 100, "/srv/x"); out.Codes[0] != NotFound {
 		t.Fatalf("a path hidden by an opaque directory = %v", out.Codes)
@@ -462,7 +462,7 @@ func TestDeleteLayerCodes(t *testing.T) {
 	opaque := func(r *delRig, rel string) {
 		r.t.Helper()
 		if err := syscall.Setxattr(filepath.Join(r.upper, rel), opaqueXattr, []byte("y"), 0); err != nil {
-			r.t.Skipf("trusted xattrs need root: %v", err)
+			r.t.Skipf("overlay xattrs not supported: %v", err)
 		}
 	}
 	for _, tc := range []struct {

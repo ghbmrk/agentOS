@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -22,6 +23,20 @@ import (
 // (0x80000..0x6fffffff), clear of DynamicUser and the foreign range. All
 // machines share it, as they share root today.
 const UID = 0x20000000
+
+// Size is the number of host ids, from UID, that every machine's user
+// namespace maps: inside ids 0..Size-1 are host UID..UID+Size-1 (#6827
+// design §2.1). The block is a parent: a later per-machine split (#6839)
+// hands each machine a subrange of it, so nothing here assumes one uid
+// beyond UID itself.
+const Size = 1 << 30
+
+// IDMap is the uid and gid map of a machine's user namespace: inside ids
+// 0..size-1 to host base.., as SysProcAttr takes it. base and size are
+// parameters so a per-machine subrange (#6839) maps the same way.
+func IDMap(base, size int) []syscall.SysProcIDMap {
+	return []syscall.SysProcIDMap{{ContainerID: 0, HostID: base, Size: size}}
+}
 
 // What Chmod grants UID.
 const (
@@ -56,15 +71,46 @@ func Chmod(path string, mode os.FileMode, perm uint16) error {
 	defer syscall.Close(fd)
 	inode := "/proc/self/fd/" + strconv.Itoa(fd)
 	err = setxattr(inode, "system.posix_acl_access", ACL(mode, perm), 0)
-	if err == syscall.EINVAL {
+	if err == syscall.EINVAL && !mapped(UID) {
 		// The ACL is valid by construction: the kernel refuses only UID,
-		// which this namespace does not map (posix_acl_from_xattr).
+		// which this namespace does not map (posix_acl_from_xattr). Where
+		// the namespace maps UID, an EINVAL is a real failure: a later
+		// PrivateUsers= would otherwise drop every grant in silence.
 		err = syscall.Chmod(inode, uint32(mode.Perm()))
 	}
 	if err != nil {
 		return &os.PathError{Op: "chmod", Path: path, Err: err}
 	}
 	return nil
+}
+
+// mapped reports whether this process's user namespace maps host uid id,
+// from /proc/self/uid_map; a test replaces it. An unreadable map counts
+// as mapped, so Chmod fails rather than drop a grant.
+var mapped = func(id uint32) bool {
+	b, err := os.ReadFile("/proc/self/uid_map")
+	if err != nil {
+		return true
+	}
+	return covers(string(b), id)
+}
+
+// covers reports whether a uid_map's text maps host uid id: each line is
+// "inside outside count", and the outside ids are this namespace's
+// parent's, which for agentosd is the host's.
+func covers(uidMap string, id uint32) bool {
+	for _, line := range strings.Split(uidMap, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		out, err1 := strconv.ParseUint(f[1], 10, 32)
+		n, err2 := strconv.ParseUint(f[2], 10, 32)
+		if err1 == nil && err2 == nil && uint64(id) >= out && uint64(id)-out < n {
+			return true
+		}
+	}
+	return false
 }
 
 // setxattr is syscall.Setxattr; a test refuses the ACL as a namespace that
