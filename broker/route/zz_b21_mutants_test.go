@@ -843,3 +843,12 @@ func TestDeniedAfterFailoverReportsTheAttempt(t *testing.T) {
 		t.Fatalf("%d %+v", w.Code, reports)
 	}
 }
+
+// A proxy denial on the first route, with no route failed before it,
+// reports no usage: there is nothing to charge (route.go 597).
+func TestDeniedFirstRouteReportsNothing(t *testing.T) {
+	w, reports := bareDoReports(bareRouter(t, denyWith(http.StatusForbidden, "egress denied: x"), nil), simpleChat, nil)
+	if w.Code != http.StatusForbidden || len(reports) != 0 {
+		t.Fatalf("%d %+v", w.Code, reports)
+	}
+}
