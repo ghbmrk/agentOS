@@ -4057,6 +4057,31 @@ def kmod_underscores(name):
     return bytes(out)
 
 
+# #6897 (Security on #6903): kmod matches install, remove and softdep names with glibc's fnmatch(pattern, name, 0);
+# the check models them with Python's fnmatchcase. The two provably agree only on this alphabet: * is any run of
+# bytes and ? any one (no FNM_PATHNAME or FNM_PERIOD; module names are ASCII), every other byte is itself. Without
+# [ there are no sets or classes, without \ no escapes, and no byte is locale-dependent. Any other name is refused,
+# never modelled (fail closed). blacklist lines need no gate: kmod compares them with streq.
+KMOD_PATTERN = re.compile(rb"[A-Za-z0-9_*?-]+")
+
+
+def kmod_pattern_refusals(rel, data, kinds):
+    """Each line of DATA, read as kmod_lines and kmod_token read it (before kmod_underscores, so a line kmod would
+    drop as a syntax error is refused too), whose KINDS name is outside KMOD_PATTERN."""
+    out = []
+    for ln in kmod_lines(data):
+        if ln[:1] in (b"", b"#"):
+            continue
+        cmd, pos = kmod_token(ln, 0)
+        if cmd not in kinds:
+            continue
+        name = kmod_token(ln, pos)[0]
+        if name is not None and not KMOD_PATTERN.fullmatch(name):
+            out.append("%s: %s %s: a pattern outside [A-Za-z0-9_*?-] is not modelled (glibc's fnmatch and Python's "
+                       "differ there); name the module" % (rel, cmd.decode(), name.decode(errors="backslashreplace")))
+    return out
+
+
 def kmod_installs(data, kinds=(b"install",)):
     """(module pattern, command) of each install line kmod 34's kmod_config_parse takes from DATA,
     in order. Words split on space and tab only; a line whose first byte is # is a comment; the
@@ -4100,8 +4125,9 @@ def bypass_reason(command):
 def bluetooth_violations(root):
     """#1415: firmware-mediatek also lets the MT7922's Bluetooth half come up. kmod uses the first
     install line whose pattern fnmatch()es the module, reading the files conf_files(kmod=True) lists
-    as kmod_installs does (#1528); that line must refuse the load. glibc's fnmatch differs from
-    Python's for [...] and \\, so a pattern holding either is refused rather than modelled."""
+    as kmod_installs does (#1528); that line must refuse the load. glibc's fnmatch, which kmod uses, agrees
+    with Python's only on KMOD_PATTERN's alphabet, so any other install or remove name is refused rather
+    than modelled (kmod_pattern_refusals, #6897)."""
     first, out = {}, []
     for f in conf_files(root, MODPROBE_DIRS, kmod=True):
         try:
@@ -4109,16 +4135,15 @@ def bluetooth_violations(root):
         except OSError as e:
             out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e.strerror))
             continue
+        out += kmod_pattern_refusals(f.rel, data, (b"install", b"remove"))
         for name, command in kmod_installs(data, (b"install", b"remove")):
             why = bypass_reason(command)
             if why:
                 out.append("%s: install/remove %s runs %s; it could load a blocked module past its install line (#1528)"
                            % (f.rel, name.decode(errors="backslashreplace"), why))
         for name, command in kmod_installs(data):
-            if b"[" in name or b"\\" in name:
-                out.append("%s: install %s: a pattern with [ or \\ is not modelled; name the module"
-                           % (f.rel, name.decode(errors="backslashreplace")))
-                continue
+            if not KMOD_PATTERN.fullmatch(name):
+                continue  # refused above
             for m in BLOCKED_MODULES:
                 if fnmatch.fnmatchcase(m.encode(), name):
                     first.setdefault(m, command.strip(b"\t ").decode(errors="replace"))
@@ -4146,8 +4171,7 @@ def softdep_violations(root):
     modprobe.d and from each kernel's modules.softdep (depmod's copy of every module's own softdeps),
     all sorted by file name (conf_files_insert_sorted), and takes the first entry that fnmatch()es the
     module (kmod_module_get_softdeps). That entry must name none: "softdep <module> pre:" before
-    modules.softdep holds it. A pattern holding [ is refused, as for install lines: glibc's fnmatch and
-    Python's differ there."""
+    modules.softdep holds it. A modprobe.d name outside KMOD_PATTERN is refused (kmod_pattern_refusals)."""
     confs = [(f.name.encode(), f) for f in conf_files(root, MODPROBE_DIRS, kmod=True)]
     kernels, out = [], []
     st = tree_lstat(str(root), "usr/lib/modules")
@@ -4165,18 +4189,9 @@ def softdep_violations(root):
                 if f.name == "modules.softdep":
                     out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e))
                 continue  # bluetooth_violations refuses an unreadable modprobe.d file
-            # glibc's fnmatch, which kmod uses, reads [^x], [!x] and [[:alpha:]] as sets and classes; Python's
-            # does not (Security on #6903). So a softdep name holding [ is refused, not modelled, read raw (before
-            # kmod_underscores, which drops some such lines as kmod does): this errs safe. kmod_lines has already
-            # dropped every backslash as kmod does, so none reaches the name.
-            for ln in kmod_lines(data):
-                cmd, pos = kmod_token(ln, 0)
-                raw = kmod_token(ln, pos)[0] if cmd == b"softdep" and ln[:1] != b"#" else None
-                if raw is not None and b"[" in raw:
-                    out.append("%s: softdep %s: a pattern with [ is not modelled; name the module"
-                               % (f.rel, raw.decode(errors="backslashreplace")))
+            out += kmod_pattern_refusals(f.rel, data, (b"softdep",))
             for name, rest in kmod_installs(data, (b"softdep",)):
-                if b"[" in name:
+                if not KMOD_PATTERN.fullmatch(name):
                     continue  # refused above
                 for m in BLOCKED_MODULES:
                     if m not in first and fnmatch.fnmatchcase(m.encode(), name):

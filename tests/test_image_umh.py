@@ -12,7 +12,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_image import ENTRY, H, HELPER_BLOCK, MK, check, clean_tree, finish, without_exec_allow, write  # noqa: E402
+from test_image import (ENTRY, H, HELPER_BLOCK, MK, check, clean_tree, finish, without_exec_allow,  # noqa: E402
+                        write, write_b)
 
 HELPERS = {"drbd", "nfsd", "ocfs2_stackglue", "uvesafb", "binfmt_misc"}
 WHY = "so the kernel runs only the program on the verified /usr (#6897)"
@@ -126,26 +127,78 @@ class UsermodeHelperTest(unittest.TestCase):
         early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep nf*  post:  sunrpc lockd\n")
         self.assertEqual(check.softdep_violations(self.root), [why("etc/modprobe.d/00-x.conf", 2)])
         early.unlink()
-        # glibc's fnmatch (kmod's) reads [^x] and [[:alpha:]] as a negated set and a class, Python's does not,
-        # so any softdep pattern with [ is refused rather than modelled (Security on #6903), whether or not kmod
-        # would take the line.
-        for pat in ("[^x]fsd", "[[:alpha:]]fsd", "[!x]fsd", "nfs[d]", "[a-z]*", "[x"):
-            with self.subTest(pat=pat):
-                early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep %s pre: crypto-md5\n" % pat)
-                got = check.softdep_violations(self.root)
-                early.unlink()
-                self.assertIn("etc/modprobe.d/00-x.conf: softdep %s: a pattern with [ is not modelled; name the module"
-                              % pat, got)
-        # kmod drops a backslash before any other byte as it reads the line, so nf\sd is nfsd, and caught as it.
-        early = write(self.root, "etc/modprobe.d/00-x.conf", "softdep nf\\sd pre: crypto-md5\n")
-        self.assertEqual(check.softdep_violations(self.root), [why("etc/modprobe.d/00-x.conf", 1)])
-        early.unlink()
+        # Patterns outside KMOD_PATTERN, and kmod's line reading, are KmodPatternTest's.
         # A modules.softdep the tree check cannot read (here a link) is refused, not skipped.
         dep.unlink()
         (self.root / "usr/lib/modules/6.12.0-x/modules.softdep").symlink_to("/tmp/x")
         got = check.softdep_violations(self.root)
         self.assertEqual(len(got), 1, got)
         self.assertTrue(got[0].startswith("usr/lib/modules/6.12.0-x/modules.softdep: unreadable ("), got)
+
+
+class KmodPatternTest(unittest.TestCase):
+    """#6897 (Security on #6903): kmod matches install, remove and softdep names with glibc's fnmatch(pattern, name, 0),
+    the check with Python's fnmatchcase. The check models only names on KMOD_PATTERN's alphabet, where the two agree,
+    and refuses every other name, read exactly as kmod reads the line (escapes, continuation lines, comments, NUL)."""
+    # REQ: KRN-2
+
+    REL = "etc/modprobe.d/00-x.conf"
+    # File bytes of a name kmod's reader leaves outside the alphabet: \\ leaves a real backslash, which glibc reads
+    # as an escape (nf\sd matches nfsd); brackets are glibc sets and classes; the rest are bytes no module name has.
+    REFUSED = (b"nf\\\\sd", b"n\\\\\\\\fsd", b"[^x]fsd", b"[!x]fsd", b"[[:alpha:]]fsd", b"nfs[d]", b"[x", b"nf.sd",
+               b"nfsd\r", b"nfsd\x0b", b"nf\xc3\xa9sd", b"nf/sd")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        clean_tree(self.root)
+        without_exec_allow(self)
+
+    def run_file(self, data):
+        write_b(self.root, self.REL.encode(), data)
+        try:
+            return check.violations(self.root)
+        finally:
+            (self.root / self.REL).unlink()
+
+    def refusal(self, kind, name):
+        return ("%s: %s %s: a pattern outside [A-Za-z0-9_*?-] is not modelled (glibc's fnmatch and Python's differ "
+                "there); name the module" % (self.REL, kind, name.decode(errors="backslashreplace")))
+
+    def test_the_alphabet_is_where_both_matchers_agree(self):
+        self.assertEqual(check.KMOD_PATTERN.pattern, rb"[A-Za-z0-9_*?-]+")
+        for name in (b"nfsd", b"nf*", b"nfs?", b"*", b"snd_*", b"bt-usb"):
+            self.assertTrue(check.KMOD_PATTERN.fullmatch(name), name)
+        for name in (b"nf\\sd", b"[x]", b"nf.sd", b"", b"nf sd"):
+            self.assertFalse(check.KMOD_PATTERN.fullmatch(name), name)
+
+    def test_a_name_outside_the_alphabet_is_refused_for_every_kind(self):
+        for raw in self.REFUSED:
+            name = check.kmod_lines(b"x " + raw)[0][2:]  # the name as kmod's reader leaves it
+            for kind, line in (("softdep", b"softdep %s pre: crypto-md5\n"), ("install", b"install %s /bin/true\n"),
+                               ("remove", b"remove %s /bin/true\n")):
+                with self.subTest(kind=kind, raw=raw):
+                    self.assertIn(self.refusal(kind, name), self.run_file(line % raw))
+        # A line kmod itself drops as a syntax error ([[:alpha:]] fails its underscores()) is refused all the same.
+        self.assertEqual(check.kmod_installs(b"softdep [[:alpha:]]fsd pre: x\n", (b"softdep",)), [])
+
+    def test_kmods_line_reading_is_modelled(self):
+        why = ('%s: softdep nfsd names 1 module(s), so kmod ignores its install line and loads it; add "softdep nfsd '
+               'pre:" to a modprobe.d file sorted before modules.softdep (#6897)' % self.REL)
+        # Read as nfsd, so modelled and caught: one backslash (kmod drops it), a continuation line, tabs, and the
+        # globs both matchers read alike.
+        for data in (b"softdep nf\\sd pre: crypto-md5\n", b"softdep nf\\\nsd pre: crypto-md5\n",
+                     b"softdep\tnfsd\tpre:\tcrypto-md5\n", b"softdep nf* pre: crypto-md5\n",
+                     b"softdep nfs? post: crypto-md5\n", b"softdep \\\n nfsd pre: crypto-md5\n"):
+            with self.subTest(data=data):
+                self.assertIn(why, self.run_file(data))
+        # Not read, as kmod does not read them: a comment, a comment a trailing backslash continues onto the next
+        # line, a NUL that ends the line before the softdeps (kmod's syntax error), and globs with no deps.
+        for data in (b"# softdep nfsd pre: crypto-md5\n", b"# x \\\nsoftdep nfsd pre: crypto-md5\n",
+                     b"softdep nfsd\x00 pre: crypto-md5\n", b"softdep bt* pre:\nsoftdep snd_* pre: x\nsoftdep nfs? pre:\n"):
+            with self.subTest(ok=data):
+                self.assertEqual(self.run_file(data), [])
 
 
 class CgroupV1Test(unittest.TestCase):

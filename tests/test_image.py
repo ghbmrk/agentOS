@@ -4002,7 +4002,7 @@ class ConfFilesTest(unittest.TestCase):
         # P5: kmod's conf_files_list reads a non-directory in its list as a file of its own (named
         # modprobe.d, so it sorts after the block; a pattern the check cannot model is still refused).
         write(self.root, "etc/modprobe.d", "install b[t]usb /sbin/modprobe --ignore-install btusb\n")
-        self.assertIn("etc/modprobe.d: install b[t]usb: a pattern with [", self.v())
+        self.assertIn("etc/modprobe.d: install b[t]usb: a pattern outside [A-Za-z0-9_*?-]", self.v())
 
     def test_config_directory_linked_into_run_is_refused(self):
         # P6: the box mounts a tmpfs over /run, so the directory the tree check reads is not the box's.
