@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ghbmrk/agentos/broker/card"
+	"github.com/ghbmrk/agentos/broker/localapi"
 )
 
 // REQ: REC-4
@@ -25,6 +26,7 @@ func localui1Kills(t *testing.T) {
 	t.Run("CallForNeedsAnOwner", callForNeedsAnOwner)
 	t.Run("VoidCodesConfirmAnswersOnce", voidCodesConfirmAnswersOnce)
 	t.Run("KeeperNoteConfirmAnswersOnce", keeperNoteConfirmAnswersOnce)
+	t.Run("LostCardPageHeadersAndContext", lostCardPageHeadersAndContext)
 }
 
 // A replacement past RecoveryPendingFor is no longer pending, and its
@@ -124,5 +126,39 @@ func keeperNoteConfirmAnswersOnce(t *testing.T) {
 	rec := kr.do("POST", "/setup/card", map[string][]string{"word": {w}, "group": {g}})
 	if rec.Code != http.StatusSeeOther || rec.Body.Len() != 0 {
 		t.Fatalf("refused confirm: %d\n%s", rec.Code, rec.Body)
+	}
+}
+
+// cardCtxRecovery records the context of each lost-card begin.
+type cardCtxRecovery struct {
+	*fakeRecoveryOps
+	ctxs []context.Context
+}
+
+func (c *cardCtxRecovery) RecoveryLostCardBegin(ctx context.Context, tok string) (localapi.RecoveryLostCardBegun, error) {
+	c.ctxs = append(c.ctxs, ctx)
+	return c.fakeRecoveryOps.RecoveryLostCardBegin(ctx, tok)
+}
+
+// The lost card's page (lostcard.go 259-263) answers no-store under the
+// vault's CSP when no card is begun, and releases its call's context when
+// it answers, not at the timeout.
+func lostCardPageHeadersAndContext(t *testing.T) {
+	r := newRecoveryRig(t)
+	c := &cardCtxRecovery{fakeRecoveryOps: r.f}
+	r.srv.cfg.Recovery = c
+	r.signIn()
+	w := r.do("GET", "/recovery/new", nil)
+	if len(c.ctxs) != 1 {
+		t.Fatalf("the page made %d lost-card begins, want 1 (%d)\n%s", len(c.ctxs), w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Content-Security-Policy"); got != vaultCSP || vaultCSP == passkeyCSP {
+		t.Errorf("the no-card page's CSP = %q, want the vault's", got)
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("the no-card page's Cache-Control = %q, want no-store", w.Header().Get("Cache-Control"))
+	}
+	if c.ctxs[0].Err() == nil {
+		t.Error("the lost-card begin's context is still live after the page answered")
 	}
 }
