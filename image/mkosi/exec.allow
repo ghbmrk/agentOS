@@ -126,3 +126,4 @@ usr/share/dbus-1/system.conf	sha256:c0a02340950ce376ccee26d58df2c77466c534dcd368
 etc/pam.conf	sha256:8aa7f3472ec88a24a572d6ffd9748ce3da223fba3b2545098eaaae768b6408c4
 usr/lib/systemd/system/dbus.service	sha256:dd0c15ee9b45ee75295d0d44e81052dbd20302db600ae80ebd6ede076eefad0f
 usr/lib/systemd/system/dbus.socket	sha256:e05359bbdc083b8db2b49542b26429166b5e13367a63668a4e8ff8a1b496f7ae
+usr/lib/systemd/system/service.d/99-agentos-bpf.conf	sha256:4558e213ec1a9611aab39a98c209dcf1e2fbe2d930d79d34b1e97a9788692b8b
