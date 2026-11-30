@@ -77,8 +77,8 @@ class Consent(unittest.TestCase):
                       f"SPEC.md:{n} CLK-7 no longer keeps consent out of Use the defaults")
         self.assertIn("or later with a code-generator code on the owner page", t,
                       f"SPEC.md:{n} CLK-7 later consent no longer takes the code-generator code")
-        self.assertIn("Consent is a widening (KEY-4) at the high tier (CH-10)", t,
-                      f"SPEC.md:{n} CLK-7 no longer names consent's tier")
+        self.assertIn("Consent is a widening (KEY-4).", t,
+                      f"SPEC.md:{n} CLK-7 no longer names consent a widening")
         self.assertIn("An unconfirmed route carries the consent reason (LOG-8) unless consent stands.", clauses(t),
                       f"SPEC.md:{n} CLK-7 lets an unconfirmed route run before consent")
 
@@ -148,7 +148,7 @@ class Consent(unittest.TestCase):
     def test_mutations_fail(self):
         cases = [
             (unconfirmed, self.check_unconfirmed, [
-                ("at the high tier (CH-10)", "at the low tier (CH-10)"),
+                ("Consent is a widening (KEY-4).", "Consent is a narrowing (KEY-4)."),
                 ("never by **Use the defaults**", "or by **Use the defaults**"),
                 ("unless consent stands", "until consent stands"),
                 ("unless consent stands", "until it is used"),
