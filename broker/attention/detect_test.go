@@ -50,7 +50,7 @@ func TestNoProposalUntilSilentRateIsLow(t *testing.T) {
 			t.Fatalf("measure %+v", s[0].Detection)
 		}
 		if n == 0 {
-			if nec, av := o.Split(); av != 0 || nec != 10 {
+			if nec, av, held := o.Split(); av != 0 || nec != 10 || held != 0 {
 				t.Fatalf("A10: %d necessary, %d avoidable before the gate opened", nec, av)
 			}
 		}

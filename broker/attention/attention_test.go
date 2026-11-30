@@ -211,7 +211,7 @@ func TestExclusions(t *testing.T) {
 		if s := suggestions(t, o); len(s) != 0 {
 			t.Errorf("%s: suggested %+v", name, s)
 		}
-		if n, a := o.Split(); a != 0 {
+		if n, a, _ := o.Split(); a != 0 {
 			t.Errorf("%s: %d avoidable of %d", name, a, n+a)
 		}
 	}
@@ -465,7 +465,7 @@ func TestApprovalSplit(t *testing.T) {
 	d := invoice(20)
 	d.Approved = false
 	observe(t, o, d)
-	if n, a := o.Split(); n != 10 || a != 4 {
+	if n, a, h := o.Split(); n != 10 || a != 4 || h != 0 {
 		t.Fatalf("necessary %d avoidable %d", n, a)
 	}
 	// Unverified, ineligible, and edited approvals were all necessary; a
@@ -480,7 +480,7 @@ func TestApprovalSplit(t *testing.T) {
 	e.Edited = true
 	w.Wrong = true
 	observe(t, o, u, r, e, w)
-	if n, a := o.Split(); n != 13 || a != 0 {
+	if n, a, h := o.Split(); n != 13 || a != 0 || h != 0 {
 		t.Fatalf("necessary %d avoidable %d", n, a)
 	}
 }
