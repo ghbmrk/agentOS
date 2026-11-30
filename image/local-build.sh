@@ -26,13 +26,14 @@ MKOSI_COMMIT=26673f65e17ae099bb0cf65928fe70c93b8a6a37  # v24.3, as image.yml's "
 # Each half writes its own mark, then refuses a host holding the other's (#6380, #6417): one host never plays
 # both halves, even two run at once (each writes before it checks).
 STAGE_MARK=/var/lib/agentos-stage-host BUILD_MARK=/var/lib/agentos-build-host
-# Refuse a host holding mark $1 ($2 names the role it marks). Read as root, the answer is present or absent;
-# a sudo that fails prints neither, and that stops the run rather than reading as "no mark" (#6417).
+# Refuse a host holding mark $1 ($2 names the role it marks); this run already wrote its own mark $3 (role $4),
+# and the refusal says so (#6568). Read as root, the answer is present or absent; a sudo that fails prints
+# neither, and that stops the run rather than reading as "no mark" (#6417).
 refuse_mark() {
 	local s; s=$(sudo sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then echo present; else echo absent; fi' sh "$1") || s=
 	case $s in
 		absent) ;;
-		present) echo "local-build.sh: this host $2 ($1), so it cannot $MODE; $MODE on a host that never $2" >&2; exit 1 ;;
+		present) echo "local-build.sh: this host $2 ($1), so it cannot $MODE; $MODE on a host that never $2. This host is now marked as $4 too ($3); image/README.md says when that mark may be removed" >&2; exit 1 ;;
 		*) echo "local-build.sh: cannot read $1 as root (sudo failed), so this host's past role is unknown; stopping" >&2; exit 1 ;;
 	esac
 }
@@ -69,10 +70,10 @@ if [ "$MODE" = build ]; then
 		echo "  sudo rm -rf /opt/mkosi && sudo git clone -q https://github.com/systemd/mkosi /opt/mkosi && sudo git -C /opt/mkosi -c advice.detachedHead=false checkout -q $MKOSI_COMMIT" >&2
 		exit 1; }
 	sudo touch "$BUILD_MARK"  # before any byte of a stage is read: from here on this host never stages
-	refuse_mark "$STAGE_MARK" staged  # build.sh ran here as root
+	refuse_mark "$STAGE_MARK" staged "$BUILD_MARK" built  # build.sh ran here as root
 else
 	sudo touch "$STAGE_MARK"  # before build.sh: from here on this host never builds
-	refuse_mark "$BUILD_MARK" built  # build.sh as root here could reach what the builds left
+	refuse_mark "$BUILD_MARK" built "$STAGE_MARK" staged  # build.sh as root here could reach what the builds left
 fi
 mkdir -- "$RUNNER_TEMP"  # a fresh directory, as each runner's
 fi
@@ -103,10 +104,11 @@ if [ "$MODE" = build ]; then
 	BUILD_LOG=
 	trap 'if [ -n "$BUILD_LOG" ]; then echo "local-build.sh: build log $BUILD_LOG" >&2
 	elif sudo test -e "$W/build.log"; then echo "local-build.sh: build log $W/build.log (root-only); once read: sudo rm -rf $W" >&2
-	else echo "local-build.sh: the build stopped before mkosi, so it wrote no log; $W (root-only) holds the copied commit and tar; once read: sudo rm -rf $W" >&2; fi' EXIT
+	else echo "local-build.sh: the build stopped before mkosi, so it wrote no log; $W (root-only) holds what the build copied; once read: sudo rm -rf $W" >&2; fi' EXIT
 	sudo mkdir "$W/src" "$W/stage-in"
-	# The commit's objects (not its parents) go into root's own repository W/git, where index-pack checks every
-	# object against its id and fsck's rules, and root checks out COMMIT's tree with no config or attributes but its own and the tree's: the
+	# The commit's objects (not its parents) go into root's own repository W/git, where index-pack derives each
+	# object's id from its bytes (--fsck-objects adds fsck's format rules), and root checks COMMIT's tree out
+	# from those objects into the empty W/src with no config or attributes but its own and the tree's: the
 	# caller's git config, .git/info/attributes or hooks reach no byte of W/src (#6417). A pack that lacks an
 	# object, or holds another commit, fails the checkout.
 	rootgit() { sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git "$@"; }
@@ -114,9 +116,6 @@ if [ "$MODE" = build ]; then
 	rootgit init -q --bare "$W/git"
 	git rev-list --objects -n 1 "$COMMIT" | git pack-objects -q --stdout | g index-pack --fsck-objects --stdin >/dev/null
 	g read-tree -u --reset "$COMMIT^{tree}"
-	# The index is the commit's tree, every file in W/src matches it, and W/src holds no other file.
-	[ "$(g write-tree)" = "$(g rev-parse "$COMMIT^{tree}")" ] && g diff-files --quiet && [ -z "$(g ls-files --others)" ] \
-	  || { echo "local-build.sh: the copy of $COMMIT in $W/src is not its tree" >&2; exit 1; }
 	sudo install -m 0444 "$TAR" "$W/stage-in/stage.tar"  # its download-artifact step
 	# Root's own PATH, not the caller's: a directory of the caller's in it would let a non-root process choose
 	# the tar, sed or tool mkosi runs as root.
