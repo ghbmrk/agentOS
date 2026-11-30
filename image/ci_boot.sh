@@ -287,7 +287,9 @@ HD_EXTRA="$(smbios_cred systemd.extra-unit.agentos-hostdisk-check.service "$HD_U
 # hibernation's, and every loaded module carries a signature), then it tries what integrity refuses on the
 # booted box: the image's own dummy module loaded with its signature ignored (kmod's --force-vermagic
 # passes MODULE_INIT_IGNORE_VERMAGIC, so the kernel treats it as unsigned) is refused while the same module
-# with its signature loads, /dev/mem does not open for writing, and hibernation is off. numdummies=0, so
+# with its signature loads, /dev/mem does not open for writing, and hibernation is off. Under Secure Boot
+# Debian's kernel also enforces module signatures, so the unsigned module comes back EKEYREJECTED there
+# before lockdown is asked (CI build (a) of #6922); the probe boots below show lockdown's own EPERM. numdummies=0, so
 # no interface appears. kexec is not tried here: kernel.kexec_load_disabled=1 refuses every kexec from
 # sysinit (#6345), before lockdown is asked; the probe boots below try it with no sysctl applied.
 # A CI-only unit (no agentos- prefix, so outside the main side's mask), passed like the unit check.
@@ -308,7 +310,12 @@ for m in $(cut -d' ' -f1 /proc/modules); do
 done
 [ "$n" -gt 0 ] && [ -z "$bad" ] && say "every loaded module signed ($n)" || say "FAIL loaded modules without a signature:${bad:- none loaded}"
 [ $(( $(cat /proc/sys/kernel/tainted) & 8192 )) = 0 ] && say "no unsigned-module taint" || say "FAIL unsigned-module taint ($(cat /proc/sys/kernel/tainted))"
-if out=$(modprobe --force-vermagic dummy numdummies=0 2>&1); then modprobe -r dummy; eperm "" "unsigned module"; else eperm "$out" "unsigned module"; fi
+if out=$(modprobe --force-vermagic dummy numdummies=0 2>&1); then modprobe -r dummy; out=allowed; fi
+case $out in
+*"Operation not permitted"*) say "unsigned module refused (lockdown)" ;;
+*"Key was rejected by service"*) say "unsigned module refused (signatures enforced)" ;;
+*) say "FAIL unsigned module: $out" ;;
+esac
 if modprobe dummy numdummies=0 2>/dev/null && grep -q '^dummy ' /proc/modules; then say "signed module loaded"; modprobe -r dummy; else say "FAIL signed module not loaded"; fi
 eperm "$( (exec 3<>/dev/mem) 2>&1)" "/dev/mem write"
 [ "$(cat /sys/power/disk 2>&1)" = "[disabled]" ] && say "hibernation refused" || say "FAIL hibernation: $(cat /sys/power/disk 2>&1)"
@@ -552,7 +559,8 @@ rm -f "$F" "$W/prev.conf"
 # control, with it), /dev/mem opened for writing, hibernation, kexec_load(2) (never signed) and
 # kexec_file_load(2) of the image's kernel with its PE signature cut. With the words each is refused
 # (EPERM) and the signed module loads; without them each is allowed, so the words are what refuse.
-# The probe's archive comes first in the initrd, the image's after it; QEMU's direct kernel boot.
+# The probe keeps the kernel's notices off the console, so none cuts one of its lines, and copies the
+# kernel's own "Lockdown:" records from /dev/kmsg. The probe's archive comes first in the initrd, the image's after it; QEMU's direct kernel boot.
 # Then the dropped-parameter mutant on the whole image: a fresh copy whose entry has no lockdown= boots
 # with Secure Boot off (no keys enrolled), reads [none], and health fails, so it is never blessed.
 LKD=$W/lockdown
@@ -597,13 +605,18 @@ else
 	# shellcheck disable=SC2086 # $words is the entry's lockdown= words.
 	probe_boot "$W/console-lockdown.log" $words
 	probe_boot "$W/console-lockdown-none.log"
-	grep -a "agentos-lockdownprobe: \|Lockdown: " "$W/console-lockdown.log" | guest_echo || true
+	grep -a "agentos-lockdownprobe: " "$W/console-lockdown.log" | guest_echo || true
 	grep -a "agentos-lockdownprobe: " "$W/console-lockdown-none.log" | guest_echo || true
 	for want in "mode none [integrity] confidentiality" "unsigned module refused (EPERM)" "signed module allowed" \
 		"/dev/mem write refused (EPERM)" "hibernation refused ([disabled])" "unsigned kexec_load refused (EPERM)" \
 		"unsigned kexec_file_load refused (EPERM)" "done"; do
 		has "$W/console-lockdown.log" "agentos-lockdownprobe: $want"
 	done
+	# The kernel names each refusal itself (the probe copies its "Lockdown:" records from /dev/kmsg).
+	for want in "unsigned module loading" "/dev/mem,kmem,port" "hibernation" "kexec of unsigned images"; do
+		has "$W/console-lockdown.log" "agentos-lockdownprobe: kernel: Lockdown: lockdownprobe: $want is restricted"
+	done
+	hasnt "$W/console-lockdown-none.log" "agentos-lockdownprobe: kernel: Lockdown:"
 	for want in "mode [none] integrity confidentiality" "unsigned module allowed" "signed module allowed" \
 		"/dev/mem write allowed" "hibernation allowed" "unsigned kexec_load allowed" "unsigned kexec_file_load allowed" "done"; do
 		has "$W/console-lockdown-none.log" "agentos-lockdownprobe: $want"

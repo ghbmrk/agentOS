@@ -16,7 +16,9 @@
 //   - kexec_load(2), whose segments are never signed;
 //   - kexec_file_load(2) of the image's kernel with its PE signature cut off.
 //
-// Then it powers the machine off. A try that is refused prints
+// Then it prints the kernel's own "Lockdown:" lines (from /dev/kmsg; the console
+// carries only its own lines, so no kernel message cuts one) and powers the
+// machine off. A try that is refused prints
 // "refused (EPERM)"; one the kernel allowed prints "allowed", and the probe
 // undoes it (unloads the module or the kexec image).
 package main
@@ -85,6 +87,7 @@ func main() {
 	hibernation()
 	kexecLoad()
 	kexecFileLoad()
+	kernelSaid()
 	say("done")
 	unix.Sync()
 	_ = unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF)
@@ -104,6 +107,44 @@ func setup() {
 	}
 	if c, err := os.OpenFile("/dev/console", os.O_WRONLY, 0); err == nil {
 		out = c
+	}
+	// syslog(2) SYSLOG_ACTION_CONSOLE_LEVEL 1: the kernel prints only emergencies on
+	// the console, so its notices never land inside one of the probe's lines.
+	if _, _, e := unix.Syscall(unix.SYS_SYSLOG, 8, 0, 1); e != 0 {
+		say("FAIL console log level: %v", e)
+	}
+}
+
+// kernelSaid prints each "Lockdown:" record in the kernel's log, without its
+// prefix (the kernel names the refused reason).
+func kernelSaid() {
+	// Raw syscalls: an *os.File would wait in Go's poller on EAGAIN, at the log's end.
+	fd, err := unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		say("FAIL kernel log: %v", err)
+		return
+	}
+	defer unix.Close(fd)
+	buf := make([]byte, 8192)
+	for {
+		n, err := unix.Read(fd, buf)
+		if errors.Is(err, unix.EPIPE) {
+			continue // records overwritten since the last read; the next read resumes
+		}
+		if err != nil || n <= 0 {
+			if err != nil && !errors.Is(err, unix.EAGAIN) {
+				say("FAIL kernel log: %v", err)
+			}
+			return
+		}
+		rec := string(buf[:n])
+		if i := strings.IndexByte(rec, ';'); i >= 0 {
+			rec = rec[i+1:]
+		}
+		rec, _, _ = strings.Cut(rec, "\n")
+		if i := strings.Index(rec, "Lockdown: "); i >= 0 {
+			say("kernel: %s", rec[i:])
+		}
 	}
 }
 

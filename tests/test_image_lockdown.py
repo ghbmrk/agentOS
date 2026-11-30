@@ -127,6 +127,12 @@ class BootTest(unittest.TestCase):
                   "unsigned kexec_load refused (EPERM)", "unsigned kexec_file_load refused (EPERM)", "signed module allowed",
                   "mode none [integrity] confidentiality", "mode [none] integrity confidentiality"):
             self.assertIn(c, text)
+        self.assertIn('hasnt "$W/console-lockdown-none.log" "agentos-lockdownprobe: kernel: Lockdown:"', text)
+        self.assertIn("unix.SYS_SYSLOG, 8, 0, 1", probe)
+        self.assertIn('"kernel: %s"', probe)
+        # Under Secure Boot, Debian enforces signatures first (EKEYREJECTED); either refusal is named.
+        self.assertIn('"unsigned module refused (lockdown)"', text)
+        self.assertIn('"unsigned module refused (signatures enforced)"', text)
         self.assertIn("initIgnoreVermagic", probe)
         self.assertIn("unix.SYS_KEXEC_LOAD", probe)
         self.assertIn("unix.KexecFileLoad", probe)
