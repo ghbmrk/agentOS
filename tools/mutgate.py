@@ -2307,8 +2307,11 @@ def reaching_tests(files, changed, state=None):
 # testing report and Go's read-only builtins; a package func by its summary, the params it writes). What a
 # local may point into comes from its assignments: the names there outside calls, indexes and func literals
 # (a binary operator's value points nowhere: one with an operand on each side, never a type's * or &),
-# and what each call returns (a package func by its summary;
-# any other call, what it is given). A package func or method (by name) the flow runs, and what that runs,
+# and what each call returns, read only from a proven callee: a package func or method by its settled
+# summary; a read-only std call, a builtin or a conversion (an aliasing one, what it is given); a local
+# func literal, what its returns point into; code outside the package (a method no package type has as
+# method or field, or one of a local of another package's type), what it is given. Any other call's
+# result (through a func value, a field, an expression) is not read. A package func or method (by name) the flow runs, and what that runs,
 # writes as its statements do; a type's methods run where a value of it goes to code outside the package;
 # a func var runs whatever any declaration puts there. A func value writes through what it was made from
 # (a method value's receiver) and runs the funcs named where it, or anything it may point into, was
@@ -2681,6 +2684,18 @@ def read_state(decls, files, hit, lines, edges, by_name):
                             imps[path][alias or (p or raw).rsplit("/", 1)[-1]] = p or raw
         return imps[path]
 
+    fields = set()  # every field name of a struct type written in the package, named or not
+    for path in {d[0] for d in decls}:
+        text = _uncommented(files[path])
+        for m in re.finditer(r"\bstruct\s*\{", text):
+            depth, i = 1, m.end()
+            while depth and i < len(text):
+                depth += {"{": 1, "}": -1}.get(text[i], 0)
+                i += 1
+            for row in re.split(r"[;\n{}]", text[m.end():i]):
+                if h := re.match(r"\s*\*?\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", row):
+                    fields |= set(re.findall(r"\w+", h[1]))
+
     def setters(name):
         """The declarations that may write package var name: each naming it whose statements write it."""
         return [j for j, c in enumerate(decls) if name in c[4] and c[1] in ("func", "method", "var")
@@ -2804,7 +2819,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
         if not w:  # a conversion, []byte(s) or (*T)(p); else a func value an expression gives, (<-ch)(x)
             inner = re.fullmatch(r"\(\s*\*?\s*(\w+)(\s*\.\s*\w+)?\s*\)", callee)
             if not callee.startswith("("):
-                return ("unknown",)
+                return ("conv",)  # []byte(s), map[K]V(m)
             if not inner or f.bind(inner[1], k) or inner[1] in pvars or inner[2] and inner[1] not in f.imp:
                 raise _Unsure  # (*h)(x), (<-ch)(x): a func value through a pointer or an expression
             return ("func", inner[1]) if inner[1] in funcs and not inner[2] else ("conv",)  # (*T)(p), (*pkg.T)(p)
@@ -2831,9 +2846,9 @@ def read_state(decls, files, hit, lines, edges, by_name):
             names = READ_ONLY.get(f.imp[w], set())
             if not passes and (names is None or chain[1] in names) and not RUNS_GIVEN.search(chain[1]):
                 return ("ro", f.imp[w])
-            return ("unknown",)
+            return ("ext",)  # code outside the package: it reaches what it is given
         if chain and len(chain) == 2 and at in f.tp:
-            return ("t", chain[1]) if chain[1] in T_METHODS - T_RUNS and not passes else ("unknown",)
+            return ("t", chain[1]) if chain[1] in T_METHODS - T_RUNS and not passes else ("ext",)
         if b[p - 1] in ")]":  # a func a call returned or an element held: as the callee's root
             if not (at or w in pvars):
                 raise _Unsure  # f()(x): a func value a call returns
@@ -2856,8 +2871,6 @@ def read_state(decls, files, hit, lines, edges, by_name):
             for m in FUNC_WORD.finditer(b, s, e):
                 body = f._sig(m.end(), e)[0]
                 if body is not None:
-                    if b[f.pairs[body] + 1:e].lstrip().startswith("("):
-                        raise _Unsure  # a func literal's result where it is made: whatever its returns hold
                     cut.append((m.start(), f.pairs[body]))
             cut += [(p, f.pairs[p]) for p in range(s, e) if b[p] == "[" and p > s and (b[p - 1].isalnum() or b[p - 1] in "_)]")]
             for q, p in sorted(f.calls(s, e), key=lambda c: (c[0], -f.pairs[c[1]])):
@@ -2885,17 +2898,72 @@ def read_state(decls, files, hit, lines, edges, by_name):
                 wp, rv, rp = get(j)
                 out |= set(rv) | {x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
             return out
-        if got[0] == "method":
+        if got[0] == "method" and got[1] in meths:
             recv = pointees(f, *got[2], k)
-            if got[1] not in meths:
-                return recv | every
             out = set()
             for j in meths[got[1]]:
                 wp, rv, rp = get(j)
                 out |= set(rv) | (recv if "recv" in rp else set()) | {
                     x for n in rp if n != "recv" for a, z in pick(f, spans, n, j) for x in pointees(f, a, z, k)}
             return out
-        return every  # append, a conversion, an alias-returning read-only call, any other call
+        if got[0] in ("first", "conv", "ro"):
+            return every  # append, a conversion, an alias-returning read-only call
+        if got[0] == "ext" or got[0] == "method" and (got[1] not in fields or outside(f, got[2], k)):
+            # Code outside the package (a method no package type has as method or field) reaches only
+            # what it is given.
+            return every | (pointees(f, *got[2], k) if got[0] == "method" else set())
+        if got[0] == "local" and got[1] not in f.own:
+            return literal_result(f, got[1], every)
+        raise _Unsure  # a call through a func value, of code outside the package, or not read: its result is not
+
+    def outside(f, span, k):
+        """Whether the receiver bare[span] is a local declared of a type from another package (a Go var's
+        type never changes, and no package but its own gives a type methods)."""
+        x = f.bind(f.bare[span[0]:span[1]].strip(), k) if re.fullmatch(r"\s*\w+\s*", f.bare[span[0]:span[1]]) else None
+        if not x:
+            return False
+        for n in range(len(f.stmts)):
+            for s, e in f.stmts[n][3]:
+                for targets, rhs, declares in f.assigns(s, e):
+                    for ts, te in targets:
+                        if declares and (r := WORD.search(f.bare, ts, te)) and f.bind(r[0], f.scope[n]) == x:
+                            text = f.bare[rhs[0]:rhs[1]] if rhs else f.bare[te:e]
+                            m = re.fullmatch(r"\s*(?:&|new\s*\(\s*)?\*?\s*(\w+)\s*\.\s*\w+\s*(?:\{.*\}|\))?\s*", text, re.S)
+                            return bool(m and m[1] in f.imp and not f.bind(m[1], f.scope[n]))
+        return False
+
+    def literal_result(f, x, every):
+        """What a call of local x returns when every value put in x is a func literal: what its returns
+        point into, a param of it standing for what the call is given."""
+        held(f, x)
+        blocks = []
+        for n in range(len(f.stmts)):
+            for s, e in f.stmts[n][3]:
+                for targets, rhs, _ in f.assigns(s, e):
+                    for ts, te in targets:
+                        r = WORD.search(f.bare, ts, te)
+                        if not (r and f.bind(r[0], f.scope[n]) == x):
+                            continue
+                        mine = [k for k, blk in enumerate(f.blocks) if blk[1] == "lit" and blk[5] == n]
+                        if not rhs or not FUNC_WORD.match(f.bare[rhs[0]:rhs[1]].lstrip()) or len(mine) != 1:
+                            raise _Unsure  # x holds a value not a func literal
+                        blocks += mine
+        if not blocks:
+            raise _Unsure
+        out = set()
+        for n, (blk, kind, span, heads, opens) in enumerate(f.stmts):
+            k = blk
+            while k is not None and f.blocks[k][1] != "lit":
+                k = f.blocks[k][0]
+            if kind == "return" and k in blocks:
+                if not f.bare[span[0] + 6:span[1]].strip():
+                    raise _Unsure  # named results
+                for y in pointees(f, span[0] + 6, span[1], f.scope[n]):
+                    if isinstance(y, tuple) and y[0] == k and y[1] in f.blocks[k][3]:
+                        out |= every  # a param of the literal: what the call gives it
+                    else:
+                        out.add(y)
+        return out
 
     def pick(f, spans, n, j):
         """The argument spans of a call to declaration j that its param at position n takes."""
@@ -3002,9 +3070,9 @@ def read_state(decls, files, hit, lines, edges, by_name):
                     elif got[0] == "var":
                         through({got[1]})
                         through(every)
-                    elif got[0] == "unknown":
+                    elif got[0] in ("unknown", "ext"):
                         through(every)
-                    if got[0] in ("unknown", "var", "local") or (got[0] == "method" and got[1] not in meths) or (
+                    if got[0] in ("unknown", "ext", "var", "local") or (got[0] == "method" and got[1] not in meths) or (
                             got[0] in ("func", "method") and unsure & set(callees(got[1]) + meths.get(got[1], []))):
                         # code outside the package may call any method of what it is given
                         runs.update(y for a, z in spans for w in f.words(a, z) if (x := f.bind(w, k))

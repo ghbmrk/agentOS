@@ -4855,7 +4855,8 @@ class ReadState(unittest.TestCase):
               'func pick2() map[string]string { return table }\n\nfunc newReg() *reg { return registry }\n\n'
               'func pickS() *[]string { return &cache }\n\nfunc put(p *[]string, s string) { *p = append(*p, s) }\n\n'
               'var vc = pick2()\n\nvar vr = newReg()\n\nvar vs = pickS()\n\nvar pl = []*[]string{&cache}\n\n'
-              'var pm = map[string]*[]string{"c": &cache}\n')
+              'var pm = map[string]*[]string{"c": &cache}\n\n'
+              'var getc = func() *[]string { return &cache }\n\nfunc pass(p *[]string) *[]string { return p }\n')
         use = ('package r\n\nimport "testing"\n\n'
                'func TestUse(t *testing.T) { _, _, _, _, _ = table, cache, registry, seen, &sb }\n')
         for name, more in (
@@ -4889,6 +4890,18 @@ class ReadState(unittest.TestCase):
                 ("a pointer in a var's map literal, passed", 'put(pm["c"], string(b))'),
                 ("a pointer in a local slice literal, written", 'l := []*[]string{&cache}\n\t*l[0] = append(*l[0], string(b))'),
                 ("a pointer in a local map literal, passed", 'm := map[string]*[]string{"c": &cache}\n\tput(m["c"], string(b))'),
+                # What a call through a func value returns (#6950 review 4).
+                ("a local literal's result, passed", 'x := func() *[]string { return &cache }\n\tput(x(), string(b))'),
+                ("a local literal's result, held", 'x := func() *[]string { return &cache }\n\tp := x()\n\tput(p, string(b))'),
+                ("a var literal's result, passed", 'put(getc(), string(b))'),
+                ("a copied literal's result, passed", 'x := func() *[]string { return &cache }\n\ty := x\n\tput(y(), string(b))'),
+                ("a held package func's result, passed", 'x := pickS\n\tput(x(), string(b))'),
+                ("a local literal returning its param", 'x := func(p *[]string) *[]string { return p }\n\tput(x(&cache), string(b))'),
+                ("a package func returning its param", 'put(pass(&cache), string(b))'),
+                ("a local literal's map result, written", 'x := func() map[string]string { return table }\n\tx()["k"] = string(b)'),
+                ("a local literal's param result, held", 'x := func(m map[string]string) map[string]string { return m }\n\t'
+                 'm := x(table)\n\tm["k"] = string(b)'),
+                ("a local literal's result, a method", 'x := func() *reg { return registry }\n\tx().add(string(b))'),
                 ("a func copied", 'f := remember\n\tg := f\n\tg(string(b))'),
                 ("a func var passed on", 'hk = registry.add\n\tapply(hk, string(b))'),
                 ("a func var a callee passes on", 'hk = registry.add\n\trelay(string(b))'),
@@ -4933,6 +4946,33 @@ class ReadState(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.state('_ = len(cache)\n\tb, _ := os.ReadFile("cases.txt")\n\t' + more,
                                             {"r/messy.go": messy, **tests}), ["TestRead", "TestUse"])
+
+    def test_a_call_result_is_read_only_from_a_proven_callee(self):
+        # REQ: MUT-read-state-scope
+        # A call's result is read from a settled package func or method, a read-only std call, a builtin
+        # or conversion, a local func literal's returns, or code outside the package (another package's
+        # func, or a method of a local of another package's type, or one no package type has as method or
+        # field), which reaches only what it is given; any other callee is not read (_Unsure).
+        other = ('package r\n\ntype rec struct{ String func() string }\n\n'
+                 'func wrapT(g func()) func() map[string]string { return func() map[string]string { return table } }\n')
+        for name, more in (
+                ("another package's func", 'x := other.Pick(string(b))\n\t_ = x'),
+                ("a method no package type has", 's := strings.NewReader(string(b))\n\tn := s.Len()\n\t_ = n'),
+                ("a method of a local of another package's type", 'var w strings.Builder\n\tw.WriteString(string(b))\n'
+                 '\tv := w.String()\n\t_ = v'),
+                ("a local literal's returns", 'f := func(s string) []string { return strings.Fields(s) }\n\tw := f(string(b))\n\t_ = w')):
+            with self.subTest(name):
+                files = {**STATE_PKG, "r/other.go": other, "r/read_test.go": read_test(
+                    'b, _ := os.ReadFile("cases.txt")\n\t' + more, '"os"\n\t"strings"\n\t"example.com/other"')}
+                self.assertEqual(self.read_state(files), set())
+        for name, more in (("a func field's result", 'r := rec{}\n\tv := r.String()\n\t_ = v + string(b)'),
+                           ("a local holding a non-literal", 'f := strings.ToUpper\n\tw := f(string(b))\n\t_ = w'),
+                ("a local a call given a literal fills", 'f := wrapT(func() {})\n\tw := f()\n\t_ = w')):
+            with self.subTest(name):
+                files = {**STATE_PKG, "r/other.go": other, "r/read_test.go": read_test(
+                    'b, _ := os.ReadFile("cases.txt")\n\t' + more, '"os"\n\t"strings"')}
+                with self.assertRaises(mutgate._Unsure):
+                    self.read_state(files)
 
     def test_a_reader_returning_the_value_makes_its_callers_readers(self):
         # REQ: MUT-read-state-scope
