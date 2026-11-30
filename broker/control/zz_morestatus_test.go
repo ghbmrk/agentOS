@@ -29,7 +29,7 @@ func TestParseMoreForms(t *testing.T) {
 	}
 }
 
-var nextStatusRe = regexp.MustCompile(` Next: MORE STATUS ([0-9]+)\.$`)
+func nextStatusRe() *regexp.Regexp { return regexp.MustCompile(` Next: MORE STATUS ([0-9]+)\.$`) }
 
 // MORE STATUS pages the lines the texted STATUS left out, in order, each
 // page within one text; every line is reachable, each page reads the
@@ -71,7 +71,7 @@ func TestMoreStatusPagesTheLeftOutLines(t *testing.T) {
 			}
 		}
 		cmd = ""
-		if m := nextStatusRe.FindStringSubmatch(p); m != nil {
+		if m := nextStatusRe().FindStringSubmatch(p); m != nil {
 			cmd = "MORE STATUS " + m[1]
 		}
 	}

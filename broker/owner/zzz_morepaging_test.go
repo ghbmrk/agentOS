@@ -11,8 +11,10 @@ import (
 
 // REQ: CH-12, CH-13
 
-var nextMoreRe = regexp.MustCompile(`Next: MORE ([A-Z][A-Z0-9]{0,2}) ([0-9]{1,2})\.$`)
-var pageItemRe = regexp.MustCompile(`[:.?] ([0-9]{1,2}) `)
+func nextMoreRe() *regexp.Regexp {
+	return regexp.MustCompile(`Next: MORE ([A-Z][A-Z0-9]{0,2}) ([0-9]{1,2})\.$`)
+}
+func pageItemRe() *regexp.Regexp { return regexp.MustCompile(`[:.?] ([0-9]{1,2}) `) }
 
 // longItem is a texted item whose fields are each at their longest: a
 // valid recipient set of MaxRecipientChars, the longest verb, object,
@@ -46,18 +48,20 @@ func textReplies(t *testing.T, sms string) string {
 	if i := strings.Index(sms, "Approve or deny on my Wi-Fi page"); i >= 0 {
 		return sms[i:]
 	}
-	m := expiresRe.FindAllStringIndex(sms, -1)
+	m := expiresRe().FindAllStringIndex(sms, -1)
 	if m == nil {
 		t.Fatalf("no replies in %q", sms)
 	}
 	return sms[m[len(m)-1][1]:]
 }
 
-var (
-	expiresRe  = regexp.MustCompile(` Expires [0-9]{2}:[0-9]{2}\. `)
-	lowBatchRe = regexp.MustCompile(`^Reply YES (\S+) ([0-9]{6}) for all, .* or NO (\S+)\.$`)
-	nextTailRe = regexp.MustCompile(` Next: MORE \S+ [0-9]{1,2}\.$`)
-)
+func expiresRe() *regexp.Regexp { return regexp.MustCompile(` Expires [0-9]{2}:[0-9]{2}\. `) }
+
+func lowBatchRe() *regexp.Regexp {
+	return regexp.MustCompile(`^Reply YES (\S+) ([0-9]{6}) for all, .* or NO (\S+)\.$`)
+}
+
+func nextTailRe() *regexp.Regexp { return regexp.MustCompile(` Next: MORE \S+ [0-9]{1,2}\.$`) }
 
 // pageReplies checks that page p ends with the request text's replies
 // word for word, then the next MORE while items remain: a page never
@@ -66,12 +70,14 @@ var (
 func pageReplies(t *testing.T, p, sms string) {
 	t.Helper()
 	full := textReplies(t, sms)
-	if got := nextTailRe.ReplaceAllString(p, ""); !strings.HasSuffix(got, " "+full) {
+	if got := nextTailRe().ReplaceAllString(p, ""); !strings.HasSuffix(got, " "+full) {
 		t.Fatalf("page %q does not end with the text's replies %q", p, full)
 	}
 }
 
-var pageHeadRe = regexp.MustCompile(`^([A-Z][A-Z0-9]{0,2}) items? ([0-9]{1,2})(?:-[0-9]{1,2})? of ([0-9]{1,2}):`)
+func pageHeadRe() *regexp.Regexp {
+	return regexp.MustCompile(`^([A-Z][A-Z0-9]{0,2}) items? ([0-9]{1,2})(?:-[0-9]{1,2})? of ([0-9]{1,2}):`)
+}
 
 func walk(t *testing.T, r *rig, id string, items []Item, sms string) []int {
 	n := len(items)
@@ -92,13 +98,13 @@ func walk(t *testing.T, r *rig, id string, items []Item, sms string) []int {
 		}
 		pageReplies(t, p, sms)
 		body, _, _ := strings.Cut(p, " Expires ")
-		for _, m := range pageItemRe.FindAllStringSubmatch(body, -1) {
+		for _, m := range pageItemRe().FindAllStringSubmatch(body, -1) {
 			k, _ := strconv.Atoi(m[1])
 			wantFields(t, p, items[k-1])
 			seen = append(seen, k)
 		}
 		cmd = ""
-		if m := nextMoreRe.FindStringSubmatch(p); m != nil {
+		if m := nextMoreRe().FindStringSubmatch(p); m != nil {
 			if m[1] != id {
 				t.Fatalf("next names another request: %q", p)
 			}
@@ -636,7 +642,7 @@ func TestMoreLockedOwnerReadsEveryItemWithinTheReplyLimit(t *testing.T) {
 		}
 		pageReplies(t, p, sms)
 		cmd = ""
-		if m := nextMoreRe.FindStringSubmatch(p); m != nil {
+		if m := nextMoreRe().FindStringSubmatch(p); m != nil {
 			cmd = "MORE " + id + " " + m[2]
 		}
 	}
