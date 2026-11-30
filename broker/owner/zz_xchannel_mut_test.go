@@ -286,3 +286,33 @@ func TestMutRunLeavesAFullQueue(t *testing.T) {
 		}
 	})
 }
+
+// Once ctx ends while a text waits for the full work queue, Run reads
+// nothing more: a STOP queued behind that text is never read. The worker
+// is held on a send, so no slot frees and Run can only leave. Without
+// the inner return, the outer select reads the STOP half the time, so
+// the rounds show it; the original never reads it.
+func TestMutRunReadsNothingAfterCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for round := 0; round < 24; round++ {
+			const n = 258 // one in the worker, 256 queued, one waiting
+			r, g := gatedRig(t, n+1)
+			for i := 0; i < n; i++ {
+				g.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "PAUSE G1"}
+			}
+			g.in <- modem.SMS{From: ownerNum, To: boxNum, Text: "STOP"}
+			cancel, done := runOn(r)
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			stops := r.ch.stops.Load()
+			close(g.gate)
+			if err := <-done; err != context.Canceled {
+				t.Fatalf("round %d: Run: %v", round, err)
+			}
+			if stops != 0 || r.eng.Stopped() {
+				t.Fatalf("round %d: a STOP behind the waiting text was read after the cancel", round)
+			}
+		}
+	})
+}
