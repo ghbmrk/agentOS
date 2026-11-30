@@ -4830,6 +4830,55 @@ class ReadState(unittest.TestCase):
                          'func TestSet(t *testing.T) { hook = func(s string) { seen = s } }\n'}
                 self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t' + more, extra), want)
 
+    def test_a_func_value_writes_what_it_was_made_from(self):
+        # REQ: MUT-read-state-scope
+        # #6950's fix-lists: a func or method value runs its body and writes through the receiver it bound,
+        # wherever it was put (a local, a param, a package var, a field, an element, a literal's result).
+        fv = ('package r\n\nimport "strings"\n\nvar sb strings.Builder\n\n'
+              'func newAdder() func(string) { return registry.add }\n\n'
+              'func apply(f func(string), s string) { f(s) }\n\nvar hk func(string)\n\n'
+              'func newWriter() func(string) (int, error) { return sb.WriteString }\n\n'
+              'var wr func(string) (int, error)\n\nfunc setW() { wr = sb.WriteString }\n\n'
+              'var cfg struct{ fn func(string) (int, error) }\n\nfunc setCfg() { cfg.fn = sb.WriteString }\n\n'
+              'var fns = map[string]func(string) (int, error){}\n\nfunc setFns() { fns["a"] = sb.WriteString }\n\n'
+              'func mapper(r rune) rune { table["k"] = "x"; return r }\n\n'
+              'func pick(f func(), m map[string]string) map[string]string { f(); return m }\n\n'
+              'var mh = func(r rune) rune { table["k"] = "x"; return r }\n')
+        use = ('package r\n\nimport "testing"\n\n'
+               'func TestUse(t *testing.T) { _, _, _, _, _ = table, cache, registry, seen, &sb }\n')
+        for name, more in (
+                ("a method value in a local", 'f := registry.add\n\tf(string(b))'),
+                ("a method value deferred", 'f := registry.add\n\tdefer f(string(b))'),
+                ("a method value a func returns", 'f := newAdder()\n\tf(string(b))'),
+                ("a method value a literal returns", 'g := func() func(string) { return registry.add }()\n\tg(string(b))'),
+                ("a method value passed", 'apply(registry.add, string(b))'),
+                ("a method value in a func var", 'hk = registry.add\n\thk(string(b))'),
+                ("a method value through a pointer", 'f := registry.add\n\th := &f\n\t(*h)(string(b))'),
+                ("a func in a map literal", 'm := map[string]func(string){"a": remember}\n\tm["a"](string(b))'),
+                ("a func in a slice literal", 'fs := []func(string){remember}\n\tfs[0](string(b))'),
+                ("a method value in a slice literal", 'fs := []func(string){remember, registry.add}\n\tfs[1](string(b))'),
+                ("an outside method value in a local", 'w := sb.WriteString\n\tw(string(b))'),
+                ("an outside method value a func returns", 'w := newWriter()\n\tw(string(b))'),
+                ("an outside method value another func stores", 'wr(string(b))'),
+                ("an outside method value in a var's field", 'cfg.fn(string(b))'),
+                ("an outside method value in a var's element", 'fns["a"](string(b))'),
+                ("a func literal in a local, passed", 'f := func(s string) { table["k"] = s }\n\tapply(f, string(b))'),
+                ("a func literal in a local, mapped", 'f := func(r rune) rune { table["k"] = "x"; return r }\n\t'
+                 '_ = strings.Map(f, string(b))'),
+                ("a func mapped", '_ = strings.Map(mapper, string(b))'),
+                ("a func var mapped", '_ = strings.Map(mh, string(b))'),
+                ("an alias past a func literal argument", 'm := pick(func() {}, table)\n\tm["k"] = string(b)'),
+                ("an alias past a func literal value", 'x, m := func() {}, table\n\t_ = x\n\tm["k"] = string(b)'),
+                ("an alias a one-line body returns", 'm := pick(nil, table)\n\tm["k"] = string(b)')):
+            with self.subTest(name):
+                self.assertEqual(self.state('b, _ := os.ReadFile("cases.txt")\n\t' + more,
+                                            {"r/fv.go": fv, "r/use_test.go": use}), ["TestRead", "TestUse"])
+        for text in ('m := map[string]func(string){"a": remember}', 'fs := []func(string){remember}'):
+            with self.subTest(text):  # a composite literal of a func type holds values, not statements
+                text = "func f() {\n\t" + text + "\n}\n"
+                f = mutgate._Flow(text, text)
+                self.assertEqual((f.lits, [x[1] for x in f.stmts]), ([], ["simple"]))
+
     def test_a_reader_returning_the_value_makes_its_callers_readers(self):
         # REQ: MUT-read-state-scope
         # rung_test.go's ch3Text shape: the value leaves the reading function by its result.
@@ -4852,7 +4901,13 @@ class ReadState(unittest.TestCase):
                  'fill(map[string]string{})'),
                 ("a call of a call's result",
                  '\n\nfunc fill(f func() func(string)) {\n\tb, _ := os.ReadFile("cases.txt")\n\tf()(string(b))\n\t_ = lookup\n}\n',
-                 'fill(nil)')):
+                 'fill(nil)'),
+                ("a call of a func a channel gives",
+                 '\n\nfunc fill(ch chan func(string)) {\n\tb, _ := os.ReadFile("cases.txt")\n\t(<-ch)(string(b))\n\t_ = lookup\n}\n',
+                 'fill(nil)'),
+                ("a func literal's result used where it is made",
+                 '\n\nfunc fill() {\n\tb, _ := os.ReadFile("cases.txt")\n\tm := func() map[string]string { return nil }()\n'
+                 '\tm["k"] = string(b)\n\t_ = lookup\n}\n', 'fill()')):
             with self.subTest(name):
                 files = {**STATE_PKG, "r/read_test.go": read_test(body, '"os"') + helper}
                 self.assertEqual(self.reach(files), ["TestRead", "TestUse"])

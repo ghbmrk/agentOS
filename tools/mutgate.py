@@ -2309,7 +2309,11 @@ def reaching_tests(files, changed, state=None):
 # (a binary operator's value points nowhere), and what each call returns (a package func by its summary;
 # any other call, what it is given). A package func or method (by name) the flow runs, and what that runs,
 # writes as its statements do; a type's methods run where a value of it goes to code outside the package;
-# a func var runs whatever any declaration puts there. An exit the flow guards (return, break, continue,
+# a func var runs whatever any declaration puts there. A func value writes through what it was made from
+# (a method value's receiver), so calling one held in a local, a param, a package var or its field or
+# element writes what any assignment there points into; a func literal held in a local joins the flow that
+# calls or passes it on; a func literal's result where it is made, or a callee an expression gives
+# ((<-ch)(x)), is not read. An exit the flow guards (return, break, continue,
 # goto, a Skip, os.Exit, runtime.Goexit, a recovered panic) out of a block outside the flow puts the whole
 # declaration in it; one failing the test (Fatal, FailNow, panic) changes nothing in a run that passes. A
 # reading declaration with results makes each declaration naming it a reader, from the statements naming it.
@@ -2319,7 +2323,7 @@ class _Unsure(Exception):
 
 
 # Calls that write no argument and no package state: {import path: names, None for every function}.
-# One passing a func (a literal or a package func named among its arguments) may write.
+# One passing a func (a literal or a package func named among its arguments) may write; so may a strings or bytes ...Func or Map, which runs the func it is given.
 READ_ONLY = {"strings": None, "bytes": None, "unicode": None,
              "maps": {"Equal", "Keys", "Values", "Clone"},
              "slices": {"Equal", "Sorted", "Contains", "Index", "Clone", "Collect", "Values", "All", "Max", "Min"},
@@ -2346,6 +2350,7 @@ KEYWORDS = set("break case chan const continue default defer else fallthrough fo
 # A line ending so ends its statement (the Go spec's semicolon rule): a name, a literal, ), ], }, ++ or --.
 ENDS = re.compile(r'''(?:[\w"'`)\]}]|\+\+|--)[ \t]*$''')
 FUNC_WORD = re.compile(r"\bfunc\b")
+RUNS_GIVEN = re.compile(r"Func$|^Map$")  # read-only std calls that run a func they are given
 
 
 class _Flow:
@@ -2392,7 +2397,7 @@ class _Flow:
         self.names, self.scope = [b[3] | b[4] for b in self.blocks], []
         for n, (blk, kind, span, heads, opens) in enumerate(self.stmts):
             self.scope.append(opens[0] if opens else blk)
-            for s, e in self.parts(n):
+            for s, e in heads:  # whole heads: `x, y := func() {}, z` declares y
                 for targets, rhs, declares in self.assigns(s, e):
                     for ts, te in targets if declares else ():
                         if r := WORD.search(bare, ts, te):
@@ -2432,6 +2437,8 @@ class _Flow:
         """(body brace or None, param names, testing params, whether it has results) of a func from after
         its keyword: None for a func type."""
         b, lists, names, testing = self.bare, [], set(), set()
+        if not top and re.search(r"\]\s*$", b[:max(i - 4, 0)]):
+            return None, names, testing, False, []  # []func(){...} or map[K]func(){...}: a composite literal
         i = self._skip(i, j)
         if top:
             if b[i:i + 1] == "(":  # a receiver
@@ -2472,10 +2479,21 @@ class _Flow:
                 i += 1
             if i >= j:
                 return
-            s = i
-            while i < j and not (b[i] == "\n" and ENDS.search(b, b.rfind("\n", s, i) + 1, i)):  # Go's semicolon rule
+            s, braced = i, False
+            while i < j and not (b[i] == "\n" and ENDS.search(b, b.rfind("\n", s, i) + 1, i)) and not (
+                    b[i] == ";" and (braced or not self._header(s, i))):  # Go's semicolon rule; a header's own ; aside
+                braced |= b[i] == "{"
                 i = self.pairs[i] + 1 if b[i] in "([{" else i + 1
             self._one(s, i, blk)
+
+    def _header(self, s, e):
+        """Whether bare[s:e] starts a control statement's header, after any case or label."""
+        b = self.bare
+        w = (WORD.match(b, s) or [""])[0]
+        if w in ("case", "default") or re.match(r"([A-Za-z_]\w*)\s*:(?!=)", b[s:e]) and w not in KEYWORDS:
+            colon = next((p for p in self.tops(s, e) if b[p] == ":"), None)
+            return colon is not None and self._header(self._skip(colon + 1, e), e)
+        return w in ("if", "for", "switch", "select")
 
     def _one(self, s, e, blk):
         b = self.bare
@@ -2654,6 +2672,28 @@ def read_state(decls, files, hit, lines, edges, by_name):
         return [j for j, c in enumerate(decls) if name in c[4] and c[1] in ("func", "method", "var")
                 and name in sinks(flow(j), range(len(flow(j).stmts)), False)[0]]
 
+    def stored(name):
+        """The package vars a value put in package var name (or in its fields or elements) may point into,
+        from every assignment to it."""
+        out = set()
+        for j in [j for j, c in enumerate(decls) if (name in c[4] or name in c[2]) and c[1] in ("func", "method", "var")]:
+            g = flow(j)
+            g.rhs = getattr(g, "rhs", {})
+            og = origins(g)
+            for n in range(len(g.stmts)):
+                for s, e in g.stmts[n][3]:
+                    for targets, rhs, _ in g.assigns(s, e):
+                        for ts, te in targets:
+                            r = WORD.search(g.bare, ts, te)
+                            if rhs and r and r[0] == name and not g.bind(name, g.scope[n]):
+                                refs = pointees(g, *rhs, g.scope[n])
+                                for x in refs | {y for r in refs if isinstance(r, tuple) for y in og.get(r, ())}:
+                                    if x in g.own:
+                                        raise _Unsure  # a value its own callers give
+                                    if x in pvars:
+                                        out.add(x)
+        return out
+
     sealed = {}
     for d in decls:
         if d[1] == "var":
@@ -2698,8 +2738,20 @@ def read_state(decls, files, hit, lines, edges, by_name):
         callee, w = b[q:p], (WORD.match(b, q) or [""])[0]
         at = f.bind(w, k) if w else None
         chain = callee.split(".") if re.fullmatch(r"[\w.]+", callee) else None
-        if b[p - 1] == "}" or not w:
+        if b[p - 1] == "}":
             return ("unknown",)  # a func literal called in place
+        if not w:  # a conversion, []byte(s) or (*T)(p); else a func value an expression gives, (<-ch)(x)
+            inner = re.fullmatch(r"\(\s*\*?\s*(\w+)(\s*\.\s*\w+)?\s*\)", callee)
+            if not callee.startswith("("):
+                return ("unknown",)
+            x = inner and f.bind(inner[1], k)
+            if not inner or inner[2] and (x or inner[1] not in f.imp):
+                raise _Unsure
+            if inner[2]:
+                return ("conv",)  # (*pkg.T)(p)
+            if x:
+                return ("local", x)  # (*h)(x): the func h points at
+            return ("var", inner[1]) if inner[1] in pvars else ("func", inner[1]) if inner[1] in funcs else ("conv",)
         if chain and len(chain) == 1:
             if at:
                 return ("local", at)
@@ -2721,7 +2773,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
             for m in WORD.finditer(b, p + 1, f.pairs[p]))
         if chain and len(chain) == 2 and not at and w not in by_name and w in f.imp:
             names = READ_ONLY.get(f.imp[w], set())
-            if not passes and (names is None or chain[1] in names):
+            if not passes and (names is None or chain[1] in names) and not RUNS_GIVEN.search(chain[1]):
                 return ("ro", f.imp[w])
             return ("unknown",)
         if chain and len(chain) == 2 and at in f.tp:
@@ -2746,6 +2798,8 @@ def read_state(decls, files, hit, lines, edges, by_name):
             for m in FUNC_WORD.finditer(b, s, e):
                 body = f._sig(m.end(), e)[0]
                 if body is not None:
+                    if b[f.pairs[body] + 1:e].lstrip().startswith("("):
+                        raise _Unsure  # a func literal's result where it is made: whatever its returns hold
                     cut.append((m.start(), f.pairs[body]))
             cut += [(p, f.pairs[p]) for p in range(s, e) if b[p] == "[" and p > s and (b[p - 1].isalnum() or b[p - 1] in "_)]")]
             for q, p in sorted(f.calls(s, e), key=lambda c: (c[0], -f.pairs[c[1]])):
@@ -2797,7 +2851,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
         """{binding: the bindings and package vars its value may point into}, through other locals."""
         org = collections.defaultdict(set)
         for n, (blk, kind, span, heads, opens) in enumerate(f.stmts):
-            for s, e in f.parts(n):
+            for s, e in heads:
                 for targets, rhs, _ in f.assigns(s, e):
                     for ts, te in targets:
                         if (r := WORD.search(f.bare, ts, te)) and (x := f.bind(r[0], f.scope[n])):
@@ -2867,14 +2921,21 @@ def read_state(decls, files, hit, lines, edges, by_name):
                             root = (WORD.match(b, q) or [""])[0]
                             x = f.bind(root, k)
                             runs.update(f.rhs.get(x, set()) if x else {root} & pvars)
+                            if not x and root in pvars:
+                                through(stored(root))
                         through(every)  # a method of a type outside the package may write what it is given
                     elif got[0] == "local":
-                        if got[1] in f.own and reader:
-                            raise _Unsure  # a func the reader is given
+                        # A func value: it may write through what it was made from, and what it is given.
+                        if got[1] in f.own:
+                            if reader:
+                                raise _Unsure  # a func the reader is given
+                            wparams.add(f.pos[got[1][1]])
                         runs.update(f.rhs.get(got[1], set()))
+                        through(org.get(got[1], set()))
                         through(every)
                     elif got[0] == "var":
                         runs.add(got[1])
+                        through(stored(got[1]))
                         through(every)
                     elif got[0] == "unknown":
                         through(every)
@@ -2882,7 +2943,7 @@ def read_state(decls, files, hit, lines, edges, by_name):
                         # code outside the package may call any method of what it is given
                         runs.update(y for a, z in spans for w in f.words(a, z) if (x := f.bind(w, k))
                                     for y in f.rhs.get(x, ()))
-                        runs.update(w for a, z in spans for w in f.words(a, z) & types if not f.bind(w, k))
+                        runs.update(w for a, z in spans for w in f.words(a, z) & (types | pvars) if not f.bind(w, k))
                         runs.update(w for a, z in spans for w in f.words(a, z, True) & runnable)  # reflect's MethodByName
                     if got[0] == "panic" or (got[0] == "ro" and got[1] == "fmt") or (
                             got[0] == "t" and got[1] in T_REPORTS):
@@ -2925,6 +2986,14 @@ def read_state(decls, files, hit, lines, edges, by_name):
         starts = [0] + [m.end() for m in re.finditer("\n", f.bare)] + [len(f.bare)]
         held = [(starts[n - d[6]], starts[n - d[6] + 1]) for n in seed_lines if 0 <= n - d[6] < len(starts) - 1]
         tainted, region, cased, whole = set(), set(), set(), False
+        owners = {blk[5] for blk in f.blocks if blk[5] is not None}
+        lits = collections.defaultdict(set)  # a binding: the statements putting a func literal in it
+        for n in owners:
+            for s, e in f.stmts[n][3]:
+                for targets, rhs, _ in f.assigns(s, e):
+                    for ts, te in targets:
+                        if (r := WORD.search(f.bare, ts, te)) and (x := f.bind(r[0], f.scope[n])):
+                            lits[x].add(n)
 
         def live(k):
             while k is not None:
@@ -2958,6 +3027,11 @@ def read_state(decls, files, hit, lines, edges, by_name):
                             region.add(f.blocks[k][5])
                             grew = True
                         k = f.blocks[k][0]
+                    for x in (set().union(*(reads(s, e, f.scope[n]) for s, e in f.parts(n))) & set(lits)
+                              if n in region else ()):
+                        if more := lits[x] - region:  # a func literal the flow calls or passes on runs
+                            region |= more
+                            grew = True
                     if n in region and kind == "case" and blk not in cased:
                         cased.add(blk)
                         grew = True
