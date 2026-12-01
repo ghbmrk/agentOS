@@ -512,9 +512,15 @@ func TestRES2PreemptKillHoldsOffDestroy(t *testing.T) {
 		}
 		fired = true
 		made := make(chan struct{})
-		go func() {
-			must(t, e.m.Destroy(bg, "exp"))
-			e.create("exp", admission.Experiment, 500)
+		go func() { // t.Error, not must or e.create: FailNow belongs to the test's own goroutine
+			if err := e.m.Destroy(bg, "exp"); err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err := e.m.Create(bg, "exp", Spec{Image: "base", Class: admission.Experiment, MemMB: 500}); err != nil {
+				t.Errorf("create exp: %v", err)
+				return
+			}
 			close(made)
 		}()
 		old.mu.Unlock()
