@@ -162,6 +162,7 @@ class SecretScanTest(unittest.TestCase):
                                              counted_entry=lambda src, v: ("a+3.conf", "entry"),
                                              esp_violations=lambda paths, text: [],
                                              cmdline_violations=lambda text: [],
+                                             cgroup_v1_violations=lambda text: [],
                                              swap_violations=lambda parts, text: [],
                                              partition_table=lambda img: {"partitions": []},
                                              quota_violations=lambda img, table, text: [],

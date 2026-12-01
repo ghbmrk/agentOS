@@ -88,13 +88,23 @@ KEXEC_SYSCTL = "usr/lib/sysctl.d/99-agentos-kexec.conf"
 # tree without.
 BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
 BPF_DROPIN = "usr/lib/systemd/system/service.d/99-agentos-bpf.conf"
+# The image's usermode-helper sysctl (#6897), which the tree check also refuses a tree without, and the
+# merged-/usr /sbin link it requires.
+UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
+
+
+def sbin_link(root):
+    p = pathlib.Path(root) / "sbin"
+    if not p.is_symlink():
+        p.symlink_to("usr/sbin")
 
 
 def nodump(root):
     for rel in NODUMP:
         write(root, rel, NODUMP_SRC.get(rel, MK / "mkosi.extra" / rel).read_text())
-    for rel in (KEXEC_SYSCTL, BPF_SYSCTL, BPF_DROPIN):
+    for rel in (KEXEC_SYSCTL, BPF_SYSCTL, BPF_DROPIN, UMH_SYSCTL):
         write(root, rel, (MK / "mkosi.extra" / rel).read_text())
+    sbin_link(root)
     noexec(root)
 
 
@@ -143,6 +153,7 @@ MAIN_SIDE_FILES = ("usr/lib/systemd/system/agentos-.service.d/50-main-side.conf"
 
 
 BT_BLOCK = "usr/lib/modprobe.d/agentos-no-bluetooth.conf"
+HELPER_BLOCK = "usr/lib/modprobe.d/agentos-no-helpers.conf"
 
 
 def without_exec_allow(test):
@@ -154,8 +165,10 @@ def without_exec_allow(test):
 
 
 def bt_block(root):
-    # The image's Bluetooth block (#1415); the tree check refuses a tree without it.
-    write(root, BT_BLOCK, (MK / "mkosi.extra" / BT_BLOCK).read_text())
+    # The image's Bluetooth block (#1415) and usermode-helper module block (#6897); the tree check refuses a
+    # tree without them.
+    for rel in (BT_BLOCK, HELPER_BLOCK):
+        write(root, rel, (MK / "mkosi.extra" / rel).read_text())
 
 
 UPLINK_REL = "usr/lib/systemd/network/20-agentos-uplink.network"
@@ -703,7 +716,7 @@ class TreeCheckTest(unittest.TestCase):
                      b"install snd_x sh -c 'modprobe btusb'"):
             with self.subTest(line):
                 write_b(self.root, b"usr/lib/modprobe.d/zz-x.conf", line + b"\n")
-                self.assertIn("could load Bluetooth", " ".join(check.violations(self.root)))
+                self.assertIn("could load a blocked module", " ".join(check.violations(self.root)))
         for line in (b"install snd_x /sbin/modprobe --ignore-remove snd_x", b"install snd_x /bin/true",
                      b"install snd_x modprobe -q snd_y --first-time", b"blacklist btusb",
                      b"install snd_x modprobe --ignore- snd_y"):
@@ -3127,7 +3140,7 @@ class NoDumpTest(unittest.TestCase):
             def run(*a, **k):
                 return None
 
-        entry = ENTRY % H
+        entry = (ENTRY % H).replace("rw quiet", "rw quiet " + finish.CGROUP_NO_V1)  # #6897
         with tempfile.TemporaryDirectory() as d, \
                 unittest.mock.patch.multiple(finish, subprocess=Proc, esp_offset=lambda img: 0,
                                              counted_entry=lambda src, v: ("a+3.conf", entry),
@@ -3251,7 +3264,7 @@ class ConfFilesTest(unittest.TestCase):
         self.assertIn("forwarding must stay 0", self.v())
         link(self.root, "etc/sysctl.d/99-sysctl.conf", "../sysctl.conf")
         self.assertEqual([f.rel for f in check.sysctl_files(self.root)][-2:],
-                         ["usr/lib/sysctl.d/99-agentos-nodump.conf", "etc/sysctl.d/99-sysctl.conf"])
+                         ["usr/lib/sysctl.d/99-agentos-umh.conf", "etc/sysctl.d/99-sysctl.conf"])
         self.assertIn("etc/sysctl.d/99-sysctl.conf: unreadable (etc/sysctl.d/99-sysctl.conf is a link to ../sysctl.conf;",
                       self.v())
 
@@ -4020,7 +4033,7 @@ class ConfFilesTest(unittest.TestCase):
         # P5: kmod's conf_files_list reads a non-directory in its list as a file of its own (named
         # modprobe.d, so it sorts after the block; a pattern the check cannot model is still refused).
         write(self.root, "etc/modprobe.d", "install b[t]usb /sbin/modprobe --ignore-install btusb\n")
-        self.assertIn("etc/modprobe.d: install b[t]usb: a pattern with [", self.v())
+        self.assertIn("etc/modprobe.d: install b[t]usb: a pattern outside [A-Za-z0-9_*?-]", self.v())
 
     def test_config_directory_linked_into_run_is_refused(self):
         # P6: the box mounts a tmpfs over /run, so the directory the tree check reads is not the box's.
@@ -6059,7 +6072,7 @@ class ExecAllowTest(unittest.TestCase):
                                    ("usr/lib/systemd/system-generators/y", "mask")} | {
                                    (rel, self.entry((MK / "mkosi.extra" / rel).read_text()))
                                    for rel in (self.TPM, BT_BLOCK, "usr/lib/sysctl.d/99-agentos-nodump.conf", KEXEC_SYSCTL,
-                                               BPF_SYSCTL)})
+                                               BPF_SYSCTL, UMH_SYSCTL, HELPER_BLOCK)})
         self.assertEqual(self.v(allowed), [])
         self.assertNotEqual(self.v(allowed - {("usr/lib/systemd/system-generators/y", "mask")}), [])
 
@@ -9206,7 +9219,7 @@ class EveryCheckCalledTest(unittest.TestCase):
               "credstore_violations", "stray_violations", "manager_environment_violations", "unit_made_dirs",
               "unit_made_paths", "unit_made_refusals", "user_unit_made_dir_violations", "inside_refusals", "gpt_auto_violations", "noexec_violations",
               "keeper_violations", "isolate_violations", "ram_kept_violations", "kexec_loader_violations",
-              "kexec_sysctl_violations", "bpf_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
+              "kexec_sysctl_violations", "bpf_violations", "umh_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
               "e2e_violations", "package_file_violations")
 
     def checks(self):
