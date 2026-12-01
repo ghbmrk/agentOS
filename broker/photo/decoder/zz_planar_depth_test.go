@@ -4,6 +4,7 @@ package decoder_test
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"testing"
 
@@ -16,7 +17,9 @@ import (
 // choosing by the luma depth alone returned an image over nil ones, which
 // panicked on its first read. That holds for the colour picture and for
 // its alpha plane; both now take the converting path, as every other deep
-// picture does.
+// picture does. That path refuses a colour picture whose depths differ
+// (HEIC-chroma-depth, #6817), so the 8/10 colour picture comes back
+// ErrUnsupported, never wrapped; the alpha, luma alone, converts.
 func TestToYCbCrMixedDepthConverts(t *testing.T) {
 	plain := encodeGrid(t)
 	// The control: the 8-bit grid (the encoder gives it an alpha plane) is
@@ -37,6 +40,12 @@ func TestToYCbCrMixedDepthConverts(t *testing.T) {
 	} {
 		for _, threads := range []int{1, 6} {
 			img, err := heic.Decode(bytes.NewReader(c.raw), heic.Options{ToYCbCr: true, Threads: threads})
+			if c.name == "8/10 colour" {
+				if !errors.Is(err, heic.ErrUnsupported) {
+					t.Fatalf("%s, %d threads: %T, %v; want ErrUnsupported", c.name, threads, img, err)
+				}
+				continue
+			}
 			if err != nil {
 				t.Fatalf("%s, %d threads: %v", c.name, threads, err)
 			}

@@ -27,12 +27,14 @@ func TestGridMixedChromaDepthRefused(t *testing.T) {
 	plain := encodeGrid(t)
 	deep := deepHvcC(t, plain)
 	// The control, and the crasher's case: every tile deep is one depth
-	// throughout, and decodes (it panicked in blit before newGrid and blit
-	// read the planes' storage rather than the luma depth).
+	// throughout, so the tiles stitch (it panicked in blit before newGrid
+	// and blit read the planes' storage rather than the luma depth), and
+	// the stitched picture is then refused as unsupported, not as invalid,
+	// since its luma and chroma depths differ (HEIC-chroma-depth, #6817).
 	for _, threads := range []int{1, 6} {
 		all := withTileHvcC(t, plain, deep, func(int) bool { return true })
-		if _, err := heic.Decode(bytes.NewReader(all), heic.Options{Threads: threads}); err != nil {
-			t.Fatalf("every tile deep, %d threads: %v", threads, err)
+		if _, err := heic.Decode(bytes.NewReader(all), heic.Options{Threads: threads}); !errors.Is(err, heic.ErrUnsupported) {
+			t.Fatalf("every tile deep, %d threads: %v, want ErrUnsupported", threads, err)
 		}
 	}
 	for _, c := range []struct {
