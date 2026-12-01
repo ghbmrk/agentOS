@@ -1218,3 +1218,23 @@ func TestPutLeavesTheSourcesOpaqueMarker(t *testing.T) {
 		t.Error("Put copied the source's opaque marker")
 	}
 }
+
+// Diff lists its changes by path, whatever order the map gives them in.
+func TestDiffListsChangesInPathOrder(t *testing.T) {
+	low := t.TempDir()
+	a := View{Lower: low, Upper: t.TempDir()}
+	b := View{Lower: low, Upper: t.TempDir()}
+	for i := range 32 {
+		write(t, b.Upper, fmt.Sprintf("f%02d", i), "new")
+	}
+	out, err := Diff(a, b)
+	must(t, err)
+	if len(out) != 32 {
+		t.Fatalf("Diff found %d changes, want 32", len(out))
+	}
+	for i, c := range out {
+		if want := fmt.Sprintf("f%02d", i); c.Path != want {
+			t.Fatalf("change %d is %s, want %s", i, c.Path, want)
+		}
+	}
+}
