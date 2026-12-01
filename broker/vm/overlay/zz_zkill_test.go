@@ -17,8 +17,8 @@ import (
 	"time"
 )
 
-// longName is a name no file system takes (ENAMETOOLONG), for root too.
-var longName = strings.Repeat("n", 300)
+// tooLong is a name no file system takes (ENAMETOOLONG), for root too.
+func tooLong() string { return strings.Repeat("n", 300) }
 
 // noLeak runs f three times and fails if a handle stays open after it.
 func noLeak(t *testing.T, what string, f func()) {
@@ -55,7 +55,7 @@ func TestBeneathFailuresReturnNoHandle(t *testing.T) {
 		{"a bad root handle", -1, nil, false, true},
 		{"a missing component", rfd, []string{"a", "gone"}, false, false},
 		{"a file component", rfd, []string{"f"}, false, false},
-		{"a name too long", rfd, []string{"a", longName}, false, true},
+		{"a name too long", rfd, []string{"a", tooLong()}, false, true},
 	} {
 		fd, ok, err := beneath(c.root, c.parts)
 		if fd != -1 || ok != c.ok || (err != nil) != c.err {
@@ -68,7 +68,7 @@ func TestBeneathFailuresReturnNoHandle(t *testing.T) {
 	}
 	syscall.Close(fd)
 	noLeak(t, "beneath", func() {
-		for _, p := range [][]string{{"a", "b"}, {"a", "gone"}, {"f", "x"}, {"a", longName}} {
+		for _, p := range [][]string{{"a", "b"}, {"a", "gone"}, {"f", "x"}, {"a", tooLong()}} {
 			if fd, ok, _ := beneath(rfd, p); ok {
 				syscall.Close(fd)
 			}
@@ -85,7 +85,7 @@ func TestParentOfFailuresReturnNoHandle(t *testing.T) {
 	}{
 		{"a .. path", root, "../x", false, true, true},
 		{"a missing root", filepath.Join(root, "gone"), "a/x", false, false, false},
-		{"a root name too long", filepath.Join(root, longName), "a/x", false, true, false},
+		{"a root name too long", filepath.Join(root, tooLong()), "a/x", false, true, false},
 		{"a missing parent", root, "gone/x", false, false, false},
 	} {
 		dir, _, ok, err := parentOf(c.root, c.rel)
@@ -264,7 +264,7 @@ func TestWriteNewFailures(t *testing.T) {
 	if err := WriteNew(filepath.Join(root, "gone"), "x", nil); op(err) != "open" {
 		t.Errorf("WriteNew under a missing root = %v, want the open error", err)
 	}
-	if err := WriteNew(root, longName+"/x", nil); op(err) != "mkdirat" {
+	if err := WriteNew(root, tooLong()+"/x", nil); op(err) != "mkdirat" {
 		t.Errorf("WriteNew under a name too long = %v, want the mkdirat error", err)
 	}
 	if err := WriteNew(root, "file/x", nil); !errors.Is(err, ErrUnsafe) {
@@ -409,11 +409,11 @@ func TestStatDescribesEachKind(t *testing.T) {
 	if e := stat(t, root, "gone"); e.Kind != Absent {
 		t.Errorf("gone = %+v", e)
 	}
-	if _, err := Stat(root, longName); err == nil {
+	if _, err := Stat(root, tooLong()); err == nil {
 		t.Error("Stat of a name too long gave no error")
 	}
 	noLeak(t, "Stat", func() {
-		for _, rel := range []string{"f", "x1", "l", "d", "w", "gone", longName} {
+		for _, rel := range []string{"f", "x1", "l", "d", "w", "gone", tooLong()} {
 			Stat(root, rel)
 		}
 	})
@@ -539,7 +539,7 @@ func TestScanFailuresAndVanishing(t *testing.T) {
 	if _, err := scanBeneath(root, "../x"); !errors.Is(err, ErrUnsafe) {
 		t.Errorf("scanBeneath of a .. path = %v", err)
 	}
-	if _, err := scanBeneath(root, "a/"+longName); err == nil {
+	if _, err := scanBeneath(root, "a/"+tooLong()); err == nil {
 		t.Error("scanBeneath of a name too long gave no error")
 	}
 	noLeak(t, "Scan", func() {
@@ -601,12 +601,12 @@ func TestLookupThroughEachKindOfParent(t *testing.T) {
 	if _, _, err := v.Lookup("../x"); !errors.Is(err, ErrUnsafe) {
 		t.Errorf("Lookup of a .. path = %v", err)
 	}
-	for _, rel := range []string{"f/" + longName + "/x", "d/" + longName + "/x", "d/" + longName} {
+	for _, rel := range []string{"f/" + tooLong() + "/x", "d/" + tooLong() + "/x", "d/" + tooLong()} {
 		if _, _, err := v.Lookup(rel); err == nil && !strings.HasPrefix(rel, "f/") {
 			t.Errorf("Lookup %s gave no error", rel)
 		}
 	}
-	bad := View{Lower: filepath.Join(low, longName), Upper: up}
+	bad := View{Lower: filepath.Join(low, tooLong()), Upper: up}
 	if _, _, err := bad.Lookup("d/x"); err == nil {
 		t.Error("Lookup in a lower layer it cannot open gave no error")
 	}
@@ -634,7 +634,7 @@ func TestDiffSeesBeneathAWhiteoutAndFails(t *testing.T) {
 	if want := "added a,removed d,removed d/x,removed d/y,removed f"; strings.Join(got, ",") != want {
 		t.Errorf("Diff = %q, want %q", got, want)
 	}
-	bad := View{Lower: filepath.Join(low, longName), Upper: b.Upper}
+	bad := View{Lower: filepath.Join(low, tooLong()), Upper: b.Upper}
 	for _, c := range [][2]View{{bad, a}, {a, bad}} {
 		if _, err := Diff(c[0], c[1]); err == nil {
 			t.Error("Diff with a lower layer it cannot open gave no error")
@@ -768,7 +768,7 @@ func TestPutFailures(t *testing.T) {
 	if err := Put(dst, src, "../x"); !errors.Is(err, ErrUnsafe) {
 		t.Errorf("Put of a .. path = %v", err)
 	}
-	badLow := View{Lower: filepath.Join(low, longName), Upper: dst.Upper}
+	badLow := View{Lower: filepath.Join(low, tooLong()), Upper: dst.Upper}
 	if err := Put(badLow, src, "a/f"); err == nil {
 		t.Error("Put into a view whose lower it cannot open gave no error")
 	}
@@ -782,7 +782,7 @@ func TestPutFailures(t *testing.T) {
 		t.Errorf("ensureParents of a .. path = %v", err)
 	}
 	write(t, src.Upper, "a/b/c", "x")
-	if err := ensureParents(dst, src, "a/"+longName+"/c"); err == nil {
+	if err := ensureParents(dst, src, "a/"+tooLong()+"/c"); err == nil {
 		t.Error("ensureParents through a name too long gave no error")
 	}
 	// A destination parent that is a file the broker cannot replace.
