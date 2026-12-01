@@ -36,13 +36,16 @@
 {{if .Unsaved}}<p>Your last step here is in force, but the disk has not confirmed it yet. The enforcer keeps saving it. If the enforcer restarts before then, check this page again.</p>{{end}}
 {{end}}</div>
 {{end}}
-{{with .APStalled}}<h2>Wi-Fi access point</h2>
-<div class="pending warn">
+{{if or .APStalled .APFailing}}<h2>Wi-Fi access point</h2>
+{{end}}{{with .APStalled}}<div class="pending warn">
 {{range .}}<p>The access point at {{.Addr}} is stalled: {{.Abandoned}} of the enforcer's connections to it were cut off part way and are still waiting, so the enforcer sends it nothing more. It keeps the Wi-Fi settings it had, so a device you removed since may still be able to join.</p>
-{{end}}<p>Check the access point first: that its cable runs only between the access point and the enforcer's access-point port, with nothing else plugged into the access point. A factory reset gives the access point a new key, which the enforcer refuses until it is set up again: see "If the enforcer was compromised", step 4, in the owner's guide. Then restart the enforcer, which clears this and sends your settings again.</p>
+{{end}}<p>Check the access point first: that its cable runs only between the access point and the enforcer's access-point port, with nothing else plugged into the access point. A factory reset gives the access point a new key, which the enforcer refuses until it is set up again: see "If the enforcer was compromised", step 4, in the owner's guide. Then restart the enforcer: unplug its power, wait ten seconds and plug it back in. Your home networks stop working while it starts again. The restart clears this and sends your settings again.</p>
 </div>
-{{end}}
-{{with .Resolver}}<h2>Names and addresses</h2>
+{{end}}{{with .APFailing}}<div class="pending warn">
+{{range .}}<p>The enforcer could not send its Wi-Fi settings to the access point at {{.}} on its last try. Until it can, the access point keeps the settings it had, so a device you removed since may still be able to join.</p>
+{{end}}<p>Check that the access point is powered on and that its cable runs between it and the enforcer's access-point port. If it was factory reset, the enforcer refuses it until it is set up again: see "If the enforcer was compromised", step 4, in the owner's guide. The enforcer tries again every minute, and this goes away once a try succeeds.</p>
+</div>
+{{end}}{{with .Resolver}}<h2>Names and addresses</h2>
 <div class="pending warn">
 <p>The enforcer has stopped answering name lookups and handing out addresses on every home network: no device, agentOS included, gets a name answered, and a device that joins or renews gets no address. A device already joined keeps its address until its lease ends, within 12 hours. Your rules stay in force.</p>
 {{range .Strays}}<p>Interface {{.Iface}} holds the address {{.Addr}}, outside its network {{.Nets}}. Nothing in your rules put it there. The enforcer serves names and addresses again within 10 seconds of the last such address being removed.</p>
@@ -126,10 +129,15 @@
 {{end}}</table>{{else}}<p>None yet.</p>{{end}}
 
 {{with .Cards}}<h2>Wi-Fi</h2>
-<details><summary>Show the Wi-Fi networks and their passwords</summary>
+{{with $.NewCards}}<div class="pending">
+<p>New device Wi-Fi passwords to enter: {{.}}. Enter each one into its device from the card below, then confirm here.</p>
+<button class="act" data-action="wifi-entered" data-target="{{$.WiFiMark}}" data-rp="{{$.Name}}">I have entered them: confirm with your passkey</button>
+</div>
+{{end}}<details{{if $.NewCards}} open{{end}}><summary>Show the Wi-Fi networks and their passwords</summary>
 <p>The spaces in a password only group it for reading: do not type them.</p>
 {{range .}}<div class="pending">
-<p>{{.Title}}: network <span class="code">{{.SSID}}</span><br>Password: <span class="code">{{.Shown}}</span></p>
+{{if .New}}<p><strong>New: enter this password into the device.</strong></p>
+{{end}}<p>{{.Title}}: network <span class="code">{{.SSID}}</span><br>Password: <span class="code">{{.Shown}}</span></p>
 {{with .Note}}<p>{{.}}</p>
 {{end}}{{with .QR}}<svg class="qr" viewBox="0 0 {{.Size}} {{.Size}}" role="img" aria-label="Wi-Fi QR code"><path d="{{.Path}}"/></svg>
 {{end}}</div>
