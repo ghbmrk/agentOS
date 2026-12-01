@@ -94,9 +94,12 @@ UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
 
 
 def sbin_link(root):
+    """The /sbin link and an installed kernel the helper-site analysis covers (#6897, #6907). The other merged-/usr
+    links may be absent: the initrd makes them on every boot."""
     p = pathlib.Path(root) / "sbin"
     if not p.is_symlink():
         p.symlink_to("usr/sbin")
+    (pathlib.Path(root) / "usr/lib/modules/6.12.118+deb13-amd64").mkdir(parents=True, exist_ok=True)
 
 
 def nodump(root):
@@ -234,6 +237,8 @@ class TreeCheckTest(unittest.TestCase):
                     f = write(self.root, "%s/%s" % (d, name), body)
                     self.assertIn(name, " ".join(check.violations(self.root)))
                     f.unlink()
+        # A split-/usr /lib directory is refused itself (umh_violations, #6907 d); the merged tree has none.
+        shutil.rmtree(self.root / "lib")
         self.assertEqual(check.violations(self.root), [])
 
     # REQ: DEV-2, CH-9
@@ -2644,7 +2649,7 @@ class ConfigTest(unittest.TestCase):
             "mkosi.conf", "mkosi.configure", "mkosi.extra", "mkosi.finalize", "mkosi.pkgmngr", "mkosi.postinst",
             "mkosi.repart"], why)
         self.assertEqual(sorted(n for n in os.listdir(MK / "initrd") if n.startswith("mkosi.")),
-                         ["mkosi.conf", "mkosi.configure", "mkosi.finalize", "mkosi.postinst"], why)
+                         ["mkosi.conf", "mkosi.configure", "mkosi.extra", "mkosi.finalize", "mkosi.postinst"], why)
         # The two configs are held to one strict form, so this test never models mkosi's parser:
         # a non-blank line is a column-0 "#" comment, a column-0 [Section], a column-0 Key=value
         # (no "@", no space before "="), or an indented continuation while a setting is open (a
@@ -3677,7 +3682,8 @@ class ConfFilesTest(unittest.TestCase):
                     mv = m.world_writable_link(str(self.root), rel)
                     self.assertFalse(any("would move the mount" in x for x in mv), mv)
                     if rel in ("dev", "proc", "sys"):
-                        self.assertEqual(m.violations(self.root), [])
+                        # umh_violations refuses any link at the top of the root too (#6907 d), on its own terms.
+                        self.assertEqual([x for x in m.violations(self.root) if "(#6907)" not in x], [])
                 finally:
                     f.unlink()
 

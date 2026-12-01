@@ -1,0 +1,16 @@
+# IMG-usermode-helper-pins-fu (#6907 d): the root partition is writable and persists, and its top-level links
+# (/bin, /sbin, /lib, /lib64) are how the kernel's fixed helper paths (/sbin/request-key, /sbin/reboot, ...) and
+# every program a service names reach the verified /usr. On every boot, before switch-root, this puts back exactly
+# the merged-/usr links from the initrd's own list, so a link rewritten on the root does not outlive a reboot.
+# L+ replaces whatever is there, a directory included, and --root resolves every path inside /sysroot.
+# initrd.target requires it, so a boot where it fails goes to emergency.service, which reboots (mkosi.conf).
+[Unit]
+Description=Put back the root's merged-/usr links
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=initrd-root-fs.target
+Before=initrd.target initrd-parse-etc.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-tmpfiles --root=/sysroot --create /usr/lib/agentos/root-links.conf

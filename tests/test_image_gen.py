@@ -341,7 +341,7 @@ class GptAutoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.multiple(
                 finish, partition_table=lambda img: {"partitions": TABLE}, boot_files=lambda text: [],
                 usrhash=lambda text: H, verify_usr=lambda *a: None, slot_a_violations=lambda *a: [],
-                write_usr_list=usr_list, **ok):
+                root_links_violations=lambda tree: [], write_usr_list=usr_list, **ok):
             with self.assertRaises(SystemExit) as e:
                 finish.main(d, "1.0")
         self.assertIn("#5289", str(e.exception.code))

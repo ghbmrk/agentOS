@@ -2484,9 +2484,10 @@ class ImageTest(unittest.TestCase):
         # loaded, so logind's reboot never turns into a kexec); #6826: kernel.unprivileged_bpf_disabled the same way.
         # IMG-usermode-helper-pins (#6897): the same two times it prints each usermode helper's target: the built-in
         # sysctls, whether kernel.hotplug or /sys/kernel/uevent_helper exists (neither: CONFIG_UEVENT_HELPER is
-        # off), /sbin's link, for each module the image blocks for its helper whether it is loaded after a
+        # off), the root's merged-/usr links, for each module the image blocks for its helper whether it is loaded after a
         # modprobe of it, modprobe's dry run of one (its install line: the control that modprobe ran), and whether
-        # the command line carries cgroup_no_v1=all,named and a named cgroup v1 mount is refused.
+        # the command line carries cgroup_no_v1=all,named and a named cgroup v1 mount is refused. #6907 d: the counted
+        # boot replaces /sbin with a directory before it reboots, so the next boot's lines show the initrd put it back.
         d = self.dir / "isolate-in"
         d.mkdir(exist_ok=True)
         # IMG-seccomp-at-boot (#6881): the probe waits for the responder's seccomp check, which a stop would fail,
@@ -2496,7 +2497,8 @@ class ImageTest(unittest.TestCase):
             "\trm -f /run/hostcheck-seccomp.done; }\n"
             "settle\n"
             "if [ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then\n"
-            "\techo HOSTCHECK-ISOLATE counted; exec systemctl --no-block reboot\nfi\n"
+            "\techo HOSTCHECK-ISOLATE counted; rm /sbin && mkdir /sbin && : >/sbin/planted\n"
+            "\texec systemctl --no-block reboot\nfi\n"
             "MOR=/sys/firmware/efi/efivars/MemoryOverwriteRequestControl-e20939be-32d4-41be-a150-897f85d49829\n"
             "pair() { sha256sum 2>/dev/null </run/agentos-setup/page-ca | cut -c1-64; }\n"
             "say() { c=$(sha256sum 2>/dev/null </run/agentos-page-ca/authority.der | cut -c1-64); p=$(pair)\n"
@@ -2514,7 +2516,7 @@ class ImageTest(unittest.TestCase):
             "\techo \"HOSTCHECK-UMH $1 modprobe $(cat /proc/sys/kernel/modprobe 2>&1)"
             " poweroff $(cat /proc/sys/kernel/poweroff_cmd 2>&1) core $(cat /proc/sys/kernel/core_pattern 2>&1)"
             " hotplug $(ls -d /proc/sys/kernel/hotplug /sys/kernel/uevent_helper 2>/dev/null | wc -l)"
-            " sbin $(readlink /sbin) mods $(for m in drbd nfsd ocfs2_stackglue uvesafb binfmt_misc; do"
+            " links $(readlink /bin /sbin /lib /lib64 | tr '\\n' ,) mods $(for m in drbd nfsd ocfs2_stackglue uvesafb binfmt_misc; do"
             " /usr/sbin/modprobe -q $m 2>/dev/null; [ -e /sys/module/$m ] && printf L || printf -; done)"
             " dry $(/usr/sbin/modprobe -n -v binfmt_misc 2>&1 | grep -c '^install /bin/false')"
             " cgv1 $(grep -c 'cgroup_no_v1=all,named' /proc/cmdline) $(mkdir -p /run/agentos-cgv1 &&"
@@ -2572,7 +2574,7 @@ class ImageTest(unittest.TestCase):
         # steps, and no blocked module loaded.
         umh = re.findall(rb"HOSTCHECK-UMH ([^\r\n]*?) *\r?\n", console)
         self.assertEqual(umh, [b"%s modprobe /usr/sbin/modprobe poweroff /usr/sbin/poweroff core |/usr/bin/false"
-                               b" hotplug 0 sbin usr/sbin mods ----- dry 1 cgv1 1 refused" % w for w in (b"before", b"after")])
+                               b" hotplug 0 links usr/bin,usr/sbin,usr/lib,usr/lib64, mods ----- dry 1 cgv1 1 refused" % w for w in (b"before", b"after")])
         # MOR is set before the isolates and stays set through every step: the clear's unit is never stopped.
         self.assertNotEqual(steps[0][1], b"0", steps)
         self.assertEqual({x[1] for x in steps}, {steps[0][1]}, steps)

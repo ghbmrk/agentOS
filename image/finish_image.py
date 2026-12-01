@@ -644,7 +644,7 @@ def bluetooth_violations(names):
 
 # The initrd's own files that would give its systemd a unit, mount, device or partition no check here
 # or in mkosi.finalize reads (#5418; mkosi.finalize's tree check reads only the main tree). The initrd
-# is built from packages alone (it has no mkosi.extra), so each of these is refused whatever its content:
+# is built from packages and ROOT_LINKS_FILES alone, so each of these is refused whatever its content:
 # - a repart.d entry. In the initrd systemd-repart reads /sysusr's or /sysroot's definitions (repart.c,
 #   v257), which the disk checks above hold, but the initrd's own would be the first that
 #   systemd-repart.service's conditions see;
@@ -739,6 +739,30 @@ def initrd_tree(members):
         if link and link not in groups:
             groups[link] = path
     return tree, out
+
+
+# #6907 d: the initrd's own files that put back the root's merged-/usr links on every boot (mkosi.finalize
+# ROOT_LINKS): initrd/mkosi.extra's unit and the link that makes initrd.target require it, byte for byte, and
+# the tmpfiles list, which must be mkosi.finalize's root_links_conf(), so the links the tree check requires are
+# the ones put back.
+INITRD_EXTRA = MKOSI_CONF.parent / "initrd" / "mkosi.extra"
+ROOT_LINKS_UNIT = "usr/lib/systemd/system/agentos-root-links.service"
+ROOT_LINKS_FILES = (ROOT_LINKS_UNIT, "usr/lib/systemd/system/initrd.target.requires/agentos-root-links.service",
+                    "usr/lib/agentos/root-links.conf")
+
+
+def root_links_violations(tree):
+    """Each of ROOT_LINKS_FILES missing from, or not as built in, the unpacked initrd TREE (initrd_tree's)."""
+    out = []
+    for rel in ROOT_LINKS_FILES:
+        src = INITRD_EXTRA / rel
+        want = [stat.S_IFLNK, os.readlink(src).encode()] if src.is_symlink() else [stat.S_IFREG, src.read_bytes()]
+        if rel.endswith(".conf") and want[1] != finalize_module().root_links_conf().encode():
+            want = None
+        if tree.get(rel) != want:
+            out.append("%s: missing or changed; the initrd puts back the root's merged-/usr links on every boot "
+                       "(#6907)" % rel)
+    return out
 
 
 def initrd_violations(members):
@@ -1002,6 +1026,9 @@ def main(out, version, drivers_json=None):
         if p in initrd_files(text):
             members += check_initrd(p, data_, archive)
     check_initrd_tree(initrd_files(text), members)
+    bad = root_links_violations(initrd_tree(members)[0])
+    if bad:
+        sys.exit("the initrd would not put back the root's merged-/usr links (#6907): %s" % bad)
     roothash = usrhash(text)
     data, tree = out / ("agentos_%s.usr.raw" % version), out / ("agentos_%s.usr-verity.raw" % version)
     verify_usr(data, tree, roothash)
