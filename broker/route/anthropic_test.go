@@ -182,7 +182,8 @@ func TestAnthropicErrorTranslation(t *testing.T) {
 		Error struct{ Type, Code, Message string }
 	}
 	json.Unmarshal(Anthropic().Error(429, fixture(t, "anthropic_rate_limit.json")), &e)
-	if e.Error.Type != "rate_limit_error" || !strings.Contains(e.Error.Message, "rate limit") {
+	// The type and code survive; the provider's wording does not (R7).
+	if e.Error.Type != "rate_limit_error" || e.Error.Code != "rate_limit_error" || e.Error.Message != "provider error (HTTP 429)" {
 		t.Fatalf("%+v", e)
 	}
 	json.Unmarshal(Anthropic().Error(502, []byte("egress denied: x")), &e)

@@ -368,8 +368,13 @@ func TestFailoverStatuses(t *testing.T) {
 			Error struct{ Type, Message string }
 		}
 		json.Unmarshal(w.Body.Bytes(), &e)
-		if e.Error.Type != "invalid_request_error" || !strings.Contains(e.Error.Message, "alternate") {
+		// The guest keeps the type; the provider's wording goes only to
+		// the owner (R7).
+		if e.Error.Type != "invalid_request_error" || strings.Contains(e.Error.Message, "alternate") {
 			t.Fatalf("guest error %s", w.Body)
+		}
+		if d := r.lastDecision(); !strings.Contains(d.Reason, "alternate") {
+			t.Fatalf("owner decision %+v", d)
 		}
 	}
 }

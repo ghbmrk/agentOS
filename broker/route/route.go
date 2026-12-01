@@ -91,7 +91,11 @@ type lateError struct{ reason string }
 func (e lateError) Error() string { return "provider stream ended with an error: " + e.reason }
 
 // newLateError keeps the provider's type and message, clipped.
-func newLateError(typ, msg string) error {
+func newLateError(typ, msg string) error { return lateError{clipReason(typ, msg)} }
+
+// clipReason is the provider's type and message as the owner's reason,
+// clipped to maxLateReason bytes.
+func clipReason(typ, msg string) string {
 	r := msg
 	if typ != "" {
 		r = typ + ": " + msg
@@ -99,8 +103,55 @@ func newLateError(typ, msg string) error {
 	if len(r) > maxLateReason {
 		r = strings.ToValidUTF8(r[:maxLateReason], "")
 	}
-	return lateError{r}
+	return r
 }
+
+// providerReason is a provider's error body as the owner's reason: the
+// type and message of an error object (both providers use that shape), or
+// else the body itself, clipped. The guest never gets it (R7).
+func providerReason(body []byte) string {
+	var e struct {
+		Error *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Error != nil && (e.Error.Type != "" || e.Error.Message != "") {
+		return clipReason(e.Error.Type, e.Error.Message)
+	}
+	return clipReason("", strings.TrimSpace(string(body)))
+}
+
+// statusType is the OpenAI error type a guest's client expects for status.
+func statusType(status int) string {
+	switch {
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case status == http.StatusForbidden:
+		return "permission_error"
+	case status < 500:
+		return "invalid_request_error"
+	}
+	return "server_error"
+}
+
+// providerError is what the guest gets for a provider's error (R7): the
+// provider's status, a mapped type and a code from a fixed vocabulary, but
+// never the provider's wording, which can describe the owner's account
+// (quota, billing, key). That wording goes to the owner (providerReason).
+// A context overflow also names its code in the message, since some guest
+// clients decide to compact by matching the message alone.
+func providerError(status int, typ, code string) []byte {
+	msg := fmt.Sprintf("provider error (HTTP %d)", status)
+	if code == overflowCode {
+		msg += ": " + overflowCode
+	}
+	return apiError(msg, typ, code)
+}
+
+// overflowCode is the OpenAI code for a request over the model's context,
+// which guests branch on to compact (both providers map to it).
+const overflowCode = "context_length_exceeded"
 
 // Route is one way to serve a class: a provider and its model.
 type Route = routerule.Route
@@ -647,11 +698,16 @@ func (r *Router) serve(c caller, w http.ResponseWriter, req *http.Request) {
 				soonest = a.until
 			}
 			d.Outcome, d.Status, d.Reason = Failover, a.status, "route exhausted or unavailable"
+			if why := providerReason(a.body); why != "" {
+				d.Reason += fmt.Sprintf(": %q", why)
+			}
 			r.audit(c, d)
 			exhausted++
 			failed = append(failed, failedAttempt(rt.Provider, a))
 			last = a
-			last.provider = p
+			if last.provider == nil {
+				last.provider = p
+			}
 			continue
 		}
 		d.Outcome, d.Status, d.Usage, d.Reason = Served, a.status, a.usage, a.reason
@@ -727,8 +783,8 @@ type attempt struct {
 	cancelled bool
 	until     time.Time
 	usage     *Usage
-	provider  Provider
-	reason    string // a late provider error's wording (lateError)
+	provider  Provider // translates body for the guest (routerError when the router wrote it)
+	reason    string   // a late provider error's wording (lateError)
 }
 
 // try sends one call and, unless it fails over or the proxy denied it,
@@ -788,6 +844,9 @@ func (r *Router) try(ctx context.Context, upstream http.Handler, w http.Response
 		// The provider's answer to this request; not the route's fault.
 		a.body, _ = io.ReadAll(io.LimitReader(body, 64<<10))
 		r.writeError(w, resp.StatusCode, nil, p, a.body)
+		if why := providerReason(a.body); why != "" {
+			a.reason = fmt.Sprintf("provider error: %q", why)
+		}
 		return a
 	}
 
@@ -807,6 +866,7 @@ func (r *Router) try(ctx context.Context, upstream http.Handler, w http.Response
 				a.status = 529
 			}
 			a.body = apiError("provider stream failed", "server_error", "")
+			a.provider = routerError{p}
 			a.usage = &Usage{OutputChars: u.OutputChars}
 			return fail()
 		}
@@ -847,9 +907,16 @@ func (r *Router) try(ctx context.Context, upstream http.Handler, w http.Response
 	return a
 }
 
+// routerError is the Provider of an attempt whose error body the router
+// wrote itself, so the guest gets it as written.
+type routerError struct{ Provider }
+
+func (routerError) Error(_ int, body []byte) []byte { return body }
+
 // writeError gives the guest an error in the OpenAI shape. A provider's
-// error is translated by p; the proxy's own plain-text denials (p nil) and
-// anything else not already in that shape are wrapped.
+// error is translated by p; the proxy's own plain-text denials (p nil) keep
+// their wording, and anything else not already in that shape is wrapped
+// generically, so a provider cannot pose as a denial (R7).
 func (r *Router) writeError(w http.ResponseWriter, status int, hdr http.Header, p Provider, body []byte) {
 	var out []byte
 	if p != nil {
@@ -857,19 +924,10 @@ func (r *Router) writeError(w http.ResponseWriter, status int, hdr http.Header, 
 	}
 	if !isAPIError(out) {
 		msg := strings.TrimSpace(string(body))
-		if len(msg) > 200 || msg == "" || !strings.HasPrefix(msg, "egress denied:") {
+		if p != nil || len(msg) > 200 || msg == "" || !strings.HasPrefix(msg, "egress denied:") {
 			msg = fmt.Sprintf("upstream error (HTTP %d)", status)
 		}
-		typ := "server_error"
-		switch {
-		case status == http.StatusTooManyRequests:
-			typ = "rate_limit_error"
-		case status == http.StatusForbidden:
-			typ = "permission_error"
-		case status < 500:
-			typ = "invalid_request_error"
-		}
-		out = apiError(msg, typ, "")
+		out = apiError(msg, statusType(status), "")
 	}
 	if v := hdr.Get("Retry-After"); v != "" {
 		w.Header().Set("Retry-After", v)
