@@ -3,7 +3,6 @@ package route
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -110,7 +109,14 @@ func (openAI) Stream(dst io.Writer, flush func(), src io.Reader, _ string, inclu
 			if err != nil {
 				return u, err
 			}
-			return u, errors.New("provider stream ended with an error chunk")
+			var e struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(c.Error, &e) != nil {
+				e.Message = string(c.Error)
+			}
+			return u, newLateError(e.Type, e.Message)
 		}
 		for _, ch := range c.Choices {
 			u.OutputChars += ch.Delta.chars()
