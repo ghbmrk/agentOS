@@ -1682,8 +1682,14 @@ class SeccompCheckTest(unittest.TestCase):
                                                      for pid, v in settles.items()) + f"echo x >>{d}/slept\n")
             sleep.chmod(0o755)
             stub_journal(d)
+            journalctl = pathlib.Path(d, "journalctl")
+            journalctl.write_text(f'#!/bin/sh\necho "$*" >>{d}/journalctl.args\necho "a line"\n')
+            journalctl.chmod(0o755)
             p = subprocess.run(["/bin/sh", str(IMAGE_DIR / "responder.sh")], input="", capture_output=True, text=True,
                                timeout=60, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": str(root)})
+            args = pathlib.Path(d, "journalctl.args")
+            self.journal = args.read_text().splitlines() if args.exists() else []
+            self.diag = [ln for ln in p.stdout.splitlines() if ln.startswith("HOSTCHECK-DIAG seccomp ")]
             self.slept = len(pathlib.Path(d, "slept").read_text().split()) if pathlib.Path(d, "slept").exists() else 0
             self.assertTrue((root / "run/hostcheck-seccomp.done").exists(), "no end mark")
         lines = [ln for ln in p.stdout.splitlines() if ln.startswith("HOSTCHECK-SECCOMP")]
@@ -1958,6 +1964,19 @@ class SeccompCheckTest(unittest.TestCase):
                 got = self.check(dict(self.core({101: 2}), **link), after={"agentos-link.service": ("inv-2", sub)},
                                  states={"agentos-link.service": sub})[1]
                 self.assertEqual(got, ["HOSTCHECK-SECCOMP-FAILED " + e for e in errors])
+        # #6990 (Security at 48fd8b8f): the state read when its processes were gone fails it, though list-units
+        # read it running again by the end, and it fails once when both read it looping, listed or not.
+        for name in ("agentos-link.service", "run-u7.service"):
+            for final in ("running", "auto-restart"):
+                with self.subTest(name=name, final=final):
+                    units = dict(self.core({101: 2}), **{name: ("/system.slice/" + name, {501: None})})
+                    lines, errors = self.check(units, after={name: ("inv-2", "auto-restart")}, states={name: final},
+                                               listed={"agentosd.service": 1, "agentos-link.service": 1})
+                    self.assertEqual(errors, [f"HOSTCHECK-SECCOMP-FAILED {name} is auto-restart"])
+                    self.assertTrue(lines[-1].startswith("HOSTCHECK-SECCOMP checked, 1 failed: "), lines)
+                    # Why, from PID 1's own lines about it alone: nothing the service wrote reaches the console.
+                    self.assertEqual([a for a in self.journal if "-n 5" in a], [f"-q -b _PID=1 UNIT={name} -o cat -n 5"])
+                    self.assertIn(f"HOSTCHECK-DIAG seccomp {name}: a line", self.diag)
         self.assertEqual(self.check(self.core({101: None}), after={"agentosd.service": ("inv-2", "dead")})[1],
                          ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
 

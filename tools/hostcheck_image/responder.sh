@@ -118,6 +118,13 @@ procs() {
 	done
 }
 fail() { echo "HOSTCHECK-SECCOMP-FAILED $*"; failed=$((failed + 1)); }
+# failstate UNIT SUBSTATE: fail a service that loops or died, with why: its result and PID 1's last lines about it
+# (the manager's own, so no text the service wrote reaches the console).
+failstate() {
+	fail "$1 is $2"
+	echo "HOSTCHECK-DIAG seccomp $1 $(systemctl show -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -- "$1" | tr '\n' ' ')"
+	journalctl -q -b _PID=1 UNIT="$1" -o cat -n 5 2>&1 | sed "s/^/HOSTCHECK-DIAG seccomp $1: /"
+}
 seccomp() {
 	r=${HOSTCHECK_SECCOMP_ROOT:-}
 	rm -f "$r/run/hostcheck-seccomp.done"
@@ -166,11 +173,16 @@ seccomp() {
 			# A listed service whose processes all exited before they were read: the core fails; another fails
 			# unless it ended cleanly (dead or exited), and one that looped or died fails below, by its state.
 			case " $gone " in *" $u "*) ;; *)
-				if [ "$u" = agentosd.service ]; then
+				sub=
+				case $u in *.service) sub=$(prop SubState "$u") ;; esac
+				case $sub in
+				auto-restart* | failed*) gone="$gone $u"; failstate "$u" "$sub" ;;
+				*) if [ "$u" = agentosd.service ]; then
 					fail "$u has no process"
 				elif [ -n "$w" ]; then
-					case $(prop SubState "$u") in dead | exited | auto-restart* | failed) ;; *) fail "$u has no process" ;; esac
+					case $sub in dead | exited) ;; *) fail "$u has no process" ;; esac
 				fi ;;
+				esac ;;
 			esac
 			[ -n "$w" ] || { checked="$checked $u:${mark}exited"; continue; }
 		fi
@@ -188,9 +200,7 @@ seccomp() {
 	for us in $(systemctl list-units --all --type=service --plain --no-legend |
 		awk '$1 !~ /\./ { $1 = ""; $0 = $0 } $4 ~ /^(auto-restart|failed)/ { print $1 "=" $4 }'); do
 		case " $gone " in *" ${us%%=*} "*) continue ;; esac
-		fail "${us%%=*} is ${us#*=}"
-		echo "HOSTCHECK-DIAG seccomp ${us%%=*} $(systemctl show -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -- "${us%%=*}" | tr '\n' ' ')"
-		journalctl -q -b -u "${us%%=*}" -o cat -n 5 2>&1 | sed "s/^/HOSTCHECK-DIAG seccomp ${us%%=*}: /"
+		failstate "${us%%=*}" "${us#*=}"
 	done
 	echo "HOSTCHECK-SECCOMP checked, $failed failed:$checked"
 	true 2>/dev/null >"$r/run/hostcheck-seccomp.done"
