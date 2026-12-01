@@ -496,15 +496,22 @@ func TestARestrictedClockDoesNotStretchTheWait(t *testing.T) {
 		t.Fatalf("answer past the wait: %q", out)
 	}
 
-	// After a restart the reading is gone: wait for trusted time.
+	// After a restart its reading is gone: a dated question runs its wait
+	// again from loading, plus MaxWidth, on the monotonic clock
+	// (L3 delta on #7001).
 	r.set(func() { r.noStart = false })
 	r.ask("lin3", "b", slot())
 	r.set(func() { r.noStart = true })
 	r.open()
-	r.advance(time.Hour)
+	r.advance(30*time.Minute + DefaultMaxWidth - time.Second)
 	r.b.Tick(context.Background())
-	if st := r.status("lin3", "b"); st.State != Held {
-		t.Fatalf("loaded question lapsed on a restricted clock: %+v", st)
+	if st := r.status("lin3", "b"); st.State == Defaulted {
+		t.Fatalf("loaded question lapsed before its wait and MaxWidth: %+v", st)
+	}
+	r.advance(time.Second)
+	r.b.Tick(context.Background())
+	if st := r.status("lin3", "b"); st.State != Defaulted {
+		t.Fatalf("loaded question not lapsed after its wait and MaxWidth: %+v", st)
 	}
 	// One texted after the restart counts again.
 	r.set(func() { r.noStart = false })

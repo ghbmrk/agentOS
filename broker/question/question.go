@@ -494,8 +494,12 @@ func New(cfg Config) (*Book, error) {
 			if e.State == Held && !e.texted() {
 				e.askedMono, e.askMono, e.askLoaded = m, true, true
 			}
-			if e.State == Waiting && e.Deadline.IsZero() {
-				e.sentMono, e.monoSet = m, true // texted with no known start
+			if e.State == Waiting {
+				// Every waiting question, dated or not, runs its wait again
+				// on the monotonic clock from loading, so one dated before a
+				// reboot still defaults if no reading is dated this boot
+				// (L3 delta on #7001); its span is unknown (MaxWidth).
+				e.sentMono, e.monoSet, e.spanSet = m, true, false
 			}
 		}
 		for i := range b.sends {

@@ -3,6 +3,7 @@ package question
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -253,5 +254,29 @@ func TestTIM1BadReadingHasNoStart(t *testing.T) {
 		if got := r.texts(); len(got) != 1 || !strings.Contains(got[0], "within 30 minutes") {
 			t.Fatalf("%s: texts %q, want the wait", name, got)
 		}
+	}
+}
+
+// L3 delta on #7001 and Security R3: a question dated and texted before a
+// reboot, reopened under a reading wider than MaxWidth (an offline boot's
+// floor-pinned start), defaults on the monotonic clock after its wait plus
+// MaxWidth from loading, and not a second before.
+func TestTIM1LoadedDatedQuestionDefaultsOnAWideBoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "questions.json")
+	r := newRig(t, func(c *Config) { c.Quiet, c.Path = nil, path })
+	if st := r.ask("lin1", "q1", slot()); st.Deadline.IsZero() {
+		t.Fatalf("not dated before the reboot: %+v", st)
+	}
+	r.set(func() { r.early, r.mono = 5*time.Hour, 0 })
+	r.open()
+	r.advance(30*time.Minute + DefaultMaxWidth - time.Second)
+	r.b.Tick(context.Background())
+	if st := r.status("lin1", "q1"); st.State == Defaulted {
+		t.Fatalf("defaulted before wait and MaxWidth from loading: %+v", st)
+	}
+	r.advance(time.Second)
+	r.b.Tick(context.Background())
+	if st := r.status("lin1", "q1"); st.State != Defaulted {
+		t.Fatalf("never defaulted on a wide boot: %+v", st)
 	}
 }
