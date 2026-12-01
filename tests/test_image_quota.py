@@ -134,7 +134,11 @@ class NoQuotaOffTest(unittest.TestCase):
         dirs = ["%s.d" % n for n in finalize.unit_dropin_names("agentosd.service")] + ["service.d"]
         self.assertIn("agentosd.service.d", dirs)
         found = sorted(str(f.relative_to(ROOT)) for d in dirs for f in IMG.rglob(d))
-        self.assertEqual(found, [])
+        # The one exception: service.d holds every service's bpf() denial (#6836) and nothing else.
+        self.assertEqual(found, ["image/mkosi/mkosi.extra/usr/lib/systemd/system/service.d"])
+        bpf = IMG / "mkosi/mkosi.extra" / finalize.BPF_DROPIN
+        self.assertEqual(sorted(found and (ROOT / found[0]).iterdir()), [bpf])
+        self.assertEqual(tuple(finalize.config_lines(bpf.read_bytes())), finalize.BPF_LINES)
 
 
 class BootReportQuotaTest(unittest.TestCase):

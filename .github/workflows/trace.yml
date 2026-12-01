@@ -46,7 +46,7 @@ jobs:
     permissions:
       contents: write # push the bot/trace branch (never main)
       pull-requests: write # open, auto-merge or close its PR
-      actions: write # dispatch ci.yml on the branch
+      actions: write # dispatch ci.yml on the branch, or trace.yml on main when main moved
     env:
       # BOT_PR_TOKEN (optional; decision #1769): a token whose pushes start
       # pull_request workflows normally. Without it the job uses GITHUB_TOKEN as before.
@@ -65,6 +65,15 @@ jobs:
           path: ${{ runner.temp }}/trace
       - name: Open or update the TRACE.md PR if changed
         run: |
+          # TRACE.md describes the commit generate ran on. If main moved since, committing it onto the new
+          # main would claim that tree's coverage without having read it (#6889: generated at 930e692,
+          # committed onto ed7936a). Skip and regenerate at the new main instead; the concurrency group
+          # queues that run behind this one.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::notice::main moved from ${GITHUB_SHA::7} to $(git rev-parse --short HEAD); re-running trace.yml on main"
+            gh workflow run trace.yml --ref main
+            exit 0
+          fi
           cp "$RUNNER_TEMP/trace/TRACE.md" TRACE.md
           if git diff --quiet -- TRACE.md; then
             echo "TRACE.md unchanged"
