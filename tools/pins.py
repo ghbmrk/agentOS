@@ -60,7 +60,13 @@ CURL = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "
 # another behind it falls through within about 20 s (CI-hostcheck-mirror-bound, #5470); the last
 # source keeps the full schedule, 9 tries over up to 255 s of waits (CI-hostcheck-fetch-retry, #5321).
 RETRY = {"fallthrough": (2, 20), "last": (8, 600)}
-CURL_HTTP_ERROR = 22  # curl -f's exit for an HTTP status of 400 or more; every other failure is transport
+CURL_HTTP_ERROR = 22  # curl -f's exit for an HTTP status of 400 or more
+# curl exits that mean the network failed in passing, so a later try may succeed: proxy or host name
+# not resolved (5, 6), no connection (7), an HTTP/2 or HTTP/3 framing error (16, 92, 95), a transfer
+# cut short (18), a timeout or a stall under --speed-limit (28), a TLS handshake cut off (35), an
+# empty reply (52), a send or receive failure (55, 56). Every other exit (a certificate that does not
+# verify (60), a malformed URL (3), a local write error (23), too many redirects (47) ...) fails at once.
+CURL_TRANSPORT = frozenset((5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92, 95))
 sleep, clock = time.sleep, time.monotonic  # tests replace both
 
 # Files whose fetch sites are not pinned downloads: the count, and why.
@@ -718,9 +724,12 @@ def attempt(url, dest):
 
 
 def transient(rc, code):
-    """True for a failure worth another try: transport (curl failed before or apart from an HTTP error
-    status), or the host saying to come back (408, 429, any 5xx, 618 and the like included)."""
-    return rc != CURL_HTTP_ERROR or code in (408, 429) or code >= 500
+    """True for a failure worth another try: a passing network failure (CURL_TRANSPORT, an allowlist,
+    so an exit not named there is never retried), or the host saying to come back (HTTP 408, 429, any
+    5xx, 618 and the like included)."""
+    if rc == CURL_HTTP_ERROR:
+        return code in (408, 429) or code >= 500
+    return rc in CURL_TRANSPORT
 
 
 def download(url, dest, bound="last"):

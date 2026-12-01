@@ -15,6 +15,7 @@ import io
 import os
 import pathlib
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -256,7 +257,10 @@ class FetchLayer(unittest.TestCase):
     def test_only_transport_and_come_back_statuses_are_retried(self):
         for rc, code, retried in [(7, 0, True), (28, 0, True), (56, 200, True), (22, 500, True), (22, 503, True),
                                   (22, 618, True), (22, 408, True), (22, 429, True), (22, 404, False),
-                                  (22, 403, False), (22, 410, False)]:
+                                  (22, 403, False), (22, 410, False),
+                                  # Lens on #7025: only the transport allowlist retries; any other exit fails at once.
+                                  (60, 0, False), (3, 0, False), (23, 200, False), (47, 301, False), (1, 0, False),
+                                  (2, 0, False), (26, 0, False), (77, 0, False), (99, 0, False), (-9, 0, False)]:
             with self.subTest(rc=rc, code=code):
                 self.assertEqual(pins.transient(rc, code), retried)
 
@@ -409,6 +413,44 @@ class FetchOverHTTP(unittest.TestCase):
         self.assertIn("hashes to", err)
         rc, served, err, mirror = self.fetch([200], mirror=[404], pin="0" * 64)
         self.assertEqual((rc, mirror, served), (1, [404], [200]), err)
+
+    def test_a_certificate_that_does_not_verify_is_tried_once(self):
+        # Lens on #7025: curl exit 60 is not transport, so the full schedule never runs on it.
+        with tempfile.TemporaryDirectory() as d:
+            key, crt = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
+            made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                                   "-out", crt, "-days", "1", "-subj", "/CN=127.0.0.1"], capture_output=True)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            hits = []
+
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    hits.append(1)
+                    self.send_response(200)
+                    self.end_headers()
+
+                def log_message(self, *a):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(crt, key)
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                tries = []
+                real = pins.attempt
+                with mock.patch.object(pins, "sleep", lambda s: None), \
+                        mock.patch.object(pins, "attempt", lambda u, dest: tries.append(real(u, dest)) or tries[-1]), \
+                        mock.patch.dict(os.environ, {"PATH": os.environ["PATH"], "HOME": d}, clear=True), \
+                        mock.patch("sys.stderr", io.StringIO()):
+                    ok = pins.download("https://127.0.0.1:%d/k.deb" % srv.server_port, os.path.join(d, "out"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        self.assertFalse(ok)
+        self.assertEqual(tries, [(60, 0)])
+        self.assertEqual(hits, [])
 
     def test_curl_reads_no_curlrc(self):
         # #5525: a .curlrc asking to retry every error would retry a 404 mirror; -q first ignores it.
