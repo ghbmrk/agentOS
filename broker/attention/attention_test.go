@@ -16,6 +16,9 @@ import (
 
 var t0 = time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
 
+// farHead is a log head no test record reaches, for tests not about it.
+func farHead() time.Time { return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC) }
+
 // memStore is a Store in memory.
 type memStore struct{ b []byte }
 
@@ -24,7 +27,7 @@ func (m *memStore) Save(b []byte) error   { m.b = append([]byte(nil), b...); ret
 
 func newOpt(t *testing.T, st Store, mod func(*Config)) *Optimizer {
 	t.Helper()
-	cfg := Config{Store: st, UserContent: func(string) bool { return false }}
+	cfg := Config{Store: st, UserContent: func(string) bool { return false }, Head: farHead}
 	if mod != nil {
 		mod(&cfg)
 	}

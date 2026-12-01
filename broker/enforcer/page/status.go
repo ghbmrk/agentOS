@@ -270,6 +270,14 @@ type Edge interface {
 type AccessPoints interface {
 	Points() []APState
 	Cards() []WiFiCard
+	// Fresh is the mark of the device passwords not yet confirmed as
+	// entered, the cards Cards marks New (#6019): 0 when there are none.
+	// It grows each time another device gets a password.
+	Fresh() uint64
+	// Entered confirms the device passwords waiting at mark as entered,
+	// so their cards are no longer marked. It refuses a mark that is not
+	// Fresh's: another device got a password since home showed it.
+	Entered(mark uint64) error
 }
 
 // APState is one access point's last push, as the daemon's push.Watch
@@ -282,6 +290,10 @@ type APState struct {
 	// the settings it had, a revoked Wi-Fi password included.
 	Stalled   bool
 	Abandoned int
+	// Failing is a last push that failed for another reason (#6016): the
+	// access point unplugged, its host key changed, its login refused. It
+	// too keeps the settings it had until a push gets through.
+	Failing bool
 }
 
 // WiFiCard is one network's or one device's Wi-Fi card (ap.Card): Shown
@@ -291,12 +303,16 @@ type WiFiCard struct {
 	Network               string // ap.NetSetup, policy.NetOwner, NetHousehold or NetGuests; "" for a device
 	Device                string // the device's id, for a device's card
 	SSID, Shown, Note, QR string
+	// New marks a device's card whose password the owner has not yet
+	// confirmed as entered (#6019).
+	New bool
 }
 
 // plainCard is a Wi-Fi card as home draws it: a device's id in printable
 // ASCII and the QR code as an SVG path.
 type plainCard struct {
 	Title, SSID, Shown, Note string
+	New                      bool
 	QR                       *qrPath
 }
 
@@ -319,7 +335,7 @@ func plainCards(cs []WiFiCard) []plainCard {
 		// The SSIDs come from the enforcer's setup and the password and
 		// note from ap, so only a device's id, which the core may have
 		// proposed, is quoted; the template escapes them all.
-		pc := plainCard{Title: title, SSID: c.SSID, Shown: c.Shown, Note: c.Note}
+		pc := plainCard{Title: title, SSID: c.SSID, Shown: c.Shown, Note: c.Note, New: c.New && c.Network == ""}
 		if code, err := qrOf(c.QR); err == nil {
 			// One rectangle per run of dark modules in a row.
 			var b strings.Builder
@@ -355,6 +371,7 @@ const (
 	ActFreshDay    = "fresh-day"    // approve a fresh byte-cap day, after the wait
 	ActCancelFresh = "cancel-fresh" // cancel a fresh day waiting
 	ActLiftEdge    = "lift-edge"    // lift the edge's cut
+	ActWiFiEntered = "wifi-entered" // confirm the new device Wi-Fi passwords entered (target: AccessPoints.Fresh)
 )
 
 var (
@@ -366,6 +383,8 @@ var (
 	errNoFresh    = errors.New("no fresh day is waiting")
 	errStarting   = errors.New("the fresh day is starting, so it can no longer be cancelled")
 	errNotCut     = errors.New("the edge is not cut")
+	errNoNewCards = errors.New("no new device Wi-Fi password is waiting to be entered")
+	errCardsMoved = errors.New("a device got a new Wi-Fi password since this page was drawn; open the home page again")
 )
 
 // stateChallenge checks that action can be drawn on the enforcer's state
@@ -421,6 +440,21 @@ func (s *Server) stateChallenge(action, target string) (ok bool, code int, err e
 			return true, http.StatusConflict, errNotCut
 		}
 		return true, http.StatusOK, nil
+	case ActWiFiEntered:
+		if s.cfg.AccessPoints == nil {
+			return true, http.StatusNotFound, errMalformed
+		}
+		mark, err := strconv.ParseUint(target, 10, 64)
+		if err != nil {
+			return true, http.StatusBadRequest, errMalformed
+		}
+		switch now := s.cfg.AccessPoints.Fresh(); {
+		case now == 0:
+			return true, http.StatusNotFound, errNoNewCards
+		case now != mark:
+			return true, http.StatusConflict, errCardsMoved
+		}
+		return true, http.StatusOK, nil
 	}
 	return false, 0, nil
 }
@@ -446,6 +480,9 @@ func (s *Server) stateAct(c *challenge, sig []byte) (res map[string]any, err err
 		}
 	case ActLiftEdge:
 		err = s.cfg.Edge.LiftEdge()
+	case ActWiFiEntered:
+		mark, _ := strconv.ParseUint(c.target, 10, 64) // checked when drawn
+		err = s.cfg.AccessPoints.Entered(mark)
 	}
 	return res, err
 }
@@ -479,13 +516,36 @@ func (s *Server) status() map[string]any {
 	}
 	if s.cfg.AccessPoints != nil {
 		var stalled []APState
+		var failing []string
 		for _, p := range s.cfg.AccessPoints.Points() {
-			if p.Stalled {
+			switch {
+			case p.Stalled:
 				p.Addr = ascii(p.Addr)
 				stalled = append(stalled, p)
+			case p.Failing:
+				failing = append(failing, ascii(p.Addr))
 			}
 		}
-		out["APStalled"], out["Cards"] = stalled, plainCards(s.cfg.AccessPoints.Cards())
+		cards := plainCards(s.cfg.AccessPoints.Cards())
+		mark := s.cfg.AccessPoints.Fresh()
+		if mark == 0 {
+			// No confirm can be drawn, so no card is marked for one.
+			for i := range cards {
+				cards[i].New = false
+			}
+		}
+		out["APStalled"], out["APFailing"], out["Cards"] = stalled, failing, cards
+		if mark != 0 {
+			var titles []string
+			for _, c := range cards {
+				if c.New {
+					titles = append(titles, c.Title)
+				}
+			}
+			if titles != nil {
+				out["NewCards"], out["WiFiMark"] = strings.Join(titles, ", "), strconv.FormatUint(mark, 10)
+			}
+		}
 	}
 	if s.cfg.Resolver != nil {
 		r := s.cfg.Resolver.Stopped()

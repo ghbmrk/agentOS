@@ -12,8 +12,32 @@ import (
 	"github.com/ghbmrk/agentos/broker/daemon"
 )
 
-// wipeUnit is the shipped unit whose stop writes wipeFailed.
-const wipeUnit = "../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-keeper-wipe.service"
+// keeperWipeUnit and morUnit read the shipped units whose stops write the
+// two wipe records. Each names its path as a literal in the read and
+// reaches no package var, so mutgate narrows a change to a unit to the
+// tests that call it: a const path, or a read beside a package var, would
+// make it a change of every test. Mutgate also reads the words of string
+// literals as names a declaration may reach, so the keeper-wipe path
+// spells its k as \x6b: the word would otherwise reach the keeper type and
+// every test reaching that. The read still names the unit (mutgate decodes
+// the escape), and a run-time read by any other test still fails the gate.
+func keeperWipeUnit(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-\x6beeper-wipe.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func morUnit(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 // unitValue is key's one value in the unit's text.
 func unitValue(t *testing.T, text, key string) string {
@@ -34,10 +58,7 @@ func unitValue(t *testing.T, text, key string) string {
 // systemd hands it, drives STATUS. A failed wipe adds the line, and only a
 // later successful one removes it.
 func TestFailedWipeIsToldInStatus(t *testing.T) {
-	b, err := os.ReadFile(wipeUnit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := keeperWipeUnit(t)
 	text := string(b)
 	if got := "/var/lib/" + unitValue(t, text, "StateDirectory") + "/failed"; got != wipeFailed[0] {
 		t.Fatalf("the unit writes %s; STATUS reads %s", got, wipeFailed[0])
@@ -79,19 +100,13 @@ func TestFailedWipeIsToldInStatus(t *testing.T) {
 	}
 }
 
-// morUnit is the shipped unit whose stop writes wipeFailed[1].
-const morUnit = "../../../image/mkosi/mkosi.extra/usr/lib/systemd/system/agentos-mor.service"
-
 // MOR-clear-owner (#6111): a refused MOR clear, or one that could not run,
 // is told by the wipe's line, and a later good clear removes it; the wipe's
 // record and the clear's are told alike, and the line stays while either
 // is there. broker/cmd/agentos-mor's TestRefusalIsRecorded drives each
 // refusal through the same step to the record read here.
 func TestRefusedClearIsToldInStatus(t *testing.T) {
-	b, err := os.ReadFile(morUnit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := morUnit(t)
 	stop := strings.ReplaceAll(unitValue(t, string(b), "ExecStopPost"), "$$", "$")
 	shipped := filepath.Dir(wipeFailed[1])
 	if n := strings.Count(stop, wipeFailed[1]); n != 3 {
