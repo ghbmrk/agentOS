@@ -57,11 +57,12 @@ class RecordsMerged(unittest.TestCase):
         git(self.r, "checkout", "-q", "pr")
 
     def merged(self, answers):
-        """records_merged of pr into main, with `_records` answering answers[side] ('merge' or 'base')."""
+        """records_merged of pr into main, with `_records` answering answers[side] ('merge', 'own' when the merge is
+        read with the PR's tools, or 'base')."""
         base = git(self.r, "rev-parse", "main")
         calls = []
-        def fake(cwd, treeish, tmp):
-            side = "base" if treeish == "main" else "merge"
+        def fake(cwd, treeish, tmp, tools=None):
+            side = "base" if treeish == "main" else "own" if tools else "merge"
             calls.append(side)
             return set(answers.get(side, ()))
         with mock.patch.object(premerge, "_records", fake):
@@ -104,7 +105,7 @@ class RecordsMerged(unittest.TestCase):
             if argv[:2] == ["git", "merge-tree"]:
                 return subprocess.CompletedProcess(argv, 128, b"", b"fatal: unable to write object\n")
             return real(argv, *a, **kw)
-        with mock.patch.object(premerge, "_records", lambda *a: set()), mock.patch.object(premerge.subprocess, "run", run), \
+        with mock.patch.object(premerge, "_records", lambda *a, **k: set()), mock.patch.object(premerge.subprocess, "run", run), \
                 self.assertRaises(subprocess.CalledProcessError):
             premerge.records_merged(self.r, "pr", "main")
 
@@ -120,7 +121,7 @@ class RecordsMerged(unittest.TestCase):
         self.commit("record")
         self.on_main("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 3\n}\n")
         trees = []
-        def fake(cwd, treeish, tmp):
+        def fake(cwd, treeish, tmp, tools=None):
             trees.append(treeish)
             return {PROBLEM} if treeish != "main" else set()
         with mock.patch.object(premerge, "_records", fake):
@@ -130,7 +131,8 @@ class RecordsMerged(unittest.TestCase):
         self.assertEqual(git(self.r, "show", f"{merge}:broker/p/MUTANTS-EQUIVALENT"), "# proofs\n# one more")
 
     def test_a_pr_changing_the_check_holds_until_main_is_merged_in(self):
-        for tool in premerge.RECORDS_TOOLS:
+        # Only the lister is outside the gate files now: a gate-file check reads main's moves itself (#7013, below).
+        for tool in [f for f in premerge.RECORDS_TOOLS if not premerge.MARK_PATHS.fullmatch(f)]:
             with self.subTest(tool):
                 git(self.r, "checkout", "-q", "main")
                 git(self.r, "branch", "-q", "-D", "pr")
@@ -175,20 +177,25 @@ class RecordsMerged(unittest.TestCase):
                 self.assertEqual(self.merged({"merge": {PROBLEM}})[0],
                                  ("needs-records broker/p/MUTANTS-EQUIVALENT", [PROBLEM]))
 
-    def test_main_changing_and_restoring_a_record_still_owes_a_main_merge(self):
-        # CI ran on a merge with main as it was at the push: a record main changed, then restored, was read then.
+    def test_main_changing_and_restoring_a_record_is_still_read_with_the_prs_check(self):
+        # CI ran on a merge with main as it was at the push: a record main changed, then restored, owes a read, and
+        # the gate makes it with the PR's own check (#7013); merging main in returns to the CI read (#6718).
         self.tool_pr()
         self.on_main("broker/p/a.go", "package p // changed\n")
         self.on_main("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 1\n}\n")
-        self.assertEqual(self.merged({}), (("needs-main-merge tools/mutgate.py", []), []))
+        self.assertEqual(self.merged({}), ((None, []), ["own"]))
+        self.assertEqual(self.merged({"own": {PROBLEM}}),
+                         (("needs-records broker/p/MUTANTS-EQUIVALENT", [PROBLEM]), ["own", "base"]))
         git(self.r, "merge", "-q", "--no-edit", "main")
         self.assertEqual(self.merged({"merge": {PROBLEM}}), ((None, []), []))
 
-    def test_code_under_a_record_only_the_pr_adds_owes_a_main_merge(self):
+    def test_code_under_a_record_only_the_pr_adds_is_read_with_the_prs_check(self):
         self.write("broker/q/MUTANTS-EQUIVALENT", "# new\n")
         self.tool_pr()
         self.on_main("broker/q/b.go", "package q // changed under the PR's new record\n")
-        self.assertEqual(self.merged({})[0], ("needs-main-merge tools/mutgate.py", []))
+        self.assertEqual(self.merged({})[1], ["own"])
+        self.on_main("broker/r/c.go", "package r // no record on either side\n")
+        self.assertEqual(self.merged({}), ((None, []), ["own"]))
 
     def test_a_pr_changing_the_records_proof_is_read_with_bases_copy(self):
         # The route rests on ci.yml running the PR's copy in test_every_record_in_the_repository_resolves: a PR that
@@ -212,7 +219,7 @@ class RecordsMerged(unittest.TestCase):
         # and the PR changing one holds while main changed a record
         self.write("tools/record_merge.py", "# changed\n")
         self.commit("tool")
-        self.on_main("broker/p/MUTANTS-EQUIVALENT", "# p3\n")
+        self.on_main("tools/record_merge.py", "# main's\n")
         self.assertEqual(self.merged({})[0], ("needs-main-merge tools/record_merge.py", []))
 
     def test_the_tree_is_read_with_this_checkouts_tools_and_no_token(self):
@@ -293,6 +300,106 @@ class RecordsMerged(unittest.TestCase):
         self.commit("bad record")
         why, problems = premerge.records_merged(self.r, "pr", "main")
         self.assertEqual(why, "needs-records broker/zzfake/MUTANTS-EQUIVALENT", problems)
+
+
+class HoldScope(RecordsMerged):
+    """PREMERGE-records-hold-scope (#7013): a PR changing the check holds only on main changes its own check reads
+    differently. #6823 was merged with main three times and held each time, since main moved a record package within
+    its 4-5 hour CI."""
+
+    def test_main_editing_record_package_code_neither_check_flags_reads_same(self):
+        # The acceptance test: a mutgate.py PR whose merge base predates a main commit editing a .go file in a record
+        # package reads `same`, not needs-main-merge; the merge is read with the PR's copy and nothing else runs.
+        self.tool_pr()
+        self.on_main("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 5\n}\n")
+        self.assertEqual(self.merged({}), ((None, []), ["own"]))
+
+    def test_main_adding_a_record_the_prs_check_rejects_still_holds(self):
+        # The #6716 case: main adds an entry base's check passes and the PR's rejects. The PR touches no broker/ file,
+        # so the merge's broker/ is base's, and the read must still run, with the PR's check.
+        self.write("tools/mutgate.py", "# stricter\n")
+        self.commit("check only")
+        self.on_main("broker/p/MUTANTS-EQUIVALENT", "# proofs\n# an entry only base's check accepts\n")
+        self.assertEqual(self.merged({"own": {PROBLEM}}),
+                         (("needs-records broker/p/MUTANTS-EQUIVALENT", [PROBLEM]), ["own", "base"]))
+        # main's own red, which base's check prints on base, holds nothing; a new line beside it still holds
+        self.assertEqual(self.merged({"own": {PROBLEM}, "base": {PROBLEM}}), ((None, []), ["own", "base"]))
+        for why in ("mutgate records exited 1", "mutgate records ran past 90s"):
+            self.assertEqual(self.merged({"own": {why}, "base": {why}}), ((f"needs-records error", [why]), ["own"]))
+
+    def test_main_changing_the_check_too_still_owes_a_main_merge(self):
+        # The merge's check is then neither side's, so the gate cannot read the merge with it.
+        self.tool_pr()
+        for tool in ("tools/risk_tier.py", "broker/core/core.txt", "tools/mutgate_stmts.go"):
+            with self.subTest(tool):
+                self.on_main(tool, f"# main's {tool}\n")
+                self.on_main("broker/p/a.go", f"package p // {tool}\n")
+                self.assertEqual(self.merged({}), (("needs-main-merge tools/mutgate.py", []), []))
+                git(self.r, "merge", "-q", "--no-edit", "main")
+                self.assertEqual(self.merged({"merge": {PROBLEM}}), ((None, []), []))
+        with self.subTest("a module only the PR's check loads"):
+            # main changes a file outside RECORDS_TOOLS that head's mutgate.py loads and the PR left alone: the
+            # merge's check is again neither side's.
+            self.on_main("tools/zzhelper.py", "# helper\n")
+            git(self.r, "merge", "-q", "--no-edit", "main")
+            self.write("tools/mutgate.py", "import zzhelper\n")
+            self.commit("check loads a module")
+            self.on_main("tools/zzhelper.py", "# main's helper\n")
+            self.on_main("broker/p/a.go", "package p // helper\n")
+            self.assertEqual(self.merged({}), (("needs-main-merge tools/mutgate.py", []), []))
+
+    def test_a_module_only_the_prs_check_loads_is_part_of_the_check(self):
+        # A file head's mutgate.py loads that base's does not is a check file: outside the gate files, it is not read
+        # by the PR's copy; and a head whose check does not parse never runs.
+        self.write("tools/zzhelper.py", "# helper\n")
+        self.write("tools/mutgate.py", "import zzhelper\n")
+        self.commit("check with a new module")
+        self.on_main("broker/p/a.go", "package p // moved\n")
+        self.assertEqual(self.merged({}), (("needs-main-merge tools/mutgate.py tools/zzhelper.py", []), []))
+        self.assertEqual(premerge._loads(self.r, "pr"),
+                         {"tools/mutgate.py", "tools/zzhelper.py", "tools/mutgate_stmts.go", premerge.CORE})
+        self.write("tools/zzhelper.py", "# helper\n")
+        self.write("tools/mutgate.py", "def (\n")
+        self.commit("unparsable")
+        self.assertIsNone(premerge._loads(self.r, "pr"))
+        self.assertEqual(self.merged({})[0], ("needs-main-merge tools/mutgate.py", []))
+
+    def test_the_prs_check_files_are_put_over_this_checkouts(self):
+        # The child runs head's copy of each check file, this checkout's copy of every other tools/ file, and no
+        # check file head lacks; tokens stay out of its environment as before.
+        self.write("tools/mutgate.py", "# the PR's check\n")
+        self.write("broker/core/core.txt", "the PR's tier list\n")
+        self.commit("pr tools")
+        seen, real = {}, subprocess.run
+        def run(argv, cwd=None, env=None, **kw):
+            if argv[0] == "git":
+                return real(argv, cwd=cwd, **kw)
+            dest = pathlib.Path(cwd)
+            seen.update(tool=(dest / "tools/mutgate.py").read_text(), core=(dest / "broker/core/core.txt").read_text(),
+                        rm=(dest / "tools/record_merge.py").exists(), other=(dest / "tools/premerge.py").read_bytes(),
+                        env=env)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with mock.patch.dict(os.environ, {"STATUS_TOKEN": "canary-status"}), \
+                mock.patch.object(premerge.subprocess, "run", run), tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(premerge._records(self.r, "pr", tmp, ("pr", premerge.RECORDS_TOOLS)), set())
+        self.assertEqual((seen["tool"], seen["core"], seen["rm"]), ("# the PR's check\n", "the PR's tier list\n", False))
+        self.assertEqual(seen["other"], (ROOT / "tools/premerge.py").read_bytes())
+        self.assertNotIn("STATUS_TOKEN", seen["env"])
+
+    def test_the_prs_own_check_runs_end_to_end(self):
+        # With a real child: head's mutgate.py rejects any record line saying `refused`; main adds one as a comment,
+        # which base's real check reads as no entry. Then main edits code the PR's check accepts: same.
+        self.write("tools/mutgate.py", "import pathlib, sys\n"
+                   "bad = [p for p in pathlib.Path('broker').rglob('MUTANTS-EQUIVALENT') if 'refused' in p.read_text()]\n"
+                   "for p in bad:\n    print(f'mutgate: {p}: refused by the PR', file=sys.stderr)\n"
+                   "sys.exit(1 if bad else 0)\n")
+        self.commit("stricter check")
+        self.on_main("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 7\n}\n")
+        self.assertEqual(premerge.records_merged(self.r, "pr", "main"), (None, []))
+        self.on_main("broker/p/MUTANTS-EQUIVALENT", "# proofs\n# refused\n")
+        self.assertEqual(premerge.records_merged(self.r, "pr", "main"),
+                         ("needs-records broker/p/MUTANTS-EQUIVALENT",
+                          ["mutgate: broker/p/MUTANTS-EQUIVALENT: refused by the PR"]))
 
 
 class CheckGate(unittest.TestCase):
