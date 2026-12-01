@@ -49,8 +49,12 @@ diag() {
 # group on its path that is not a slice. A process whose groups are all slices (the root's) must be a kernel
 # thread. Then every service in auto-restart or failed fails, whatever the list says: one that loops or died
 # had processes this check could not read (#6990).
-# Read once startup has finished, so every unit the boot starts has started; a boot already stopping says so and
-# checks nothing. agentosd.service is checked first, and a missing list or core fails. A process gone between its
+# Read once startup has finished and the job queue is empty, so every unit the boot starts has started; a boot
+# already stopping says so and checks nothing. The queue is for an isolate (the image test's "systemctl default"
+# from emergency.target, #7030): the system is already running while the isolate's start jobs wait, the core's
+# among them. A queue still not empty (or unread) after 120 seconds fails, and the check goes on. A unit in
+# auto-restart holds no job (a timer restarts it), so it is read, and fails, at once. agentosd.service is
+# checked first, and a missing list or core fails. A process gone between its
 # group's list and its first read is skipped; a unit with no process left fails if the list names it (the core
 # always) and is named as exited otherwise. A process not yet right is read again each second, up to 5 seconds
 # for the whole check, while its unit stays in the run and state its read began in (the core: whatever its
@@ -134,6 +138,12 @@ seccomp() {
 	*) echo "HOSTCHECK-SECCOMP skipped: system ${state:-unknown}"; true 2>/dev/null >"$r/run/hostcheck-seccomp.done"; return ;;
 	esac
 	checked= failed=0 waited=0 gone=
+	j=0
+	until jobs=$(systemctl list-jobs --no-legend 2>&1) && [ -z "$jobs" ]; do
+		[ "$j" -lt 120 ] || { fail "job queue not empty after $j seconds: $(printf '%s\n' "$jobs" | tr -s ' \n' ' ')"; break; }
+		sleep 1
+		j=$((j + 1))
+	done
 	listed=yes
 	[ -s "$r/usr/lib/agentos/seccomp-units" ] || { listed=; fail "no list of services at /usr/lib/agentos/seccomp-units"; }
 	for u in agentosd.service $(owners); do

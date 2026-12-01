@@ -1404,7 +1404,7 @@ class StandinTest(unittest.TestCase):
 
 IMAGE_DIR = ROOT / "tools" / "hostcheck_image"
 # The systemctl calls the responder's diagnosis and its seccomp check make (#6881), which read and change nothing.
-SECCOMP_READS = ("show ", "is-system-running ", "list-units ")
+SECCOMP_READS = ("show ", "is-system-running ", "list-units ", "list-jobs ")
 RESPONDER = "hostcheck-responder.service"
 # HOST-1e2: what the image boots with on the QEMU host, as SMBIOS credentials: the responder unit and its
 # script, its start, and the serial login kept off its console.
@@ -1614,7 +1614,7 @@ class SeccompCheckTest(unittest.TestCase):
     # REQ: KRN-2
 
     def check(self, units, state="running", nested=None, settles=(), after=None, back=None, listed=None, states=None,
-              outside=None):
+              outside=None, queued=(0, "", {})):
         """The responder's HOSTCHECK-SECCOMP lines and its guest errors on a box whose systemctl reports STATE
         and UNITS ({name: (control group or "", {pid: status})}). A status is a Seccomp value (with 1 filter at 2,
         else none), a (Seccomp, filters) pair, "hidden" for a process whose status cannot be read, or None for one
@@ -1623,7 +1623,9 @@ class SeccompCheckTest(unittest.TestCase):
         still in systemd-executor loads its filters. Each unit's InvocationID is inv-<name> and its SubState
         running, or, read after its first InvocationID, AFTER's {name: (InvocationID, SubState)}, until BACK's
         {name: sleeps} have been slept, when it is running again. STATES ({service: SubState}) adds services, with
-        no process, to list-units --all. OUTSIDE ({pid: kernel thread or not}) is the root group's processes."""
+        no process, to list-units --all. OUTSIDE ({pid: kernel thread or not}) is the root group's processes.
+        QUEUED (sleeps, jobs, {control group: {pid: status}}): list-jobs prints JOBS until that many sleeps, and
+        the last of them starts those processes, as the isolate's start jobs do (#7030)."""
         settles = settles if isinstance(settles, dict) else {pid: (2, 1) for pid in settles}
 
         def status(v):
@@ -1674,12 +1676,18 @@ class SeccompCheckTest(unittest.TestCase):
             stub.write_text("#!/bin/sh\ncase $1 in\n"
                             f"is-system-running) [ -e {root}/run/hostcheck-seccomp.done ] && echo stale; echo {state} ;;\n"
                             f"list-units) [ \"$*\" = 'list-units --all --type=service --plain --no-legend' ] && printf '{every}' ;;\n"
+                            f"list-jobs) [ \"$*\" = 'list-jobs --no-legend' ] || exit 64\n"
+                            f"\t[ \"$(cat {d}/slept 2>/dev/null | wc -l)\" -ge {queued[0]} ] || printf '{queued[1]}' ;;\n"
                             'show) shift; case "$*" in\n' + "\n".join(show) + "\nesac ;;\nesac\n")
             stub.chmod(0o755)
             sleep = pathlib.Path(d, "sleep")
             sleep.write_text("#!/bin/sh\n" + "".join(f"rm -r {root}/proc/{pid}\n" if v is None else
                                                      f"mkdir -p {root}/proc/{pid}; printf '{status(v)}' >{root}/proc/{pid}/status\n"
-                                                     for pid, v in settles.items()) + f"echo x >>{d}/slept\n")
+                                                     for pid, v in settles.items()) + f"echo x >>{d}/slept\n"
+                             + f"[ \"$(wc -l <{d}/slept)\" -eq {queued[0]} ] || exit 0\n"
+                             + "".join(f"mkdir -p {root}/sys/fs/cgroup{cg} {root}/proc/{pid}; echo {pid} >>{root}/sys/fs/cgroup{cg}/cgroup.procs\n"
+                                       f"printf '{status(v)}' >{root}/proc/{pid}/status\n"
+                                       for cg, procs in queued[2].items() for pid, v in procs.items()))
             sleep.chmod(0o755)
             stub_journal(d)
             journalctl = pathlib.Path(d, "journalctl")
@@ -1979,6 +1987,46 @@ class SeccompCheckTest(unittest.TestCase):
                     self.assertIn(f"HOSTCHECK-DIAG seccomp {name}: a line", self.diag)
         self.assertEqual(self.check(self.core({101: None}), after={"agentosd.service": ("inv-2", "dead")})[1],
                          ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
+
+    def test_the_check_waits_for_the_isolates_start_jobs(self):
+        # IMG-seccomp-isolate-window (#7030): after "systemctl default" from emergency.target the system is already
+        # running while the core's start job waits in the queue, so the core has no process yet. The check reads
+        # once the queue is empty, and the core started meanwhile is read with its filters.
+        job = "1201 agentosd.service start waiting\n"
+        core = {"agentosd.service": ("", {})}
+        starts = {"/agentos.slice/agentosd.service": {101: 2}}
+        self.assertEqual(self.check(core, queued=(3, job, starts)),
+                         (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:1"], []))
+        self.assertEqual(self.slept, 3)
+        # Before #7030 the check read at once and failed the core that was still starting.
+        self.assertEqual(self.check(core)[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
+        # It starts without its filters: that fails as ever.
+        lines, errors = self.check(core, queued=(3, job, {"/agentos.slice/agentosd.service": {101: 0}}))
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0 filters 0, want 2 and 1"])
+        # A queue that never empties fails at 120 seconds, naming its jobs, and the check goes on, so the core that
+        # never started fails too.
+        lines, errors = self.check(core, queued=(999, job, {}))
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED job queue not empty after 120 seconds: "
+                                  "1201 agentosd.service start waiting ",
+                                  "HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
+        self.assertEqual((self.slept, lines[-1]), (120, "HOSTCHECK-SECCOMP checked, 2 failed: agentosd.service:0"))
+        # A core in auto-restart holds no job (its timer restarts it), so it fails at once, with no wait.
+        lines, errors = self.check(core, after={"agentosd.service": ("inv-2", "auto-restart")},
+                                   states={"agentosd.service": "auto-restart"})
+        self.assertEqual((errors, self.slept), (["HOSTCHECK-SECCOMP-FAILED agentosd.service is auto-restart"], 0))
+
+    def test_an_unread_job_queue_fails(self):
+        # #7030: a queue the check cannot read is not an empty one.
+        with tempfile.TemporaryDirectory() as d:
+            for tool, body in (("systemctl", 'case $1 in is-system-running) echo running ;; list-jobs) echo "no bus" >&2; '
+                                             'exit 1 ;; esac\n'), ("sleep", ""), ("journalctl", "")):
+                pathlib.Path(d, tool).write_text("#!/bin/sh\n" + body)
+                pathlib.Path(d, tool).chmod(0o755)
+            stub_journal(d)
+            p = subprocess.run(["/bin/sh", str(IMAGE_DIR / "responder.sh")], input="", capture_output=True, text=True,
+                               timeout=60, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": d})
+        self.assertIn("HOSTCHECK-SECCOMP-FAILED job queue not empty after 120 seconds: no bus ",
+                      hostcheck.guest_errors(p.stdout.encode()))
 
     def test_a_process_gone_since_its_cgroup_was_read_is_skipped_and_a_hidden_status_is_not(self):
         lines, errors = self.check(self.core({101: 2, 102: None}))
