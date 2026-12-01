@@ -107,13 +107,20 @@ func TestOnlyTheImagesCommandLineIsApproved(t *testing.T) {
 		bootWith(s, bootedLine+" "+extra, "initrd-A")
 		refused(t, s, "with "+extra, "words in order")
 	}
-	for _, extra := range []string{usrhash, initrdWord, "initrd=\\a b"} {
-		bootWith(s, bootedLine+" "+extra, "initrd-A")
-		refused(t, s, "with a second "+extra, "want one usrhash= and one initrd=")
-	}
+	bootWith(s, bootedLine+" "+usrhash, "initrd-A")
+	refused(t, s, "with a second usrhash=", "want one usrhash= and an initrd=")
+	bootWith(s, bootedLine+" initrd=\\a b", "initrd-A")
+	refused(t, s, "with a word after an initrd=", "words in order")
 	for _, missing := range []string{imageCmdline + " " + initrdWord, imageCmdline + " " + usrhash} {
 		bootWith(s, missing, "initrd-A")
-		refused(t, s, "without usrhash= or initrd=: "+missing, "want one usrhash= and one initrd=")
+		refused(t, s, "without usrhash= or initrd=: "+missing, "want one usrhash= and an initrd=")
+	}
+	// The image's entry names two initrds (mkosi's and its kernel-modules
+	// one): systemd-boot adds an initrd= word for each and passes the kernel
+	// one measured initrd holding both.
+	bootWith(s, bootedLine+` initrd=\agentos\kernel-modules-initrd`, "initrd-A")
+	if _, err := signBoot(t, s); err != nil {
+		t.Fatalf("two initrd= words: %v", err)
 	}
 	// Spacing is not a word, and usrhash= and initrd= may stand anywhere,
 	// but the image's words keep their order.

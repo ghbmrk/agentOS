@@ -271,7 +271,9 @@ func cmdline(b []byte) (string, error) {
 }
 
 // cmdlineWords requires got to be want's words in want's order, with one
-// usrhash= and one initrd= word anywhere among them.
+// usrhash= and, anywhere among them, the initrd= word systemd-boot adds per
+// entry initrd line; the stub ignores those words once it has the measured
+// initrd systemd-boot passes it, which checkBoot requires.
 func cmdlineWords(got, want string) error {
 	w := strings.Fields(want)
 	if len(w) == 0 {
@@ -289,8 +291,8 @@ func cmdlineWords(got, want string) error {
 			rest = append(rest, g)
 		}
 	}
-	if usr != 1 || initrd != 1 {
-		return fmt.Errorf("%w: want one usrhash= and one initrd=, got %d and %d", ErrBootPath, usr, initrd)
+	if usr != 1 || initrd == 0 {
+		return fmt.Errorf("%w: want one usrhash= and an initrd=, got %d and %d", ErrBootPath, usr, initrd)
 	}
 	if !slices.Equal(rest, w) {
 		return fmt.Errorf("%w: the command line is not the image's words in order", ErrBootPath)
