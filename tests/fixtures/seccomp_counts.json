@@ -1,0 +1,510 @@
+{
+ "measured": "systemd 257.13-1~deb13u1, libseccomp2 2.6.0-2 (Debian trixie), x86-64, Linux 6.18: Seccomp_filters of each unit's main process, ExecStart=/bin/sleep infinity, with the image's type-wide bpf drop-in where dropin is true (#6890)",
+ "units": [
+  {
+   "name": "systemd-journald.service",
+   "unit": [
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "ProtectClock=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_VSOCK AF_INET AF_INET6",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service"
+   ],
+   "dropin": true,
+   "filters": 17
+  },
+  {
+   "name": "systemd-logind.service",
+   "unit": [
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectKernelModules=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service"
+   ],
+   "dropin": true,
+   "filters": 26
+  },
+  {
+   "name": "systemd-resolved.service",
+   "unit": [
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "PrivateDevices=yes",
+    "ProtectClock=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelTunables=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service"
+   ],
+   "dropin": true,
+   "filters": 28
+  },
+  {
+   "name": "systemd-udevd.service",
+   "unit": [
+    "ProtectHostname=yes",
+    "MemoryDenyWriteExecute=yes",
+    "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallFilter=@system-service @module @raw-io bpf",
+    "SystemCallFilter=~@clock",
+    "SystemCallArchitectures=native",
+    "LockPersonality=yes",
+    "SystemCallArchitectures="
+   ],
+   "dropin": true,
+   "filters": 17
+  },
+  {
+   "unit": [
+    "ProtectKernelTunables=no",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelLogs=1",
+    "ProtectKernelLogs=off",
+    "RestrictAddressFamilies=",
+    "SystemCallLog=~@obsolete",
+    "SystemCallLog=@mount",
+    "LockPersonality=yes",
+    "LockPersonality=no",
+    "SystemCallArchitectures=native x86",
+    "SystemCallArchitectures=x86-64 x32 x86",
+    "DynamicUser=yes",
+    "ProtectHostname=0",
+    "ProtectHostname=off",
+    "PrivateDevices=off",
+    "PrivateDevices=true"
+   ],
+   "dropin": true,
+   "filters": 14
+  },
+  {
+   "unit": [
+    "SystemCallArchitectures=",
+    "ProtectKernelLogs=on",
+    "DynamicUser=no",
+    "DynamicUser=no",
+    "PrivateDevices=on",
+    "PrivateDevices=yes",
+    "RestrictRealtime=yes",
+    "ProtectKernelModules=1",
+    "ProtectKernelModules=off",
+    "MemoryDenyWriteExecute=0",
+    "MemoryDenyWriteExecute=on",
+    "SystemCallFilter=@system-service @mount",
+    "SystemCallFilter=",
+    "LockPersonality=False",
+    "LockPersonality=no"
+   ],
+   "dropin": false,
+   "filters": 9
+  },
+  {
+   "unit": [
+    "SystemCallArchitectures=x86-64 x32 x86",
+    "SystemCallArchitectures=x86-64 x32",
+    "PrivateDevices=no",
+    "ProtectKernelModules=0",
+    "ProtectKernelModules=true",
+    "RestrictSUIDSGID=no",
+    "RestrictSUIDSGID=0",
+    "ProtectKernelTunables=1",
+    "ProtectKernelLogs=true",
+    "ProtectKernelLogs=False",
+    "SystemCallFilter=~@mount @swap",
+    "SystemCallFilter=",
+    "RestrictNamespaces=net",
+    "RestrictNamespaces=mnt pid"
+   ],
+   "dropin": false,
+   "filters": 8
+  },
+  {
+   "unit": [
+    "MemoryDenyWriteExecute=False",
+    "MemoryDenyWriteExecute=0",
+    "RestrictAddressFamilies=~AF_PACKET",
+    "RestrictAddressFamilies=none",
+    "ProtectKernelTunables=0",
+    "ProtectKernelTunables=on",
+    "RestrictSUIDSGID=no",
+    "RestrictSUIDSGID=1",
+    "ProtectClock=yes",
+    "RestrictRealtime=true",
+    "RestrictRealtime=1",
+    "RestrictNamespaces=no"
+   ],
+   "dropin": true,
+   "filters": 16
+  },
+  {
+   "unit": [
+    "RestrictRealtime=off",
+    "ProtectKernelLogs=False",
+    "ProtectClock=0",
+    "ProtectClock=1",
+    "SystemCallFilter=@system-service @mount",
+    "SystemCallFilter=~bpf",
+    "MemoryDenyWriteExecute=no",
+    "MemoryDenyWriteExecute=1",
+    "RestrictSUIDSGID=no",
+    "RestrictSUIDSGID=yes",
+    "ProtectHostname=yes",
+    "ProtectHostname=on",
+    "PrivateDevices=off"
+   ],
+   "dropin": true,
+   "filters": 12
+  },
+  {
+   "unit": [
+    "RestrictRealtime=no",
+    "ProtectKernelTunables=no",
+    "ProtectKernelTunables=true",
+    "SystemCallFilter=~@mount @swap",
+    "RestrictAddressFamilies=~AF_NETLINK AF_INET6",
+    "RestrictAddressFamilies=AF_UNIX",
+    "ProtectKernelModules=0",
+    "ProtectKernelModules=on",
+    "SystemCallLog=~@obsolete",
+    "SystemCallLog=",
+    "ProtectKernelLogs=on",
+    "ProtectKernelLogs=no",
+    "RestrictSUIDSGID=on",
+    "RestrictSUIDSGID=0"
+   ],
+   "dropin": true,
+   "filters": 10
+  },
+  {
+   "unit": [
+    "ProtectClock=true",
+    "ProtectClock=no",
+    "MemoryDenyWriteExecute=off",
+    "MemoryDenyWriteExecute=yes",
+    "SystemCallLog=@mount",
+    "SystemCallLog=~bpf",
+    "ProtectHostname=1",
+    "RestrictSUIDSGID=0",
+    "RestrictSUIDSGID=no",
+    "ProtectKernelLogs=on",
+    "ProtectKernelLogs=off",
+    "PrivateDevices=off",
+    "RestrictNamespaces=~net",
+    "RestrictNamespaces=yes"
+   ],
+   "dropin": true,
+   "filters": 12
+  },
+  {
+   "unit": [
+    "ProtectKernelTunables=False",
+    "ProtectHostname=0",
+    "ProtectHostname=no",
+    "ProtectKernelModules=true",
+    "ProtectKernelModules=yes",
+    "ProtectClock=1",
+    "ProtectClock=False",
+    "SystemCallLog=~@obsolete",
+    "RestrictAddressFamilies=none",
+    "RestrictNamespaces=~time",
+    "SystemCallFilter=@system-service",
+    "SystemCallFilter=~@mount @swap",
+    "LockPersonality=off"
+   ],
+   "dropin": true,
+   "filters": 11
+  },
+  {
+   "unit": [
+    "SystemCallLog=~@obsolete",
+    "ProtectClock=off",
+    "ProtectClock=no",
+    "ProtectHostname=off",
+    "ProtectHostname=yes",
+    "RestrictAddressFamilies=",
+    "RestrictAddressFamilies=AF_UNIX AF_INET",
+    "ProtectKernelTunables=0",
+    "ProtectKernelTunables=yes",
+    "LockPersonality=0",
+    "LockPersonality=0",
+    "ProtectKernelLogs=False",
+    "ProtectKernelLogs=0",
+    "DynamicUser=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallArchitectures=native x86"
+   ],
+   "dropin": false,
+   "filters": 13
+  },
+  {
+   "unit": [
+    "DynamicUser=yes",
+    "ProtectKernelModules=1",
+    "ProtectKernelModules=off",
+    "SystemCallArchitectures=arm64",
+    "ProtectHostname=1",
+    "LockPersonality=true",
+    "LockPersonality=on",
+    "RestrictSUIDSGID=no",
+    "PrivateDevices=1",
+    "ProtectKernelTunables=on",
+    "RestrictRealtime=on",
+    "RestrictRealtime=False"
+   ],
+   "dropin": true,
+   "filters": 14
+  },
+  {
+   "unit": [
+    "MemoryDenyWriteExecute=0",
+    "ProtectKernelLogs=yes",
+    "ProtectKernelLogs=False",
+    "ProtectKernelTunables=False",
+    "ProtectKernelTunables=False",
+    "RestrictSUIDSGID=1",
+    "RestrictAddressFamilies=AF_INET",
+    "PrivateDevices=False",
+    "RestrictNamespaces=~cgroup ipc",
+    "RestrictNamespaces=no"
+   ],
+   "dropin": false,
+   "filters": 5
+  },
+  {
+   "unit": [
+    "SystemCallArchitectures=native x86",
+    "SystemCallArchitectures=x32",
+    "ProtectKernelTunables=1",
+    "PrivateDevices=0",
+    "PrivateDevices=no",
+    "ProtectKernelLogs=False",
+    "ProtectKernelLogs=0",
+    "MemoryDenyWriteExecute=yes",
+    "RestrictNamespaces=",
+    "RestrictNamespaces=net",
+    "ProtectHostname=False",
+    "ProtectHostname=off",
+    "RestrictRealtime=0",
+    "RestrictRealtime=off"
+   ],
+   "dropin": true,
+   "filters": 8
+  },
+  {
+   "unit": [
+    "PrivateDevices=yes",
+    "SystemCallFilter=",
+    "RestrictNamespaces=time",
+    "RestrictNamespaces=yes",
+    "LockPersonality=true",
+    "ProtectClock=False",
+    "ProtectClock=False",
+    "SystemCallArchitectures=native x86",
+    "SystemCallArchitectures=x86-64 x32",
+    "RestrictRealtime=yes",
+    "RestrictRealtime=yes",
+    "MemoryDenyWriteExecute=true",
+    "RestrictSUIDSGID=off",
+    "RestrictSUIDSGID=1"
+   ],
+   "dropin": true,
+   "filters": 18
+  },
+  {
+   "unit": [
+    "ProtectKernelTunables=on",
+    "ProtectKernelTunables=0",
+    "ProtectKernelModules=1",
+    "RestrictSUIDSGID=no",
+    "DynamicUser=no",
+    "RestrictNamespaces=cgroup ipc net mnt pid user uts",
+    "RestrictNamespaces=mnt pid",
+    "PrivateDevices=off",
+    "RestrictAddressFamilies=",
+    "RestrictAddressFamilies=",
+    "ProtectClock=no",
+    "ProtectClock=on"
+   ],
+   "dropin": false,
+   "filters": 6
+  },
+  {
+   "unit": [
+    "ProtectHostname=true",
+    "ProtectHostname=no",
+    "ProtectClock=False",
+    "ProtectKernelTunables=true",
+    "RestrictAddressFamilies=AF_UNIX",
+    "RestrictSUIDSGID=False",
+    "RestrictSUIDSGID=False",
+    "ProtectKernelLogs=no",
+    "ProtectKernelLogs=no"
+   ],
+   "dropin": false,
+   "filters": 4
+  },
+  {
+   "unit": [
+    "SystemCallLog=",
+    "SystemCallLog=~@obsolete",
+    "ProtectKernelModules=False",
+    "ProtectKernelModules=False",
+    "ProtectKernelTunables=true",
+    "ProtectKernelTunables=yes",
+    "RestrictAddressFamilies=none",
+    "LockPersonality=1",
+    "SystemCallFilter=@system-service",
+    "SystemCallFilter=@system-service @mount",
+    "ProtectClock=yes",
+    "PrivateDevices=yes",
+    "PrivateDevices=on"
+   ],
+   "dropin": true,
+   "filters": 19
+  },
+  {
+   "unit": [
+    "RestrictSUIDSGID=true",
+    "PrivateDevices=on",
+    "ProtectKernelModules=no",
+    "ProtectKernelModules=0",
+    "ProtectClock=no",
+    "ProtectKernelTunables=1",
+    "ProtectKernelTunables=off",
+    "SystemCallArchitectures=x86-64 x32 x86",
+    "SystemCallArchitectures=x32",
+    "RestrictRealtime=on",
+    "RestrictNamespaces=no",
+    "RestrictNamespaces=no",
+    "DynamicUser=no"
+   ],
+   "dropin": true,
+   "filters": 12
+  },
+  {
+   "unit": [],
+   "dropin": false,
+   "filters": 0
+  },
+  {
+   "unit": [
+    "SystemCallFilter=~@mount @swap",
+    "SystemCallFilter=@system-service",
+    "RestrictSUIDSGID=on",
+    "RestrictSUIDSGID=0"
+   ],
+   "dropin": false,
+   "filters": 3
+  },
+  {
+   "unit": [
+    "RestrictAddressFamilies=AF_UNIX AF_INET"
+   ],
+   "dropin": false,
+   "filters": 2
+  },
+  {
+   "unit": [
+    "ProtectKernelLogs=yes",
+    "ProtectKernelLogs=0",
+    "SystemCallArchitectures=native"
+   ],
+   "dropin": false,
+   "filters": 1
+  },
+  {
+   "unit": [
+    "MemoryDenyWriteExecute=true",
+    "MemoryDenyWriteExecute=on",
+    "ProtectHostname=on",
+    "ProtectKernelModules=on",
+    "ProtectKernelModules=1",
+    "RestrictRealtime=no",
+    "SystemCallArchitectures=x86-64 x32"
+   ],
+   "dropin": false,
+   "filters": 7
+  },
+  {
+   "unit": [
+    "DynamicUser=no",
+    "ProtectKernelLogs=true",
+    "ProtectKernelTunables=on",
+    "ProtectKernelTunables=1",
+    "RestrictRealtime=0",
+    "RestrictRealtime=true",
+    "RestrictSUIDSGID=yes",
+    "RestrictSUIDSGID=on",
+    "SystemCallFilter=@system-service",
+    "ProtectKernelModules=1",
+    "SystemCallLog="
+   ],
+   "dropin": true,
+   "filters": 17
+  },
+  {
+   "unit": [
+    "DynamicUser=yes",
+    "ProtectKernelLogs=true",
+    "ProtectKernelLogs=False",
+    "RestrictNamespaces=mnt pid",
+    "SystemCallLog=@mount",
+    "ProtectKernelModules=0",
+    "ProtectKernelModules=true"
+   ],
+   "dropin": true,
+   "filters": 15
+  },
+  {
+   "unit": [
+    "RestrictAddressFamilies=AF_UNIX AF_INET",
+    "RestrictAddressFamilies=none",
+    "SystemCallLog=~@obsolete",
+    "ProtectKernelTunables=False",
+    "RestrictNamespaces=time",
+    "ProtectKernelModules=on",
+    "ProtectKernelLogs=1",
+    "ProtectKernelLogs=1",
+    "PrivateDevices=False",
+    "PrivateDevices=yes"
+   ],
+   "dropin": true,
+   "filters": 20
+  },
+  {
+   "unit": [
+    "LockPersonality=no",
+    "LockPersonality=on",
+    "ProtectClock=1",
+    "SystemCallFilter=@system-service @mount",
+    "ProtectKernelModules=1",
+    "ProtectKernelModules=on",
+    "SystemCallLog=@mount",
+    "ProtectKernelLogs=0",
+    "PrivateDevices=yes",
+    "PrivateDevices=yes",
+    "RestrictNamespaces=~net"
+   ],
+   "dropin": true,
+   "filters": 21
+  }
+ ]
+}

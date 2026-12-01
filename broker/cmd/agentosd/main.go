@@ -324,6 +324,9 @@ func main() {
 	qcfg := defaultQuestionConfig("/var/lib/agentos")
 	flag.StringVar(&qcfg.Path, "questions", qcfg.Path, "agents' questions to the owner, kept across restarts (P3-8)")
 	flag.StringVar(&qcfg.ClockPath, "clock-state", qcfg.ClockPath, "the clock check's state (P2-9)")
+	// IMG-seccomp-at-boot-fu (#6890): agentosd runs under the seccomp filters
+	// the image was built with, or does not start; STATUS says so.
+	cfg.Notes = append(cfg.Notes, seccompNote(os.ReadFile, log.Fatal))
 	flag.Parse()
 	// Before agentosd writes anything, so none of its own temps is in flight.
 	sweepInboxTemps(inboxPath)

@@ -6288,13 +6288,13 @@ class TreeAccessTest(unittest.TestCase):
     a link on the build host, in the two functions that read the repository's allowlists (tmpfiles.allow,
     exec.allow), not the tree, in script_net_dev, which reads the script sandbox's /proc (#4647), and in
     pinned_packages and run_config, which read the apt lists and config JSON mkosi mounts beside the
-    tree (#4690). Only
+    tree (#4690), and in tree_write, its one write, which follows no link either (#6890). Only
     Conf.content (through conf_chase) and the key scan may read a file's bytes. Any other function that
     calls a file-reading or stat API fails here, however it names it."""
     # REQ: HW-1, DEV-2
     ALLOWED = frozenset(("tree_lstat", "tree_listdir", "tree_readlink", "tree_read", "tree_xattrs",
                          "allow_path", "allow_entries", "script_net_dev", "pinned_packages", "run_config", "repart_build",
-                         "build_definitions"))
+                         "build_definitions", "tree_write"))
     READERS = {"tree_read": frozenset(("Conf.content", "has_key"))}
     SOURCE = (MK / "mkosi.finalize").read_text()
 
@@ -8874,6 +8874,11 @@ class MkosiRunBoundTest(unittest.TestCase):
         installed = lambda *names: self.status(*((n, "installed", "amd64", "1") for n in names)).decode()
         write(root, "var/lib/dpkg/status", installed("bash", "openssl"))
         self.assertEqual(self.run_main_as_mkosi(root, lists, conf, security), (0, "image check: clean\n"))
+        # #6890: a clean run writes each service's seccomp filter count for the box to read; a refused one does not.
+        units = root / check.SECCOMP_UNITS
+        self.assertEqual((units.read_text(), units.stat().st_mode & 0o7777), (check.seccomp_units(root)[0], 0o644))
+        self.assertIn("agentosd.service 3\n", units.read_text())
+        units.unlink()
         for name in ("evil", "committed", "oldsec"):
             with self.subTest(name=name):
                 write(root, "var/lib/dpkg/status", installed("bash", "openssl", name))
@@ -8882,6 +8887,7 @@ class MkosiRunBoundTest(unittest.TestCase):
                 self.assertEqual(out.splitlines(), [
                     "image check: var/lib/dpkg/status: %s 1 (amd64) is installed, but no pinned Packages index lists "
                     "that version; %s" % (name, why)])
+                self.assertFalse(units.exists())
         # The security package passes only at the run's own security date.
         write(root, "var/lib/dpkg/status", installed("bash", "openssl"))
         code, out = self.run_main_as_mkosi(root, lists, conf, "20261114T040404Z")

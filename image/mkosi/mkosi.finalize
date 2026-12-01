@@ -30,8 +30,10 @@ this script can fetch a package outside mkosi's checked apt run, and a tree with
 that no pinned, signature-checked Packages index lists at that version (#4690); any tree with a .deb.
 mkosi runs it on the default initrd too, for those two and the kexec loader check alone (INITRD_IMAGE, #6149,
 #6345).
+Run by mkosi on the image, after a clean check it writes each service's seccomp filter count to
+/usr/lib/agentos/seccomp-units (#6890), which the hostcheck boot check and agentosd read.
 Usage outside mkosi: mkosi.finalize ROOT; mkosi.finalize --tmpfiles-allowlist ROOT and
-mkosi.finalize --exec-allowlist ROOT print those allowlists for a tree."""
+mkosi.finalize --exec-allowlist ROOT print those allowlists for a tree, and --seccomp-units ROOT that list."""
 import bz2
 import errno
 import fnmatch
@@ -585,7 +587,7 @@ def _violations(root):
             + inside_refusals(root) + gpt_auto_violations(root)
             + noexec_violations(root)
             + keeper_violations(root) + isolate_violations(root) + ram_kept_violations(root)
-            + kexec_loader_violations(root) + kexec_sysctl_violations(root) + bpf_violations(root)
+            + kexec_loader_violations(root) + kexec_sysctl_violations(root) + bpf_violations(root) + seccomp_violations(root)
             + clerk_key_violations(root)
             + assembly_violations(root) + driver_violations(root) + e2e_violations(root) + package_file_violations(root))
 
@@ -912,6 +914,34 @@ def tree_read(root, rel, limit=-1):
         if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
             raise OSError(errno.ESTALE, "changed while the tree check read it")
         return f.read(limit)
+
+
+def tree_write(root, rel, data):
+    """Replace REL with a regular file of DATA, mode 0644: each directory on the way is made (0755) if
+    missing and opened without following a link, whatever was at REL is unlinked first, and the new file
+    is made exclusively. The
+    tree check's only write, of what the build makes for the box to read (#6890: SECCOMP_UNITS)."""
+    *dirs, name = rel.split("/")
+    fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for d in dirs:
+            try:
+                os.mkdir(d, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            step = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = step
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+        with os.fdopen(out, "wb") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(data)
+    finally:
+        os.close(fd)
 
 
 def tree_walk(root, rel=""):
@@ -3494,16 +3524,11 @@ def bpf_aliases(root, dirs):
     return {n: t for n, t in out.items() if read(t)}
 
 
-def bpf_violations(root):
-    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file.
-    IMG-bpf-deny-by-class (#6836): every service the tree holds, with every drop-in systemd applies to it,
-    denies bpf() and runs no command outside its filter, and every socket with a command denies it too, but
-    for what BPF_ALLOWED names."""
-    out = []
-    v = sysctl(str(root), "kernel.unprivileged_bpf_disabled")
-    if v != "1":
-        out.append("%s: kernel.unprivileged_bpf_disabled is %s; must be 1, so no unprivileged process loads an "
-                   "eBPF program and root cannot allow one again (#6826)" % (BPF_SYSCTL.rsplit("/", 1)[-1], v))
+def bpf_units(root):
+    """(name, type, files) for each service and socket the tree holds (bpf_unit_names), with its file and
+    every drop-in systemd applies to it: an alias is read with the unit it names, and a masked unit not at
+    all. IMG-bpf-deny-by-class (#6836) reads each; IMG-seccomp-at-boot-fu (#6890) counts each service's
+    filters from the same list."""
     dirs = unit_dirs(str(root))[0]
     aliases = bpf_aliases(root, dirs)
     for name in bpf_unit_names(root, dirs):
@@ -3515,7 +3540,20 @@ def bpf_violations(root):
                      if tree_lstat(str(root), d + "/" + n)), None)
         if unit is not None and unit.is_link() and tree_readlink(str(root), unit.rel) == MASK:
             continue
-        files = ([] if unit is None else [unit]) + bpf_dropins(root, name, [a for a, t in aliases.items() if t == name])
+        yield name, typ, ([] if unit is None else [unit]) + bpf_dropins(root, name, [a for a, t in aliases.items() if t == name])
+
+
+def bpf_violations(root):
+    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file.
+    IMG-bpf-deny-by-class (#6836): every service the tree holds, with every drop-in systemd applies to it,
+    denies bpf() and runs no command outside its filter, and every socket with a command denies it too, but
+    for what BPF_ALLOWED names."""
+    out = []
+    v = sysctl(str(root), "kernel.unprivileged_bpf_disabled")
+    if v != "1":
+        out.append("%s: kernel.unprivileged_bpf_disabled is %s; must be 1, so no unprivileged process loads an "
+                   "eBPF program and root cannot allow one again (#6826)" % (BPF_SYSCTL.rsplit("/", 1)[-1], v))
+    for name, typ, files in bpf_units(root):
         try:
             section = "Socket" if typ == "socket" else "Service"
             for line in bpf_unprivileged_why(files, section):
@@ -3535,6 +3573,189 @@ def bpf_violations(root):
         if why and name not in BPF_ALLOWED:
             out.append("%s: %s; or list the unit in BPF_ALLOWED with why (#6836)" % (name, why))
     return out
+
+
+# IMG-seccomp-at-boot-fu (#6890): how many seccomp filters systemd 257.13 (x86-64, libseccomp 2.6) loads into
+# each service's processes, so the hostcheck boot check (tools/hostcheck_image/responder.sh) and agentosd's own
+# start compare /proc/<pid>/status's Seccomp_filters with what the unit's files say, not only Seccomp: 2. The
+# image build writes SECCOMP_UNITS, "<service> <filters>" a line, from the same unit list the bpf check reads
+# (bpf_units), into /usr, which the box mounts read-only under dm-verity, so no drop-in or credential changes it.
+# exec_invoke applies each setting below in this order, and each loads one filter per local architecture
+# (seccomp_local_archs: x86, x32, x86-64) that SystemCallArchitectures= has not blocked yet, but for the ones
+# listed as skipped (seccomp-util.c): RestrictAddressFamilies= skips x86 (socketcall), ProtectKernelTunables= x32
+# (no _sysctl). MemoryDenyWriteExecute= loads none: on Linux 6.3 and later apply_memory_deny_write_execute uses
+# PR_SET_MDWE instead. SystemCallArchitectures= (seccomp_restrict_archs) loads one filter when it blocks an
+# architecture not blocked before, and the settings after it load only for the ones left. ProtectHostname= runs
+# first, with the namespaces. DynamicUser=yes sets RestrictSUIDSGID=yes (unit_patch_contexts).
+SECCOMP_UNITS = "usr/lib/agentos/seccomp-units"
+SECCOMP_ARCHS = ("x86", "x32", "x86-64")
+# Every name seccomp_arch_from_string takes ("native" is x86-64 here); a word it refuses is logged and skipped.
+SECCOMP_ARCH_NAMES = frozenset(("native", "x86", "x86-64", "x32", "arm", "arm64", "loongarch64", "mips", "mips64",
+                                "mips64-n32", "mips-le", "mips64-le", "mips64-le-n32", "parisc", "parisc64", "ppc",
+                                "ppc64", "ppc64-le", "riscv64", "s390", "s390x"))
+# nsflags.c's namespace_info names; NAMESPACE_FLAGS_ALL is every one but time.
+SECCOMP_NAMESPACES = ("cgroup", "ipc", "net", "mnt", "pid", "user", "uts", "time")
+# (setting, the architectures its filter skips), in exec_invoke's order; None marks SystemCallArchitectures=.
+SECCOMP_ORDER = (("ProtectHostname", ()), ("RestrictAddressFamilies", ("x86",)), ("RestrictRealtime", ()),
+                 ("RestrictSUIDSGID", ()), ("RestrictNamespaces", ()), ("ProtectKernelTunables", ("x32",)),
+                 ("ProtectKernelModules", ()), ("ProtectKernelLogs", ()), ("ProtectClock", ()),
+                 ("PrivateDevices", ()), (None, ()), ("LockPersonality", ()), ("SystemCallLog", ()),
+                 ("SystemCallFilter", ()))
+SECCOMP_FIX = "the boot check and agentosd compare each service's filter count with this model (#6890)"
+
+
+def seccomp_bool(files, key):
+    """The last value of [Service] KEY across FILES as parse_boolean reads it, or False when unset;
+    ValueError for one it does not take (systemd logs and skips it; the model refuses it)."""
+    got = False
+    for v in ini_assignments(files, "Service", key):
+        w = v.strip().lower()
+        if w in ("1", "yes", "y", "true", "t", "on"):
+            got = True
+        elif w in ("0", "no", "n", "false", "f", "off"):
+            got = False
+        else:
+            raise ValueError("%s=%s: not a boolean this model reads; %s" % (key, v, SECCOMP_FIX))
+    return got
+
+
+def seccomp_list_set(files, key):
+    """Whether [Service] KEY's list is set as systemd parses SystemCallFilter=, SystemCallLog= and
+    RestrictAddressFamilies= (a reset empties it; the first value after it makes an allow or a "~" deny list;
+    "none" makes an empty allow list): an allow list or a deny list that holds a word loads a filter."""
+    mode = None
+    for v in ini_assignments(files, "Service", key):
+        v = v.strip()
+        if not v:
+            mode = None
+        elif key == "RestrictAddressFamilies" and v == "none":
+            mode = "allow"
+        elif mode is None:
+            mode = "deny" if v.startswith("~") else "allow"
+            if not v.lstrip("~").split():
+                raise ValueError("%s=%s: names nothing; %s" % (key, v, SECCOMP_FIX))
+    return mode is not None
+
+
+def seccomp_namespaces(files):
+    """Whether RestrictNamespaces= loads a filter (config_parse_restrict_namespaces): it does unless the
+    namespaces kept are all of NAMESPACE_FLAGS_ALL's, or it is unset."""
+    every = frozenset(SECCOMP_NAMESPACES[:-1])
+    kept = None  # NAMESPACE_FLAGS_INITIAL: unset
+    for v in ini_assignments(files, "Service", "RestrictNamespaces"):
+        v = v.strip()
+        w = v.lower()
+        if not v:
+            kept = None
+        elif w in ("1", "yes", "y", "true", "t", "on"):
+            kept = frozenset()
+        elif w in ("0", "no", "n", "false", "f", "off"):
+            kept = every
+        else:
+            invert = v.startswith("~")
+            names = v[1:].split() if invert else v.split()
+            if not names or any(n not in SECCOMP_NAMESPACES for n in names):
+                raise ValueError("RestrictNamespaces=%s: not a list this model reads; %s" % (v, SECCOMP_FIX))
+            if kept is None:
+                kept = every - set(names) if invert else frozenset(names)
+            else:
+                kept = kept - set(names) if invert else kept | set(names)
+    return kept is not None and not every <= kept
+
+
+def seccomp_blocked(files):
+    """The local architectures SystemCallArchitectures= blocks: each but x86-64, the native one, which is
+    never blocked ("native" names it), that its set lacks; none while it is unset or reset."""
+    archs = set()
+    for v in ini_assignments(files, "Service", "SystemCallArchitectures"):
+        if not v.strip():
+            archs = set()
+            continue
+        for w in v.split():
+            if w not in SECCOMP_ARCH_NAMES:
+                raise ValueError("SystemCallArchitectures=%s: %s is not an architecture this model reads; %s"
+                                 % (v, w, SECCOMP_FIX))
+            archs.add(w)
+    return set() if not archs else {a for a in SECCOMP_ARCHS[:-1] if a not in archs}
+
+
+def seccomp_filters(files):
+    """How many seccomp filters systemd 257.13 loads into a process of the service FILES describe (the model
+    above); ValueError for a setting it does not model."""
+    on = {
+        "ProtectHostname": seccomp_bool(files, "ProtectHostname"),
+        "RestrictAddressFamilies": seccomp_list_set(files, "RestrictAddressFamilies"),
+        "RestrictRealtime": seccomp_bool(files, "RestrictRealtime"),
+        "RestrictSUIDSGID": seccomp_bool(files, "RestrictSUIDSGID") or seccomp_bool(files, "DynamicUser"),
+        "RestrictNamespaces": seccomp_namespaces(files),
+        "ProtectKernelTunables": seccomp_bool(files, "ProtectKernelTunables"),
+        "ProtectKernelModules": seccomp_bool(files, "ProtectKernelModules"),
+        "ProtectKernelLogs": seccomp_bool(files, "ProtectKernelLogs"),
+        "ProtectClock": seccomp_bool(files, "ProtectClock"),
+        "PrivateDevices": seccomp_bool(files, "PrivateDevices"),
+        "LockPersonality": seccomp_bool(files, "LockPersonality"),
+        "SystemCallLog": seccomp_list_set(files, "SystemCallLog"),
+        "SystemCallFilter": seccomp_list_set(files, "SystemCallFilter"),
+    }
+    archs, n = list(SECCOMP_ARCHS), 0
+    for key, skips in SECCOMP_ORDER:
+        if key is None:
+            blocked = seccomp_blocked(files)
+            if blocked:
+                n += 1
+                archs = [a for a in archs if a not in blocked]
+        elif on[key]:
+            n += len([a for a in archs if a not in skips])
+    return n
+
+
+def seccomp_units(root):
+    """(SECCOMP_UNITS' text, violations): each service the tree holds (bpf_units, not the "-" prefix
+    stand-ins), its name and its filters, sorted. A service the model cannot count fails the build, and so
+    does a manager that sets SystemCallArchitectures= for itself, which every process would inherit."""
+    out, bad = [], []
+    for f in main_conf(root, "system.conf"):
+        try:
+            if any(s == "Manager" and k == "SystemCallArchitectures" for s, k, _ in config_lines(f.content())):
+                bad.append("%s: [Manager] SystemCallArchitectures= gives PID 1 and so every service a filter "
+                           "the model does not count; %s" % (f.name, SECCOMP_FIX))
+        except (OSError, Unparsable):
+            pass  # made_allow_violations and the manager checks refuse an unreadable one
+    for name, typ, files in bpf_units(root):
+        if typ != "service" or BPF_STANDIN in name:
+            continue
+        try:
+            out.append("%s %d\n" % (name, seccomp_filters(files)))
+        except ValueError as e:
+            bad.append("%s: %s" % (name, e))
+    return "".join(sorted(out)), bad
+
+
+def seccomp_violations(root):
+    """#6890: every service's filters can be counted, and a SECCOMP_UNITS file already in the tree (a built
+    image's) says what the model says."""
+    text, bad = seccomp_units(root)
+    try:
+        held = Conf(str(root), SECCOMP_UNITS).content()
+    except FileNotFoundError:
+        return bad
+    except OSError as e:
+        return bad + ["%s: unreadable (%s); the build writes it (#6890)" % (SECCOMP_UNITS, e.strerror or e)]
+    if held != text.encode():
+        bad.append("%s: not the list the units give; the build writes it, nothing ships it (#6890)" % SECCOMP_UNITS)
+    return bad
+
+
+def write_seccomp_units(root):
+    """Write SECCOMP_UNITS into the image tree at ROOT after a clean check (tree_write), or say why not."""
+    text, bad = seccomp_units(root)
+    if bad:
+        return bad
+    try:
+        tree_write(str(root), SECCOMP_UNITS, text.encode())
+    except OSError as e:
+        return ["%s: not written (%s) (#6890)" % (SECCOMP_UNITS, e.strerror or e)]
+    return []
 
 
 def bus_keep_violations(root, dirs):
@@ -5810,6 +6031,12 @@ def main():
     if sys.argv[1:2] == ["--made-allowlist"] and len(sys.argv) == 3:
         sys.stdout.write(made_allowlist_text(sys.argv[2]))
         return
+    if sys.argv[1:2] == ["--seccomp-units"] and len(sys.argv) == 3:
+        text, bad = seccomp_units(sys.argv[2])
+        if bad:
+            return report(bad)
+        sys.stdout.write(text)
+        return
     root = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BUILDROOT")
     if not root:
         sys.exit("usage: mkosi.finalize ROOT (or BUILDROOT=...)")
@@ -5823,6 +6050,8 @@ def main():
     if not bad:
         mirror, security, bad = run_snapshots(conf)
     v += bad or tree_package_violations(root, mirror, security, status=INITRD_STATUS if initrd else DPKG_STATUS)
+    if not v and not initrd:
+        v = write_seccomp_units(root)  # #6890: what the hostcheck boot check and agentosd read
     report(v, initrd)
 
 

@@ -9,6 +9,8 @@
 # a root holding qemu, swtpm and OVMF (CI: the image's Debian snapshot, #4906).
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import http.server
 import io
 import json
@@ -1605,46 +1607,60 @@ class ResponderTest(unittest.TestCase):
 
 
 class SeccompCheckTest(unittest.TestCase):
-    """IMG-seccomp-at-boot (#6881): before HOSTCHECK-READY the responder checks that every process of
-    agentosd.service and of every other running service shows Seccomp: 2 (the image's type-wide drop-in gives
-    every service a filter, #6836); anything else prints a HOSTCHECK-SECCOMP-FAILED line, which fails the phase
-    (hostcheck.guest_errors)."""
+    """IMG-seccomp-at-boot (#6881, #6890): before HOSTCHECK-READY the responder checks that every process of
+    agentosd.service and of every other running service shows Seccomp: 2 and, for a service the image build
+    lists (mkosi.finalize's /usr/lib/agentos/seccomp-units), as many Seccomp_filters as the list gives it;
+    anything else prints a HOSTCHECK-SECCOMP-FAILED line, which fails the phase (hostcheck.guest_errors)."""
     # REQ: KRN-2
 
-    def check(self, units, state="running", nested=None, settles=(), after=None):
+    def check(self, units, state="running", nested=None, settles=(), after=None, back=None, listed=None):
         """The responder's HOSTCHECK-SECCOMP lines and its guest errors on a box whose systemctl reports STATE
-        and UNITS ({name: (filter, control group or "", {pid: Seccomp value, "hidden" for a process whose status
-        cannot be read, or None for one gone})}), those with a process running, in that order. The first
-        sleep the check makes loads a filter in each of SETTLES' processes (a process still in systemd-executor).
-        Each unit's InvocationID is inv-<name> and its SubState running, or, read after its processes, AFTER's
-        {name: (InvocationID, SubState)}. The filter is not read: every service is checked."""
+        and UNITS ({name: (control group or "", {pid: status})}), those with a process running, in that order.
+        A status is a Seccomp value (with 1 filter at 2, else none), a (Seccomp, filters) pair, "hidden" for a
+        process whose status cannot be read, or None for one gone. LISTED is the build's list ({name:
+        filters}; by default 1 for each unit; False for none). Each sleep the check makes sets each of
+        SETTLES' processes ({pid: status}, or pids for (2, 1)) as a process still in systemd-executor loads its
+        filters. Each unit's InvocationID is inv-<name> and its SubState running, or, read after its
+        processes, AFTER's {name: (InvocationID, SubState)}, until BACK's {name: sleeps} have been slept, when
+        it is running again."""
+        settles = settles if isinstance(settles, dict) else {pid: (2, 1) for pid in settles}
+
+        def status(v):
+            m, f = v if isinstance(v, tuple) else (v, 1 if v == 2 else 0)
+            return f"Name:\tx\nSeccomp:\t{m}\nSeccomp_filters:\t{f}\n"
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d, "root")
             (root / "run").mkdir(parents=True)
             (root / "run/hostcheck-seccomp.done").write_text("")  # a last check's mark, which this one removes first
+            if listed is not False:
+                (root / "usr/lib/agentos").mkdir(parents=True)
+                listed = {n: 1 for n in units} if listed is None else listed
+                (root / "usr/lib/agentos/seccomp-units").write_text("".join(f"{n} {c}\n" for n, c in listed.items()))
             show = []
-            for name, (filt, cg, procs) in units.items():
+            for name, (cg, procs) in units.items():
                 inv, sub = (after or {}).get(name, (f"inv-{name}", "running"))
+                k = (back or {}).get(name, 99)
                 show.append(f'"-p ControlGroup --value {name}") echo "{cg}" ; : >{d}/read-{name} ;;')
                 show.append(f'"-p InvocationID --value {name}") if [ -e {d}/read-{name} ]; then echo {inv}; '
                             f'else echo inv-{name}; fi ;;')
-                show.append(f'"-p SubState --value {name}") echo {sub} ;;')
+                show.append(f'"-p SubState --value {name}") if [ -e {d}/read-{name} ] && '
+                            f'[ "$(cat {d}/slept 2>/dev/null | wc -l)" -lt {k} ]; then echo {sub}; else echo running; fi ;;')
                 if cg:
                     g = root / "sys/fs/cgroup" / cg.lstrip("/")
-                    g.mkdir(parents=True)
+                    g.mkdir(parents=True, exist_ok=True)
                     (g / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in procs))
                 for pid, v in procs.items():
                     if v is not None:
                         (root / "proc" / str(pid)).mkdir(parents=True)
                     if v not in (None, "hidden"):
-                        (root / "proc" / str(pid) / "status").write_text(f"Name:\tx\nSeccomp:\t{v}\nSeccomp_filters:\t1\n")
-            if nested:  # (a control group below a unit's, relative to the root; {pid: Seccomp value})
+                        (root / "proc" / str(pid) / "status").write_text(status(v))
+            if nested:  # (a control group below a unit's, relative to the root; {pid: status})
                 (root / nested[0]).mkdir(parents=True)
                 (root / nested[0] / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in nested[1]))
                 for pid, v in nested[1].items():
                     (root / "proc" / str(pid)).mkdir(parents=True)
-                    (root / "proc" / str(pid) / "status").write_text(f"Seccomp:\t{v}\n")
-            running = "".join(f"{n} loaded active running x\n" for n, (_, _, procs) in units.items() if procs)
+                    (root / "proc" / str(pid) / "status").write_text(status(v))
+            running = "".join(f"{n} loaded active running x\n" for n, (_, procs) in units.items() if procs)
             stub = pathlib.Path(d, "systemctl")
             stub.write_text("#!/bin/sh\ncase $1 in\n"
                             f"is-system-running) [ -e {root}/run/hostcheck-seccomp.done ] && echo stale; echo {state} ;;\n"
@@ -1652,93 +1668,209 @@ class SeccompCheckTest(unittest.TestCase):
                             'show) shift; case "$*" in\n' + "\n".join(show) + "\nesac ;;\nesac\n")
             stub.chmod(0o755)
             sleep = pathlib.Path(d, "sleep")
-            sleep.write_text("#!/bin/sh\n" + "".join(f"echo 'Seccomp:\t2' >{root}/proc/{pid}/status\n" for pid in settles)
-                             + f"echo x >>{d}/slept\n")
+            sleep.write_text("#!/bin/sh\n" + "".join(f"printf '{status(v)}' >{root}/proc/{pid}/status\n"
+                                                     for pid, v in settles.items()) + f"echo x >>{d}/slept\n")
             sleep.chmod(0o755)
             stub_journal(d)
             p = subprocess.run(["/bin/sh", str(IMAGE_DIR / "responder.sh")], input="", capture_output=True, text=True,
-                               timeout=30, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": str(root)})
+                               timeout=60, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": str(root)})
             self.slept = len(pathlib.Path(d, "slept").read_text().split()) if pathlib.Path(d, "slept").exists() else 0
             self.assertTrue((root / "run/hostcheck-seccomp.done").exists(), "no end mark")
         lines = [ln for ln in p.stdout.splitlines() if ln.startswith("HOSTCHECK-SECCOMP")]
         return lines, hostcheck.guest_errors(p.stdout.encode())
 
-    def core(self, procs, filt="~bpf"):
-        return {"agentosd.service": (filt, "/agentos.slice/agentosd.service", procs)}
+    def core(self, procs):
+        return {"agentosd.service": ("/agentos.slice/agentosd.service", procs)}
 
     def test_filtered_processes_pass_and_each_checked_unit_is_named(self):
         units = dict(self.core({101: 2, 102: 2}), **{
-            "agentos-link.service": ("@system-service ~@debug", "/system.slice/agentos-link.service", {201: 2}),
-            "dbus.service": ("~bpf", "/system.slice/dbus.service", {303: 2})})
-        self.assertEqual(self.check(units), (["HOSTCHECK-SECCOMP checked agentosd.service:2 agentos-link.service:1 "
-                                              "dbus.service:1"], []))
+            "agentos-link.service": ("/system.slice/agentos-link.service", {201: 2}),
+            "dbus.service": ("/system.slice/dbus.service", {303: 2})})
+        self.assertEqual(self.check(units), (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:2 "
+                                              "agentos-link.service:1 dbus.service:1"], []))
         self.assertEqual(self.slept, 0)
-        # A service with no filter (systemctl shows "~") is checked like any other: every service has one.
-        units["getty@tty1.service"] = ("~", "/system.slice/system-getty.slice/getty@tty1.service", {302: 0})
-        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED getty@tty1.service pid 302 Seccomp 0"])
+        # Every service is checked, its filter in the unit or not: every service has one.
+        units["getty@tty1.service"] = ("/system.slice/system-getty.slice/getty@tty1.service", {302: 0})
+        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED getty@tty1.service pid 302 Seccomp 0 "
+                                                "filters 0, want 2 and 1"])
         # A degraded boot (a unit failed) has finished starting too.
         self.assertEqual(self.check(units, "degraded"), self.check(units))
 
+    def test_each_process_shows_the_count_the_build_listed(self):
+        # IMG-seccomp-at-boot-fu item 1 (#6890): Seccomp 2 alone is not enough; the count is the build's.
+        units = dict(self.core({101: (2, 3)}), **{
+            "systemd-journald.service": ("/system.slice/systemd-journald.service", {201: (2, 17)})})
+        listed = {"agentosd.service": 3, "systemd-journald.service": 17}
+        self.assertEqual(self.check(units, listed=listed),
+                         (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:1 systemd-journald.service:1"], []))
+        # A weaker replacement (fewer filters) and an added one (more) each fail, on the core and any service.
+        for core, journald in (((2, 2), (2, 17)), ((2, 4), (2, 17)), ((2, 3), (2, 16)), ((2, 3), (2, 18))):
+            with self.subTest(core=core, journald=journald):
+                units = dict(self.core({101: core}), **{
+                    "systemd-journald.service": ("/system.slice/systemd-journald.service", {201: journald})})
+                lines, errors = self.check(units, listed=listed)
+                bad = [("agentosd.service", 101, core, 3), ("systemd-journald.service", 201, journald, 17)]
+                self.assertEqual(errors, [f"HOSTCHECK-SECCOMP-FAILED {u} pid {p} Seccomp 2 filters {v[1]}, want 2 and {w}"
+                                          for u, p, v, w in bad if v[1] != w])
+                self.assertTrue(lines[-1].startswith("HOSTCHECK-SECCOMP checked, 1 failed: "), lines)
+        # An instance takes its template's count, and its own line before it.
+        inst = dict(self.core({101: (2, 3)}), **{"getty@tty1.service": ("/system.slice/getty@tty1.service", {301: (2, 5)})})
+        self.assertEqual(self.check(inst, listed={"agentosd.service": 3, "getty@.service": 5})[1], [])
+        self.assertEqual(self.check(inst, listed={"agentosd.service": 3, "getty@tty1.service": 5, "getty@.service": 4})[1], [])
+        self.assertEqual(self.check(inst, listed={"agentosd.service": 3, "getty@.service": 4})[1],
+                         ["HOSTCHECK-SECCOMP-FAILED getty@tty1.service pid 301 Seccomp 2 filters 5, want 2 and 4"])
+
+    def test_the_list_is_the_builds_and_the_core_must_be_on_it(self):
+        # Item 3 (#6890): the services and counts come from the build's list, which names every service the
+        # bpf check reads; the responder holds no list of its own, the core aside.
+        self.assertEqual(set(re.findall(r"[\w.-]+(?:@[\w.-]*)?\.service", seccomp_function())), {"agentosd.service"})
+        units = dict(self.core({101: 2}), **{"agentos-link.service": ("/system.slice/agentos-link.service", {201: 2})})
+        self.assertEqual(self.check(units, listed=False)[1],
+                         ["HOSTCHECK-SECCOMP-FAILED no list of services at /usr/lib/agentos/seccomp-units"])
+        self.assertEqual(self.check(units, listed={"agentos-link.service": 1})[1],
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service is not on the list of services"])
+        # A service the list does not name (a transient or generated one) needs Seccomp 2 alone, and is marked.
+        units["run-u7.service"] = ("/system.slice/run-u7.service", {401: (2, 9)})
+        self.assertEqual(self.check(units, listed={"agentosd.service": 1, "agentos-link.service": 1}),
+                         (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:1 agentos-link.service:1 "
+                           "run-u7.service:undeclared:1"], []))
+        units["run-u7.service"] = ("/system.slice/run-u7.service", {401: 0})
+        self.assertEqual(self.check(units, listed={"agentosd.service": 1, "agentos-link.service": 1})[1],
+                         ["HOSTCHECK-SECCOMP-FAILED run-u7.service pid 401 Seccomp 0 filters 0, want 2"])
+
+    def test_the_build_list_feeds_the_check(self):
+        # Item 3 (#6890): the list the image build writes, read by the boot check: a drop-in that took a unit's
+        # filters away (its processes show fewer) fails, though the unit is still running and still filtered.
+        with tempfile.TemporaryDirectory() as t:
+            tree = pathlib.Path(t)
+            units = tree / "usr/lib/systemd/system"
+            (units / "service.d").mkdir(parents=True)
+            (units / "service.d/99-agentos-bpf.conf").write_text("[Service]\nSystemCallFilter=~bpf:EPERM\n")
+            (units / "agentosd.service").write_text("[Service]\nExecStart=/bin/true\n")
+            (units / "agentos-link.service").write_text("[Service]\nExecStart=/bin/true\nProtectClock=yes\n")
+            listed, bad = image_check().seccomp_units(tree)
+        self.assertEqual((listed, bad), ("agentos-link.service 6\nagentosd.service 3\n", []))
+        counts = dict(ln.split() for ln in listed.splitlines())
+        listed = {n: int(c) for n, c in counts.items()}
+        for link, errors in (((2, 6), []), ((2, 3), ["HOSTCHECK-SECCOMP-FAILED agentos-link.service pid 201 Seccomp 2 "
+                                                      "filters 3, want 2 and 6"])):
+            with self.subTest(link=link):
+                units = dict(self.core({101: (2, 3)}), **{
+                    "agentos-link.service": ("/system.slice/agentos-link.service", {201: link})})
+                self.assertEqual(self.check(units, listed=listed)[1], errors)
+
     def test_an_unfiltered_process_fails_the_phase(self):
-        # agentosd's filter reset by a drop-in: its loaded filter is empty, and it is checked all the same.
-        for filt in ("~bpf", ""):
-            with self.subTest(filt=filt):
-                lines, errors = self.check(self.core({101: 2, 102: 0}, filt))
-                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 0"])
-                self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked agentosd.service:2")
+        lines, errors = self.check(self.core({101: 2, 102: 0}))
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 0 filters 0, want 2 and 1"])
+        self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked, 1 failed: agentosd.service:2")
         # A child of a filtered unit (its own control group below the unit's), and strict mode (1), fail too.
-        units = dict(self.core({101: 2}), **{"agentos-egress.service": (
-            "~@privileged", "/system.slice/agentos-egress.service", {400: 2})})
+        units = dict(self.core({101: 2}), **{"agentos-egress.service": ("/system.slice/agentos-egress.service", {400: 2})})
         child = pathlib.Path("sys/fs/cgroup/system.slice/agentos-egress.service/child")
         lines, errors = self.check(units, nested=(child, {401: 1, 402: 2}))
-        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 1"])
-        self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked agentosd.service:1 agentos-egress.service:3")
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 1 filters 0, want 2 and 1"])
+        self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked, 1 failed: agentosd.service:1 agentos-egress.service:3")
+
+    def test_the_checked_line_counts_the_failures(self):
+        # Item 4 (#6890): a partial failure shows in the checked line itself.
+        units = dict(self.core({101: 0, 102: (2, 2)}), **{
+            "dbus.service": ("/system.slice/dbus.service", {201: 0}),
+            "agentos-link.service": ("/system.slice/agentos-link.service", {301: 2})})
+        lines, errors = self.check(units)
+        self.assertEqual(len(errors), 3)
+        self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked, 3 failed: agentosd.service:2 dbus.service:1 "
+                                    "agentos-link.service:1")
 
     def test_a_process_still_loading_its_filter_is_read_again(self):
-        # A unit restarting as the check runs: its process is in its group before systemd-executor loads the filter.
-        units = self.core({101: 2, 102: 0})
-        self.assertEqual(self.check(units, settles=(102,)), (["HOSTCHECK-SECCOMP checked agentosd.service:2"], []))
-        self.assertEqual(self.slept, 1)
-        # One that never loads one is read 5 more times, a second apart, and fails.
-        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 0"])
+        # A unit restarting as the check runs: its process is in its group before systemd-executor loads the filter,
+        # and the filters load one at a time.
+        for start in (0, (2, 0)):
+            with self.subTest(start=start):
+                units = self.core({101: 2, 102: start})
+                self.assertEqual(self.check(units, settles=(102,)),
+                                 (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:2"], []))
+                self.assertEqual(self.slept, 1)
+        # One that never loads them is read again each second, 5 seconds at most, and fails.
+        self.assertEqual(self.check(self.core({101: 2, 102: 0}))[1],
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 0 filters 0, want 2 and 1"])
         self.assertEqual(self.slept, 5)
 
-    def test_a_unit_that_restarted_or_left_running_is_reported_not_failed(self):
-        # Its group then holds start, stop or reload commands, and a "+" one runs without the filter.
+    def test_the_whole_check_waits_at_most_one_budget(self):
+        # Item 7 (#6890): the 5 seconds are the check's, not each process's: N bad processes wait 5 s, not 5N.
+        units = dict(self.core({101: 0, 102: 0, 103: 0}), **{
+            "dbus.service": ("/system.slice/dbus.service", {201: 0, 202: 0})})
+        lines, errors = self.check(units)
+        self.assertEqual(len(errors), 5)
+        self.assertEqual(self.slept, 5)
+        # A process that settles after the budget is spent is read once more, and fails if it is still loading.
+        units = dict(self.core({101: 0, 102: 0}))
+        self.assertEqual(self.check(units, settles={102: 2})[1],
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0 filters 0, want 2 and 1"])
+        self.assertEqual(self.slept, 5)
+
+    def test_a_unit_that_restarted_is_read_again_once_it_is_running(self):
+        # Item 6 (#6890): its group may then hold a "+" command, which runs without the filter by design, so it is
+        # read again at running: one whose new process is filtered passes, with the restart named.
         units = dict(self.core({101: 2}), **{"agentos-egress.service": (
-            "~bpf", "/system.slice/agentos-egress.service", {401: 0})})
-        for inv, sub in (("inv-agentos-egress.service", "start-pre"), ("inv-2", "running")):
+            "/system.slice/agentos-egress.service", {401: 0})})
+        for inv, sub in (("inv-agentos-egress.service", "start-pre"), ("inv-2", "running"), ("inv-2", "auto-restart")):
             with self.subTest(inv=inv, sub=sub):
-                lines, errors = self.check(units, after={"agentos-egress.service": (inv, sub)})
+                lines, errors = self.check(units, after={"agentos-egress.service": (inv, sub)}, back={"agentos-egress.service": 1},
+                                           settles={401: 2})
                 self.assertEqual(errors, [])
                 self.assertIn(f"HOSTCHECK-SECCOMP restarted: agentos-egress.service {inv}/{sub}, not "
-                              "inv-agentos-egress.service/running: 401:0", lines)
+                              "inv-agentos-egress.service/running: 401; read again at running", lines)
+                self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:1 agentos-egress.service:1")
+        # One whose filter a drop-in took away, crash-looping under Restart=always: still unfiltered at running.
+        for inv, sub in (("inv-2", "running"), ("inv-2", "auto-restart")):
+            with self.subTest(looping=sub):
+                lines, errors = self.check(units, after={"agentos-egress.service": (inv, sub)}, back={"agentos-egress.service": 1})
+                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 0 filters 0, "
+                                          "want 2 and 1"])
+        # One not back at running within the check's 5 seconds fails, as the list names it.
+        lines, errors = self.check(units, after={"agentos-egress.service": ("inv-2", "auto-restart")})
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service was not back at running"])
+        self.assertEqual(self.slept, 5)
         # Not the core: it runs no "+" command, so its bad processes fail whatever its state.
         for inv, sub in (("inv-2", "running"), ("inv-agentosd.service", "reloading"), ("inv-2", "start-pre")):
             with self.subTest(core=(inv, sub)):
                 lines, errors = self.check(self.core({101: 0, 102: 2}), after={"agentosd.service": (inv, sub)})
-                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0"])
+                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0 filters 0, want 2 and 1"])
                 self.assertFalse([x for x in lines if "restarted" in x], lines)
         # Still the same run, and still running: the failure stands.
-        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 0"])
+        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 0 "
+                                                "filters 0, want 2 and 1"])
         # Each bad process of a unit gets its own line.
-        two = dict(self.core({101: 0, 102: 1}))
-        self.assertEqual(self.check(two)[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0",
-                                              "HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 1"])
+        self.assertEqual(self.check(self.core({101: 0, 102: 1}))[1],
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0 filters 0, want 2 and 1",
+                          "HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 1 filters 0, want 2 and 1"])
 
     def test_a_core_that_is_not_running_fails_the_phase(self):
         for cg, procs in (("", {}), ("/agentos.slice/agentosd.service", {})):
             with self.subTest(cg=cg):
-                units = {"agentos-link.service": ("~bpf", "/system.slice/agentos-link.service", {201: 2}),
-                         "agentosd.service": ("~bpf", cg, procs)}
+                units = {"agentos-link.service": ("/system.slice/agentos-link.service", {201: 2}),
+                         "agentosd.service": (cg, procs)}
                 lines, errors = self.check(units)
                 self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
 
+    def test_a_vanished_service_fails_only_if_the_list_names_it(self):
+        # Item 5 (#6890): a service that exits during the check fails if the build listed it (the core always),
+        # and is named as exited, not checked, otherwise.
+        units = dict(self.core({101: 2}), **{"run-u7.service": ("/system.slice/run-u7.service", {401: None})})
+        units["run-u7.service"][1][402] = None
+        self.assertEqual(self.check(units, listed={"agentosd.service": 1}),
+                         (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:1 run-u7.service:undeclared:exited"], []))
+        units["agentos-link.service"] = ("/system.slice/agentos-link.service", {501: None})
+        lines, errors = self.check(units, listed={"agentosd.service": 1, "agentos-link.service": 1})
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentos-link.service has no process"])
+        self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked, 1 failed: agentosd.service:1 "
+                                    "run-u7.service:undeclared:exited agentos-link.service:0")
+        self.assertEqual(self.check(self.core({101: None}))[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
+
     def test_a_process_gone_since_its_cgroup_was_read_is_skipped_and_a_hidden_status_is_not(self):
         lines, errors = self.check(self.core({101: 2, 102: None}))
-        self.assertEqual((lines, errors, self.slept), (["HOSTCHECK-SECCOMP checked agentosd.service:1"], [], 0))
+        self.assertEqual((lines, errors, self.slept), (["HOSTCHECK-SECCOMP checked, 0 failed: agentosd.service:1"], [], 0))
         self.assertEqual(self.check(self.core({101: 2, 102: "hidden"}))[1],
-                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp unread"])
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp unread, want 2 and 1"])
 
     def test_a_boot_that_did_not_finish_starting_checks_nothing(self):
         for state in ("stopping", "starting", ""):
@@ -1746,6 +1878,21 @@ class SeccompCheckTest(unittest.TestCase):
                 lines, errors = self.check(self.core({101: 0}), state)
                 self.assertEqual(lines, ["HOSTCHECK-SECCOMP skipped: system %s" % (state or "unknown")])
                 self.assertEqual(errors, [])
+
+
+def image_check():
+    """mkosi.finalize as a module, taking this test's uid as the tree's owner (as tests/test_image.py does)."""
+    loader = importlib.machinery.SourceFileLoader("image_check_seccomp", str(ROOT / "image/mkosi/mkosi.finalize"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    mod.TREE_OWNER, mod.TREE_GROUP = os.geteuid(), os.getegid()
+    return mod
+
+
+def seccomp_function():
+    """The responder's seccomp check, from its first comment line to the line that calls it."""
+    text = (IMAGE_DIR / "responder.sh").read_text()
+    return text[text.index("# IMG-seccomp-at-boot"):text.index("\nseccomp\n")]
 
 # The tools root step, line for line (blank and comment lines aside): the image's snapshot stanza
 # alone, selected by its snapshot URI, exactly one of it, and the four stack packages from it (#5055).
@@ -2337,13 +2484,14 @@ class ImageTest(unittest.TestCase):
             self.assertEqual((x["phase"], x["guest_errors"], x["rtc_writes"]), (x["phase"], [], []))
         mor = {x["phase"]: "mor" in [d["change_id"] for d in x["disclosed"]] for x in report["phases"]}
         self.assertEqual(mor, {"boot": False, "restart": False, "unclean": True})
-        # IMG-seccomp-at-boot (#6881): every boot checked the core's processes, and found each under seccomp.
+        # IMG-seccomp-at-boot (#6881, #6890): every boot checked the core's processes, and found each under the
+        # filters the build counted for it, with no failure counted on the checked line.
         for phase, boots in (("boot", 1), ("restart", 2), ("unclean", 1)):
             checked = re.findall(rb"HOSTCHECK-SECCOMP checked([^\r\n]*)",
                                  (self.dir / "untouched" / f"console-{phase}.log").read_bytes())
             self.assertEqual(len(checked), boots, (phase, checked))
             for line in checked:
-                self.assertRegex(line, rb"^ agentosd\.service:[1-9]", (phase, line))
+                self.assertRegex(line, rb"^, 0 failed: agentosd\.service:[1-9]", (phase, line))
             self.assertNotIn(b"HOSTCHECK-SECCOMP restarted: agentosd.service",
                              (self.dir / "untouched" / f"console-{phase}.log").read_bytes(), phase)
 
@@ -2351,7 +2499,8 @@ class ImageTest(unittest.TestCase):
         # IMG-seccomp-at-boot (#6881): a drop-in resets agentosd.service's SystemCallFilter=, as a filter that
         # never loaded would leave it. It is named to sort after every drop-in the image has (the type-wide
         # 99-agentos-bpf.conf among them), so it is applied last. The boot fails on each of the core's
-        # processes, and on nothing else.
+        # processes, and on nothing else; agentosd, which reads its own filters at start (#6890), then exits, so
+        # the check may find no process of it left.
         d = self.dir / "seccomp-in"
         d.mkdir(exist_ok=True)
         (d / "nofilter.conf").write_text("[Service]\nSystemCallFilter=\n")
@@ -2363,7 +2512,8 @@ class ImageTest(unittest.TestCase):
         errors = phase["guest_errors"]
         self.assertTrue(errors, phase)
         for e in errors:
-            self.assertRegex(e, r"^HOSTCHECK-SECCOMP-FAILED agentosd\.service pid \d+ Seccomp 0$", errors)
+            self.assertRegex(e, r"^HOSTCHECK-SECCOMP-FAILED agentosd\.service (pid \d+ Seccomp 0 filters 0, want 2 and "
+                                r"[1-9]\d*|has no process)$", errors)
         self.assertEqual(phase["flagged"], [], phase["flagged"])
 
     def test_the_image_in_shutdown_does_not_answer(self):
