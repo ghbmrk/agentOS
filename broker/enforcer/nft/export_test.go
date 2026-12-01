@@ -190,3 +190,13 @@ func (h *home) TxIP(name string) uint64 {
 	}
 	return links[0].Stats.Tx.Bytes - 14*links[0].Stats.Tx.Packets
 }
+
+// PairPaths is pairs without compiled's policy.Encode check, so a test
+// can reach the guard for a pair naming no device.
+func PairPaths(d policy.Document, l Layout) ([]Path, error) {
+	devs, err := devices(d, l)
+	if err != nil {
+		return nil, err
+	}
+	return pairs(d, l, devs)
+}
