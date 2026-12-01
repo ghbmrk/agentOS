@@ -186,9 +186,11 @@ func TestAskByRunsOnTheMonotonicClockAndEndsAtTheText(t *testing.T) {
 	}
 }
 
-// After a restart while restricted, the ask's monotonic reading is gone,
-// so a question with an ask-by waits for trusted time.
-func TestAskByAfterARestartWaitsForTrustedTime(t *testing.T) {
+// After a restart with no known start, the ask's monotonic reading is
+// gone, so a question with an ask-by is judged by Asked against the
+// reading's end, which bounds true time from above even with no start
+// (Potency 1 on #7001): past it, it closes not asked.
+func TestAskByAfterARestartReadsTheReadingsEnd(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "questions.json")
 	r := newRig(t, func(c *Config) { c.Quiet, c.SendsPerHour, c.Path = nil, 2, path })
 	r.ask("lin0", "x", short("Taxi home?"))
@@ -200,18 +202,13 @@ func TestAskByAfterARestartWaitsForTrustedTime(t *testing.T) {
 	r.open()
 	r.advance(time.Hour)
 	r.b.Tick(context.Background())
-	if st := r.status("lin1", "a"); st.State != Held || len(r.texts()) != 2 {
-		t.Fatalf("restricted after a restart: %+v, texts %q", st, r.texts())
+	if st := r.status("lin1", "a"); st.State != NotAsked || len(r.texts()) != 2 {
+		t.Fatalf("no start after a restart, an hour past its ask-by by the reading's end: %+v, texts %q", st, r.texts())
 	}
 	// The texts loaded from before the restart count for its first hour
 	// only, so one without an ask-by goes out.
 	if st := r.ask("lin2", "b", short("Bus or tram?")); st.State != Waiting {
 		t.Fatalf("an hour after the restart: %+v, texts %q", st, r.texts())
-	}
-	r.set(func() { r.noStart = false })
-	r.b.Tick(context.Background())
-	if st := r.status("lin1", "a"); st.State != NotAsked {
-		t.Fatalf("trusted again, an hour past its ask-by: %+v", st)
 	}
 }
 

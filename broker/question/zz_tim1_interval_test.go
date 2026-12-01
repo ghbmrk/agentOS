@@ -280,3 +280,57 @@ func TestTIM1LoadedDatedQuestionDefaultsOnAWideBoot(t *testing.T) {
 		t.Fatalf("never defaulted on a wide boot: %+v", st)
 	}
 }
+
+// Potency 1 on #7001: an ask-by is a narrowing, so any reading's end
+// judges it, dated or wide. A question held at a reboot with an ask-by is
+// texted on a wide boot while its ask-by has not passed by the reading's
+// end, and closes not asked once it has.
+func TestTIM1LoadedAskByOnAWideBoot(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "questions.json")
+		r := newRig(t, func(c *Config) { c.Path = path })
+		r.set(func() { r.quiet = true })
+		s := slot()
+		s.AskWithin = 20 * time.Minute
+		r.ask("lin1", "q1", s)
+		if late {
+			r.advance(25 * time.Minute)
+		}
+		r.set(func() { r.quiet, r.early, r.mono = false, 5*time.Hour, 0 })
+		r.open()
+		r.b.Tick(context.Background())
+		st := r.status("lin1", "q1")
+		switch {
+		case late && st.State != NotAsked:
+			t.Fatalf("past its ask-by by the reading's end: %+v", st)
+		case !late && (st.State != Waiting || len(r.texts()) != 1 || !strings.Contains(r.texts()[0], "within 30 minutes")):
+			t.Fatalf("within its ask-by on a wide boot: %+v, texts %q", st, r.texts())
+		}
+	}
+}
+
+// UX 2 on #7001: a dated question that lapses on the monotonic clock after
+// a reboot is closed undated, so a late reply names no time until a dated
+// tick dates it, never the old deadline, while the digest still says the
+// time the owner was given passed.
+func TestTIM1MonotonicLapseIsNotBackdated(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "questions.json")
+	r := newRig(t, func(c *Config) { c.Quiet, c.Path = nil, path })
+	r.ask("lin1", "q1", slot()) // "by 13:30"
+	r.advance(80 * time.Minute)
+	r.set(func() { r.noStart, r.mono = true, 0 })
+	r.open()
+	r.advance(41 * time.Minute) // 15:01
+	r.b.Tick(context.Background())
+	if reply, _ := r.answer("Q100 9:00"); reply != `Too late for Q100: I went ahead with "9:30". Your answer is passed on.` {
+		t.Fatalf("late reply %q", reply)
+	}
+	if d := strings.Join(r.b.TakeDigest(), "\n"); !strings.Contains(d, "no reply by 13:30") {
+		t.Fatalf("digest %q", d)
+	}
+	r.set(func() { r.noStart = false })
+	r.b.Tick(context.Background())
+	if reply, _ := r.answer("Q100 9:00"); !strings.Contains(reply, " at 15:01") {
+		t.Fatalf("late reply once dated %q", reply)
+	}
+}

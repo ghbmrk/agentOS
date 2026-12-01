@@ -2,7 +2,6 @@ package clock
 
 import (
 	"context"
-	"errors"
 	"time"
 )
 
@@ -13,7 +12,13 @@ import (
 // states with them: the box clock (the held time while held) from one
 // check, refused while plain sources disagree. No caller reads time this
 // way; every caller reads the interval.
-var errRestricted = errors.New("clock test: plain sources disagree")
+// A const, not an initialized var, so mutgate's reach stays narrow
+// (Potency 3 on #7001).
+const errRestricted = clockTestErr("clock test: plain sources disagree")
+
+type clockTestErr string
+
+func (e clockTestErr) Error() string { return string(e) }
 
 func boxNow(g *Guard, ctx context.Context) (time.Time, error) {
 	now, s := g.refresh(ctx)

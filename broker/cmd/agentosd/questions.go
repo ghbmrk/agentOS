@@ -87,11 +87,11 @@ func clockLine(s clock.Status, loc *time.Location) string {
 	case s.State == clock.Disagree && s.Skew == 0 && s.Authenticated:
 		return "Time check: saved check unreadable at " + at + "; authenticated network time stands. Nothing to do."
 	case s.State == clock.Disagree && s.Skew == 0:
-		return "Time check: saved check unreadable since " + at + "; holds and timeouts wait until time is confirmed."
+		return "Time check: saved check unreadable since " + at + "; holds wait until time is confirmed, questions go on."
 	case s.State == clock.Disagree && s.Authenticated:
 		return "Time check: phone-network time off by " + skewWords(s.Skew) + " since " + at + "; authenticated network time stands."
 	case s.State == clock.Disagree:
-		return "Time check: clocks differ by " + skewWords(s.Skew) + " since " + at + "; holds and timeouts wait until they agree."
+		return "Time check: clocks differ by " + skewWords(s.Skew) + " since " + at + "; holds wait until they agree, questions go on."
 	case s.State == clock.Held:
 		return "Time check: my clock jumped by " + skewWords(s.Skew) + " at " + at + ", unconfirmed; my own count of time stands."
 	case !s.Verified:

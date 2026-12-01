@@ -328,7 +328,9 @@ func (b *Book) dueLocked(e *entry, r reading, m time.Duration) bool {
 	if e.State != Held || e.texted() || b.askByPassed(e, r, m) {
 		return false
 	}
-	return r.ok() || e.AskWithin == 0 || e.askMono && !e.askLoaded
+	// Any reading's end bounds true time from above, so an ask-by it has
+	// not passed has not passed (Potency 1 on #7001).
+	return r.ok() || e.AskWithin == 0 || e.askMono && !e.askLoaded || !r.hi.IsZero() && !e.Asked.IsZero()
 }
 
 // askByPassed reports whether e, unsent, is past its ask-by: on the
@@ -341,7 +343,7 @@ func (b *Book) askByPassed(e *entry, r reading, m time.Duration) bool {
 	if e.askMono && !e.askLoaded && m-e.askedMono >= e.AskWithin {
 		return true
 	}
-	return r.ok() && e.pastAskBy(r.hi)
+	return !r.hi.IsZero() && e.pastAskBy(r.hi) // any reading's end, dated or wide (Potency 1 on #7001)
 }
 
 func (e *entry) pastAskBy(now time.Time) bool {
@@ -1320,7 +1322,11 @@ func (b *Book) lapseLocked(e *entry, now time.Time) {
 	e.State, e.Closed = Defaulted, now
 	by := "within " + waitWords(e.Wait)
 	if !e.Deadline.IsZero() {
-		by = "by " + b.clock(now, e.Deadline)
+		ref := now
+		if ref.IsZero() { // closed on the monotonic clock, dated later
+			ref = e.Deadline
+		}
+		by = "by " + b.clock(ref, e.Deadline)
 	}
 	b.digest = append(b.digest, fmt.Sprintf(`%s "%s": no reply %s, so I went ahead with "%s".`,
 		e.ID, clip(e.Text, 60), by, e.Default))
@@ -1394,17 +1400,20 @@ func (b *Book) monoLapsedLocked(e *entry, m time.Duration) bool {
 // ran out while the interval has no known start (PQ4). A deadline set
 // from a known start dates the lapse; one texted with none has none, and
 // the next tick with a known start dates its close.
-func (b *Book) tickNoStart() {
+func (b *Book) tickNoStart(now reading) {
 	m := b.cfg.Mono()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	changed := false
 	for _, e := range b.qs {
 		if b.monoLapsedLocked(e, m) {
-			b.lapseLocked(e, e.Deadline)
+			// Closed undated: the next dated tick dates it, so a late reply
+			// never names the old deadline as when it went ahead (UX 2 on
+			// #7001).
+			b.lapseLocked(e, time.Time{})
 			changed = true
 		}
-		if e.State == Held && !e.texted() && b.askByPassed(e, reading{}, m) {
+		if e.State == Held && !e.texted() && b.askByPassed(e, now, m) {
 			b.notAskedLocked(e, time.Time{}) // the next tick with a known start dates its close
 			changed = true
 		}
@@ -1438,7 +1447,7 @@ func (b *Book) Tick(ctx context.Context) {
 		return
 	}
 	if !now.ok() {
-		b.tickNoStart()
+		b.tickNoStart(now)
 		b.sendDue(ctx)
 		return
 	}
@@ -1621,7 +1630,7 @@ func (b *Book) Answer(ctx context.Context, text string) (reply string, ok bool) 
 	if e.State == Waiting && now.ok() && b.lapsedLocked(e, now) {
 		b.lapseLocked(e, now.hi) // the deadline passed before the timer ran
 	} else if !now.ok() && b.monoLapsedLocked(e, b.cfg.Mono()) {
-		b.lapseLocked(e, e.Deadline) // likewise, counted on the monotonic clock
+		b.lapseLocked(e, time.Time{}) // likewise, counted on the monotonic clock; dated later
 	}
 	switch e.State {
 	case Answered:

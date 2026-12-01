@@ -71,8 +71,8 @@ func tim1StatusLineIsTheInterval(t *testing.T) {
 		s    clock.Status
 		want []string
 	}{
-		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, []string{"Time check: clocks differ by 2 hours since 09:30", "holds and timeouts wait", "until they agree"}},
-		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, []string{"unreadable since 09:30", "holds and timeouts wait", "until time is confirmed"}},
+		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, []string{"Time check: clocks differ by 2 hours since 09:30", "holds wait", "until they agree", "questions go on"}},
+		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, []string{"unreadable since 09:30", "holds wait", "until time is confirmed", "questions go on"}},
 		{clock.Status{State: clock.Disagree, Skew: -90 * time.Minute, Since: since, Verified: true, Authenticated: true}, []string{"phone-network time off by 1 hour since 09:30", "authenticated network time stands"}},
 		{clock.Status{State: clock.Held, Skew: 10 * time.Minute, Since: since, Verified: true}, []string{"10 minutes at 09:30", "my own count of time stands"}},
 		{clock.Status{State: clock.Disagree, Skew: 3 * 24 * time.Hour, Since: since, Verified: true}, []string{"3 days"}},
@@ -91,9 +91,9 @@ func tim1StatusLineIsTheInterval(t *testing.T) {
 		want string
 	}{
 		{clock.Status{State: clock.Disagree, Since: since, Verified: true, Authenticated: true}, "Time check: saved check unreadable at 09:30; authenticated network time stands. Nothing to do."},
-		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, "Time check: saved check unreadable since 09:30; holds and timeouts wait until time is confirmed."},
+		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, "Time check: saved check unreadable since 09:30; holds wait until time is confirmed, questions go on."},
 		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true, Authenticated: true}, "Time check: phone-network time off by 2 hours since 09:30; authenticated network time stands."},
-		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, "Time check: clocks differ by 2 hours since 09:30; holds and timeouts wait until they agree."},
+		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, "Time check: clocks differ by 2 hours since 09:30; holds wait until they agree, questions go on."},
 		{clock.Status{State: clock.Held, Skew: time.Hour, Since: since, Verified: true}, "Time check: my clock jumped by 1 hour at 09:30, unconfirmed; my own count of time stands."},
 		{clock.Status{State: clock.NetworkOnly, Start: since}, "Time check: not confirmed since start at 09:30 (waiting for network or phone-network time)."},
 		{clock.Status{State: clock.NetworkOnly, Verified: true}, "Time check: network only (no phone-network time)."},
