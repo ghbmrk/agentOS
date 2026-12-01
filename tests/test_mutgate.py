@@ -936,6 +936,11 @@ class Verify(unittest.TestCase):
 # A fixture module pins broker/go.mod's toolchain, whose gofmt mutgate needs (#6442).
 TOOLCHAIN = re.search(r"^toolchain\s+(\S+)$", (ROOT / "broker" / "go.mod").read_text(), re.M)[1]
 GO_MOD = f"module example.invalid/broker\n\ngo 1.22\n\ntoolchain {TOOLCHAIN}\n"
+# The build settings a standard library dep's version names after the toolchain (Security on #6848).
+_ENV = subprocess.run(["go", "env", "GOOS", "GOARCH", "CGO_ENABLED", "GOEXPERIMENT"], capture_output=True, text=True,
+                      cwd=ROOT / "broker").stdout.split("\n")
+PLATFORM = f"{_ENV[0]}/{_ENV[1]} cgo={_ENV[2] or '0'}" + (f" goexperiment={_ENV[3]}" if _ENV[3] else "") if len(_ENV) > 3 else ""
+STDLIB = f"{TOOLCHAIN} {PLATFORM}"
 # hint.go before the PR: one function the tests call.
 BASE_SRC = """package hint
 
@@ -5885,6 +5890,393 @@ class RecordDepsLint(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("cites g, declared outside its own declaration in broker/netguard/b.go, broker/netguard/c.go",
                       r.stderr)
+
+
+class RecordDepsExternal(unittest.TestCase):
+    """MUT-dep-external (#6846, Lens on #6352): a dep can name standard library or vendored code with the version
+    its proof was read against, and a toolchain or vendor bump re-opens the entry."""
+    # REQ: MUT-dep-external
+
+    SRC = RecordDeps.SRC
+    EXT = "package p\n\n// Hash is what a proof cites.\nfunc Hash(s string) int {\n\treturn len(s)\n}\n"
+    OTHER = "package q\n\nfunc Other() int {\n\treturn 1\n}\n"
+    records, entry = RecordDeps.records, RecordDeps.entry
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.run_ = Record().repo(self.d, self.SRC, self.SRC)
+        self.broker = pathlib.Path(self.d) / "broker"
+        self.record = self.broker / "netguard" / mutgate.RECORD
+        self.vendor("v1.0.0")
+
+    def vendor(self, version, ext=EXT, table="a\n"):
+        """broker/go.mod requiring example.invalid/ext at version, whose package p embeds data/table.txt, and
+        example.invalid/ext/p/nested, another module whose package sits in p's directory; vendored."""
+        (self.broker / "go.mod").write_text(GO_MOD + f"\nrequire (\n\texample.invalid/ext {version}\n"
+                                            "\texample.invalid/ext/p/nested v1.0.0\n)\n")
+        v = self.broker / "vendor"
+        for path, text in (("example.invalid/ext/p/p.go", ext), ("example.invalid/ext/p/data/table.txt", table),
+                           ("example.invalid/ext/p/nested/q/q.go", self.OTHER)):
+            (v / path).parent.mkdir(parents=True, exist_ok=True)
+            (v / path).write_text(text)
+        (v / "modules.txt").write_text(f"# example.invalid/ext {version}\n## explicit\nexample.invalid/ext/p\n"
+                                       "# example.invalid/ext/p/nested v1.0.0\n## explicit\n"
+                                       "example.invalid/ext/p/nested/q\n")
+
+    def waive(self, *deps, reason="the two branches return the same value, as `url.Parse` refuses x first"):
+        (pathlib.Path(self.d) / "w.txt").write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {reason}\n")
+        return self.run_("waive", str(pathlib.Path(self.d) / "w.txt"), "--accepted", "#6846",
+                         *(a for dep in deps for a in ("--dep", dep)))
+
+    def stale(self, why):
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("a.go f 'if x > 1 {' rests on " + why, r.stderr)
+        self.assertEqual(r.stdout, "")
+
+    def test_waive_writes_a_standard_library_dep_with_the_pinned_toolchain(self):
+        r = self.waive("net/url:Parse", "net/url:URL.String", "broker/netguard/a.go:f")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        deps = self.entry()["deps"]
+        self.assertEqual([x.get("pkg") or x["file"] for x in deps], ["broker/netguard/a.go", "net/url", "net/url"])
+        self.assertEqual(deps[1], {"pkg": "net/url", "name": "Parse", "version": f"{STDLIB} go=1.22"})
+        self.assertEqual(deps[2]["name"], "URL.String")
+        r = self.records()
+        self.assertEqual((r.returncode, r.stdout.split(" ")[0]), (0, "broker/netguard/a.go:8"), r.stderr)
+
+    def test_a_toolchain_go_or_godebug_bump_reopens_the_entry(self):
+        self.assertEqual(self.waive("net/url:Parse").returncode, 0)
+        mod, rec = (self.broker / "go.mod").read_text(), self.record.read_text()
+        self.assertEqual(self.records().returncode, 0)
+        for change, why in ((lambda: (self.broker / "go.mod").write_text(mod.replace("go 1.22", "go 1.23")),
+                             f"Parse in net/url, which is at {STDLIB} go=1.23 now, not {STDLIB} go=1.22"),
+                            (lambda: (self.broker / "go.mod").write_text(mod + "\ngodebug urlstrictcolons=0\n"),
+                             f"Parse in net/url, which is at {STDLIB} go=1.22 godebug=urlstrictcolons=0 now"),
+                            # A record read against an older toolchain is the same bump, seen from the other side.
+                            (lambda: self.record.write_text(rec.replace(f'"{STDLIB} go=1.22"', f'"go1.20.1 {PLATFORM} go=1.22"')),
+                             f"Parse in net/url, which is at {STDLIB} go=1.22 now, not go1.20.1 {PLATFORM} go=1.22")):
+            with self.subTest(why):
+                (self.broker / "go.mod").write_text(mod)
+                self.record.write_text(rec)
+                self.assertEqual(self.records().returncode, 0)
+                change()
+                self.stale(why)
+        # A pin the running Go is not fails closed: no standard library dep is checked against another library.
+        self.record.write_text(rec)
+        (self.broker / "go.mod").write_text(mod.replace(f"toolchain {TOOLCHAIN}", "toolchain go1.26.99"))
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"not broker/go.mod's toolchain go1.26.99", r.stderr)
+        # A vendor bump leaves a standard library dep alone, and an entry without deps ignores both.
+        (self.broker / "go.mod").write_text(mod)
+        self.vendor("v1.0.1")
+        self.assertEqual(self.records().returncode, 0, self.records().stderr)
+
+    def test_a_vendored_dep_reopens_when_its_module_changes_and_not_for_another_module(self):
+        r = self.waive("example.invalid/ext/p:Hash")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        dep = self.entry()["deps"][0]
+        self.assertEqual((dep["pkg"], dep["name"]), ("example.invalid/ext/p", "Hash"))
+        self.assertRegex(dep["version"], r"^example\.invalid/ext v1\.0\.0 sha256:[0-9a-f]{64}$")
+        self.assertEqual(self.records().returncode, 0)
+        # Another module's package, though under p's directory, is that module's: an edit there keeps the entry.
+        other = self.broker / "vendor" / "example.invalid" / "ext" / "p" / "nested" / "q" / "q.go"
+        other.write_text(self.OTHER.replace("1", "2"))
+        self.assertEqual(self.records().returncode, 0, self.records().stderr)
+        for change in (lambda: self.vendor("v1.0.0", self.EXT.replace("len(s)", "len(s) + 1")),  # content alone
+                       lambda: self.vendor("v1.0.0", table="b\n"),  # a //go:embed file in a subdirectory (L3 on #6848)
+                       lambda: self.vendor("v1.0.0", self.EXT.replace("// Hash is", "// Hash, now, is")),
+                       lambda: (self.broker / "vendor" / "example.invalid" / "ext" / "p" / "LICENSE").write_text("x"),
+                       lambda: self.vendor("v1.0.1")):  # the version line alone
+            with self.subTest():
+                self.vendor("v1.0.0")
+                (self.broker / "vendor" / "example.invalid" / "ext" / "p" / "LICENSE").unlink(missing_ok=True)
+                self.assertEqual(self.records().returncode, 0)
+                change()
+                self.stale("Hash in example.invalid/ext/p, which is at example.invalid/ext v1.0")
+        # A module gone from vendor/ (and go.mod) no longer resolves: the entry is stale, not passed.
+        self.vendor("v1.0.0")
+        (self.broker / "go.mod").write_text(GO_MOD + "\nrequire example.invalid/ext/p/nested v1.0.0\n")
+        (self.broker / "vendor" / "modules.txt").write_text("# example.invalid/ext/p/nested v1.0.0\n## explicit\n"
+                                                            "example.invalid/ext/p/nested/q\n")
+        self.stale("Hash in example.invalid/ext/p, which is neither the standard library nor a module vendored")
+
+    def test_waive_refuses_an_external_name_it_cannot_resolve(self):
+        for dep, code, said in (("net/url:NoSuch", 1, "net/url declares NoSuch 0 times, not once"),
+                                ("no/such/pkg:X", 1, "no/such/pkg does not resolve"),
+                                ("example.invalid/broker/netguard:f", 1, "is the repository's own"),
+                                ("std:X", 1, "std names no single package"),
+                                ("net/url:", 2, "nor <import path>:<name>"),
+                                ("../x:X", 2, "nor <import path>:<name>"),
+                                ("net/url:Parse()", 2, "nor <import path>:<name>"),
+                                ("broker/netguard:f", 2, "nor <import path>:<name>")):
+            with self.subTest(dep):
+                r = self.waive(dep)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn(said, r.stderr)
+                self.assertFalse(self.record.exists())
+
+    def test_a_mutant_that_ignores_external_deps_fails_the_bump_check(self):
+        # The row's mutant: stale_deps skipping every dep outside the repository passes a bumped entry, which
+        # test_a_toolchain_go_or_godebug_bump_reopens_the_entry refuses.
+        self.assertEqual(self.waive("net/url:Parse", "example.invalid/ext/p:Hash").returncode, 0)
+        tool = pathlib.Path(self.d) / "tools" / "mutgate.py"
+        src = tool.read_text()
+        mutant = src.replace('        if "pkg" in x:\n            have = (ext or {})', '        if "pkg" in x:\n'
+                             '            continue\n            have = (ext or {})')
+        self.assertNotEqual(mutant, src)
+        self.vendor("v1.0.1")
+        self.stale("Hash in example.invalid/ext/p")
+        tool.write_text(mutant)
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_mutant_that_hashes_only_a_package_s_own_directory_misses_its_embedded_files(self):
+        # L3 on #6848: x/net/publicsuffix embeds data/; a hash of p's own files alone passes an edit there.
+        self.assertEqual(self.waive("example.invalid/ext/p:Hash").returncode, 0)
+        tool = pathlib.Path(self.d) / "tools" / "mutgate.py"
+        src = tool.read_text()
+        mutant = src.replace("                    if rel not in listed:\n                        todo.append(f)\n",
+                             "                    pass\n")
+        self.assertNotEqual(mutant, src)
+        self.vendor("v1.0.0", table="b\n")
+        self.stale("Hash in example.invalid/ext/p, which is at example.invalid/ext v1.0.0 sha256:")
+        # The mutant writes the entry and then reads the same edit as no change.
+        tool.write_text(mutant)
+        self.record.unlink()
+        self.vendor("v1.0.0")
+        self.assertEqual(self.waive("example.invalid/ext/p:Hash").returncode, 0)
+        self.vendor("v1.0.0", table="b\n")
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_hand_written_external_dep_naming_no_declaration_fails_the_gate(self):
+        # Security on #6848 (release 1): waive refuses such a dep, and a record written by hand with the right version
+        # still names nothing, so the gate refuses it too (killing a deleted "declared once" check in stale_deps).
+        self.vendor("v1.0.0", self.EXT + "\nfunc init() {}\n\nfunc init() {}\n")
+        self.assertEqual(self.waive("net/url:Parse", "example.invalid/ext/p:Hash").returncode, 0)
+        e = self.entry()
+        for pkg, name, n in (("net/url", "NoSuch", 0), ("example.invalid/ext/p", "init", 2)):
+            with self.subTest(name):
+                deps = [{**x, "name": name} if x["pkg"] == pkg else x for x in e["deps"]]
+                self.record.write_text(json.dumps({**e, "deps": deps}) + "\n")
+                self.stale(f"{name} in {pkg}, which declares {name} {n} times now, not once")
+
+    def test_a_record_s_external_deps_are_checked_for_shape(self):
+        good = {"file": "a.go", "mutant": "STATEMENT_DELETION", "func": "b", "decl": "0" * 64, "stmt": ["b()"], "at": 0,
+                "after": "", "occurrence": [1, 1], "reason": "b does nothing", "accepted": "#6846"}
+        ext = {"pkg": "golang.org/x/net/idna", "name": "ToASCII", "version": "golang.org/x/net v0.62.0 sha256:" + "a" * 64}
+        repo = {"file": "broker/kernel/edge.go", "func": "orderProbe", "decl": "1" * 64}
+        for ok in ([ext], [ext, repo], [ext, {**ext, "name": "Profile.ToASCII"}], [{**ext, "pkg": "net/url"}]):
+            self.assertIsNotNone(mutgate.record_entries(json.dumps({**good, "deps": ok}))[0], ok)
+        for bad in ([ext, ext], [{**ext, "decl": "1" * 64}], [{**ext, **repo}], [{k: v for k, v in ext.items() if k != "version"}],
+                    [{**ext, "version": ""}], [{**ext, "version": "v1\nv2"}], [{**ext, "version": " v1"}], [{**ext, "version": 1}],
+                    [{**ext, "pkg": "/net/url"}], [{**ext, "pkg": "net/../url"}], [{**ext, "pkg": "net/url/"}],
+                    [{**ext, "pkg": ".x"}], [{**ext, "pkg": ""}], [{**ext, "name": "a.b.c"}], [{**ext, "name": ""}]):
+            with self.subTest(bad):
+                self.assertIsNone(mutgate.record_entries(json.dumps({**good, "deps": bad}))[0])
+        # Not resolved (as when nothing listed the package), the entry is stale (fail closed).
+        keys = {"a.go": {4: mutgate._entry_key(good)}}
+        found, problems = mutgate.resolve_record("k", [{**good, "deps": [ext]}], keys)
+        self.assertEqual(found, {})
+        self.assertIn("rests on ToASCII in golang.org/x/net/idna, which is not resolved", problems[0])
+
+
+class RecordDepsClosure(unittest.TestCase):
+    """MUT-dep-closure (#6847, L3 on #6352): a repository dep's proof rests on the funcs, vars and consts the dep uses,
+    transitively, in its own directory; an entry names them, and an edit to one re-opens it."""
+    # REQ: MUT-dep-closure
+
+    SRC = RecordDeps.SRC
+    LIB = ("package netguard\n\nimport \"net/url\"\n\nfunc canonAddr(s string) int {\n\treturn alabel(len(s))\n}\n\n"
+           "func alabel(n int) int {\n\treturn n + offset\n}\n\nvar offset = hostName.N\n\n"
+           "var hostName = T{N: limit}\n\nconst limit = 3\n\ntype T struct{ N int }\n\n"
+           "func (T) unrelated() int {\n\treturn 9\n}\n\nfunc far() int {\n\treturn 9\n}\n\nvar _ = url.Parse\n")
+    records, entry = RecordDeps.records, RecordDeps.entry
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.run_ = Record().repo(self.d, self.SRC, self.SRC)
+        self.pkg = pathlib.Path(self.d) / "broker" / "netguard"
+        self.lib = self.pkg / "lib.go"
+        self.lib.write_text(self.LIB)
+        self.record = self.pkg / mutgate.RECORD
+
+    def git(self, *a):
+        return subprocess.run(["git", "-C", self.d, *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def waive(self, *deps, reason="the two branches return the same value, as canonAddr maps every x to 3"):
+        (pathlib.Path(self.d) / "w.txt").write_text(f"Mutant-equivalent: broker/netguard/a.go:8 {reason}\n")
+        return self.run_("waive", str(pathlib.Path(self.d) / "w.txt"), "--accepted", "#6847",
+                         *(a for dep in deps for a in ("--dep", dep)))
+
+    def test_waive_names_every_func_var_const_and_type_the_dep_uses_and_nothing_else(self):
+        r = self.waive("broker/netguard/lib.go:canonAddr")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # hostName's T{...} reaches T and every method declared on T (L3 on #6946); far is used by nothing.
+        self.assertEqual([x["func"] for x in self.entry()["deps"]],
+                         ["canonAddr", "alabel", "offset", "hostName", "limit", "T", "T.unrelated"])
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_an_edit_to_a_callee_or_a_var_in_the_closure_reopens_the_entry_and_an_unrelated_one_does_not(self):
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        for old, new, why in (("return n + offset", "return n - offset", "has changed alabel"),
+                              ("var hostName = T{N: limit}", "var hostName = T{N: 4}", "has changed hostName"),
+                              ("const limit = 3", "const limit = 4", "has changed limit"),
+                              ("return 9\n}\n\nfunc far", "return 8\n}\n\nfunc far", "has changed T.unrelated"),
+                              ("type T struct{ N int }", "type T struct{ N, M int }", "has changed T")):
+            with self.subTest(why):
+                self.lib.write_text(self.LIB)
+                self.assertEqual(self.records().returncode, 0)
+                self.lib.write_text(self.LIB.replace(old, new))
+                r = self.records()
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("rests on alabel in broker/netguard/lib.go, which " if why.endswith("alabel") else why, r.stderr)
+                self.assertIn(why, r.stderr)
+        for old, new in (("func far() int {\n\treturn 9", "func far() int {\n\treturn 7"),):
+            with self.subTest(new):
+                self.lib.write_text(self.LIB.replace(old, new))
+                r = self.records()
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_new_entry_that_omits_a_closure_member_is_refused(self):
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        base = self.git("rev-parse", "HEAD")
+        e = self.entry()
+        for drop in ("alabel", "hostName"):
+            with self.subTest(drop):
+                self.record.write_text(json.dumps({**e, "deps": [x for x in e["deps"] if x["func"] != drop]}) + "\n")
+                r = self.run_("records", "netguard", "--git", base)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"rests on canonAddr in broker/netguard/lib.go, which uses {drop} in broker/netguard/lib.go, "
+                              "and no dep names it", r.stderr)
+                self.assertIn("`mutgate.py waive --dep broker/netguard/lib.go:canonAddr`", r.stderr)
+        self.record.write_text(json.dumps(e) + "\n")
+        r = self.run_("records", "netguard", "--git", base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_an_entry_written_before_the_rule_reopens_when_an_omitted_member_changes(self):
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        e = self.entry()
+        self.record.write_text(json.dumps({**e, "deps": e["deps"][:1]}) + "\n")  # as #6282's waive wrote it
+        base = self.commit()
+        r = self.run_("records", "netguard", "--git", base)
+        self.assertEqual(r.returncode, 0, r.stderr)  # unchanged since the base: reads as before
+        self.lib.write_text(self.LIB.replace("const limit = 3", "const limit = 4"))
+        r = self.run_("records", "netguard", "--git", base)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("which uses limit in broker/netguard/lib.go, changed since the base", r.stderr)
+        self.assertNotIn("uses alabel", r.stderr)
+        # Without a base (premerge's whole-tree run), it reads as before.
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_mutant_that_digests_only_the_named_declaration_misses_a_callee_edit(self):
+        tool = pathlib.Path(self.d) / "tools" / "mutgate.py"
+        src = tool.read_text()
+        mutant = src.replace("            for j in index.get(r, ()):\n", "            for j in ():\n")
+        self.assertNotEqual(mutant, src)
+        tool.write_text(mutant)
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        self.assertEqual(len(self.entry()["deps"]), 1)
+        self.lib.write_text(self.LIB.replace("return n + offset", "return n - offset"))
+        self.assertEqual(self.records().returncode, 0)  # the mutant passes the edit
+        tool.write_text(src)
+        self.lib.write_text(self.LIB)
+        self.record.unlink()
+        self.assertEqual(self.waive("broker/netguard/lib.go:canonAddr").returncode, 0)
+        self.lib.write_text(self.LIB.replace("return n + offset", "return n - offset"))
+        self.assertEqual(self.records().returncode, 1)  # the tool does not
+
+    def reopens(self, lib, edits, deps=None, base=False):
+        """Waive on canonAddr over lib; each (old, new, why) edit to lib then fails records (and, with base, records
+        --git at the waive's commit) naming why; deps, when given, is the entry's deps."""
+        self.lib.write_text(lib)
+        r = self.waive("broker/netguard/lib.go:canonAddr")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if deps is not None:
+            self.assertEqual([x["func"] for x in self.entry()["deps"]], deps)
+        head = self.commit() if base else None
+        for old, new, why in edits:
+            with self.subTest(why=why, new=new):
+                self.assertNotEqual(lib.replace(old, new), lib)
+                self.lib.write_text(lib.replace(old, new))
+                for args in (("records",),) + ((("records", "netguard", "--git", head),) if base else ()):
+                    r = self.run_(*args)
+                    self.assertEqual(r.returncode, 1, (args, r.stdout))
+                    self.assertIn(why, r.stderr)
+                self.lib.write_text(lib)
+
+    # A method run by dynamic dispatch (a value of a local type passed as an interface) is in the closure (L3 on #6946).
+    DISPATCH = ("package netguard\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nfunc canonAddr(s string) int {\n"
+                "\txs := []string{s, \"ab\"}\n\tsort.Sort(byLen(xs))\n\treturn len(fmt.Sprint(addr{xs[0]}))\n}\n\n"
+                "type byLen []string\n\nfunc (b byLen) Len() int { return len(b) }\n\n"
+                "func (b byLen) Less(i, j int) bool { return len(b[i]) < len(b[j]) }\n\n"
+                "func (b byLen) Swap(i, j int) { b[i], b[j] = b[j], b[i] }\n\n"
+                "type addr struct{ h string }\n\nfunc (a addr) String() string { return a.h }\n\nfunc far() int { return 9 }\n")
+
+    def test_a_method_a_sort_interface_or_a_stringer_runs_is_in_the_closure(self):
+        self.reopens(self.DISPATCH, (("len(b[i]) < len(b[j])", "len(b[i]) > len(b[j])", "has changed byLen.Less"),
+                                     ("return a.h", "return a.h + \"x\"", "has changed addr.String"),
+                                     ("type addr struct{ h string }", "type addr struct{ h, p string }", "has changed addr")),
+                     deps=["canonAddr", "byLen", "byLen.Len", "byLen.Less", "byLen.Swap", "addr", "addr.String"])
+
+    # A local interface's method, called directly, through an embedded interface, or as a method value, reaches the
+    # local type's method of that name (`*.area`, L3 on #6946: a mutant dropping it from useName loses sq.area).
+    SHAPES = ("package netguard\n\ntype shaper interface{ area() int }\n\ntype solid interface{ shaper }\n\n"
+              "type sq struct{ n int }\n\nfunc (s sq) area() int { return s.n * s.n }\n\n"
+              "func canonAddr(xs []shaper) int {\n\treturn xs[0].area()\n}\n")
+
+    def test_a_call_to_a_local_interface_method_reaches_the_method_a_local_type_declares(self):
+        for body in ("return xs[0].area()", "var s solid = xs[0].(solid)\n\treturn s.area()",
+                     "f := xs[0].area\n\treturn f()"):
+            with self.subTest(body):
+                self.reopens(self.SHAPES.replace("return xs[0].area()", body),
+                             (("return s.n * s.n", "return s.n + s.n", "has changed sq.area"),))
+                self.record.unlink()
+
+    # A type edit that re-points a call to another existing method, every other digest unchanged, re-opens the entry,
+    # with a base and without one (Security on #6946): the type is a member.
+    POINTS = ("package netguard\n\nfunc canonAddr(s string) int {\n\tvar t T\n\treturn t.Get() + len(s)\n}\n\n"
+              "type T struct{ A }\n\ntype A struct{}\n\nfunc (A) Get() int { return 3 }\n\n"
+              "type B struct{}\n\nfunc (B) Get() int { return 4 }\n")
+
+    def test_a_type_edit_that_re_points_a_call_reopens_the_entry(self):
+        for lib, old, new in ((self.POINTS, "type T struct{ A }", "type T struct{ B }"),
+                              (self.POINTS.replace("type T struct{ A }", "type T = A"), "type T = A", "type T = B"),
+                              (self.POINTS.replace("type T struct{ A }", "type T struct{ f A }").replace("t.Get()", "t.f.Get()"),
+                               "type T struct{ f A }", "type T struct{ f B }")):
+            with self.subTest(old):
+                self.reopens(lib, ((old, new, "has changed T"),), base=True)
+                self.record.unlink()
+
+    def test_a_cited_standard_library_name_needs_its_dep(self):
+        (pathlib.Path(self.d) / "broker" / "go.mod").write_text(GO_MOD)
+        (self.pkg / "a.go").write_text(self.SRC.replace("package netguard\n", "package netguard\n\nimport \"net/url\"\n\nvar _ = url.Parse\n"))
+        reason = "the two branches return the same value, as `url.Parse` refuses x first"
+        r = self.waive(reason=reason)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cites url.Parse, from net/url, with no dep naming it", r.stderr)
+        self.assertIn("`mutgate.py waive --dep net/url:Parse`", r.stderr)
+        self.assertFalse(self.record.exists())
+        r = self.waive("net/url:Parse", reason=reason)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # Prose, an unexported member and a name the file does not import are no citation.
+        for reason in ("as url parsing refuses x first", "as url.parse refuses x", "as `path.Clean` does nothing here"):
+            with self.subTest(reason):
+                self.record.unlink()
+                r = self.waive(reason=reason)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_import_names(self):
+        rows = [{"imports": [["", "net/url"], ["", "gopkg.in/yaml.v3"], ["", "github.com/x/go-thing"], ["", "a/b/v2"],
+                             ["u2", "net/url"], [".", "strings"], ["_", "embed"]]}]
+        self.assertEqual(mutgate.import_names(rows), {"url": "net/url", "yaml": "gopkg.in/yaml.v3", "thing": "github.com/x/go-thing",
+                                                      "b": "a/b/v2", "u2": "net/url"})
 
 
 class MutantScope(unittest.TestCase):
