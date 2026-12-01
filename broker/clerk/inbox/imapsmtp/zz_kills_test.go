@@ -8,7 +8,7 @@ package imapsmtp
 // existing tests: a new test or subtest changes the package's run list, and
 // its tests run goroutines, so mutgate would read every test as changed.
 
-// REQ: CRED-8, DEV-2
+// REQ: DEV-2
 
 import (
 	"context"
