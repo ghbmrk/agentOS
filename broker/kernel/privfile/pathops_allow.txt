@@ -167,7 +167,6 @@ allow broker/cmd/agentos-unlock/main.go unlock os.Remove unlink(2) of -recovery-
 allow broker/cmd/agentos-unlock/main.go writeClerkAnchors os.Remove unlink(2) of -clerk-anchors, /run/agentos-keeper/anchors, under root-owned /run, which only root writes; it removes a link at the name, never follows it
 allow broker/cmd/agentos-unlock/main.go ownDir os.Mkdir the clerk anchors' /run/agentos-keeper in root-owned /run, or -checker-seed's directory; mkdir(2) follows no link, and the Lstat next refuses a link, another uid's directory or one open to others (errNotMine)
 allow broker/cmd/agentos-unlock/main.go putClerkAnchors os.Remove unlink(2) of the anchors file in that checked directory of root's alone
-allow broker/cmd/agentos-unlock/main.go putClerkAnchors os.Chmod the anchors file privfile.WriteAtomic just renamed into that checked directory of root's alone, where no other uid can put a link for chmod(2) to follow
 allow broker/cmd/agentos-unlock/main.go writeCheckerSeed os.Remove unlink(2) of -checker-seed, only after putCheckerSeed's Lstat showed its directory is root's alone (a failure before that, errNotMine, removes nothing; no unit passes the flag today); it removes a link at the name, never follows it
 allow broker/cmd/agentos-unlock/main.go putCheckerSeed os.Remove unlink(2) of the seed file in that checked 0700 directory of root's alone
 allow broker/cmd/agentos-unlock/main.go kernelTPM os.Stat -tpm, /dev/tpmrm0 on the box, in devtmpfs, which only root writes (a software TPM's socket only in tests)

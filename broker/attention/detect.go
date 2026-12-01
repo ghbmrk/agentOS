@@ -76,6 +76,11 @@ const dayFmt = "2006-01-02"
 // be counted once and placed.
 var ErrOutcome = errors.New("attention: an outcome needs its clerk, step, Ran and At")
 
+// ErrFuture: a record is dated after the log's head (Config.Head). Only
+// kernel-stamped times reach the measure, so a record dated ahead is
+// refused rather than allowed to move its clock (#4950).
+var ErrFuture = errors.New("attention: a record is dated after the log's head")
+
 // Record logs one outcome. A step's effect counts once, as it ran, with
 // the flag the clerk's check gave it; a repeat is ignored. A step's first
 // correction counts as a silent failure unless the effect the record
@@ -84,15 +89,18 @@ var ErrOutcome = errors.New("attention: an outcome needs its clerk, step, Ran an
 // so the bound only rises. Outcomes older than Window are dropped.
 //
 // The invariants (D-309; re-derived on #4945's step back):
-//  1. Every outcome names its clerk and step and carries both times, or
-//     the whole call is refused before anything applies: a missing field
-//     is an error, never a silent zero.
+//  1. Every outcome names its clerk and step and carries both times, none
+//     after the log's head (a correction's Ran is not read), or the whole
+//     call is refused before anything applies: a missing field is an
+//     error, never a silent zero, and a time ahead of the log is refused.
 //  2. A step's effect counts at most once, and its correction at most once.
 //  3. Of a correction, only Clerk, Step and At are read. It is judged by
 //     the effect the record holds for its step and placed on that step's
 //     day, which is always its effect's Ran day. A correction that arrives
 //     first sits on its own At's day only until its effect arrives, then
-//     moves there, so both arrival orders give the same Measure.
+//     moves there. Both arrival orders give the same Measure, or a higher
+//     Silent when the effect is outside the window: a correction of a step
+//     the record no longer holds stays silent on its At day (invariant 5).
 //  4. The window is enforced by pruning alone, after every clock move and
 //     every record, so Measure counts exactly what the record holds.
 //  5. Every input the record cannot judge moves the bound up or leaves
@@ -100,9 +108,13 @@ var ErrOutcome = errors.New("attention: an outcome needs its clerk, step, Ran an
 //
 // Outcomes are applied in order and saved once.
 func (o *Optimizer) Record(xs ...Outcome) error {
+	head := o.cfg.Head()
 	for _, x := range xs {
 		if x.Clerk == "" || x.Step == "" || x.Ran.IsZero() || x.At.IsZero() {
 			return ErrOutcome
+		}
+		if x.At.After(head) || (!x.Corrected && x.Ran.After(head)) {
+			return ErrFuture
 		}
 	}
 	o.mu.Lock()

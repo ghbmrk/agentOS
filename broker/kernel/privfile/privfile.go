@@ -56,8 +56,20 @@ func ownOnly(path string, fi os.FileInfo, dir bool) error {
 // no other uid can write (OpenDir); the removal, create, rename and directory
 // sync then work on that open directory, so another uid can neither swap
 // name.tmp for a link that the rename installs at name nor swap dir itself
-// (#3954).
+// (#3954). The file is the owner's alone (0600); WriteAtomicMode gives another mode.
 func WriteAtomic(dir, name string, b []byte, stop func(i int) bool) error {
+	return WriteAtomicMode(dir, name, b, 0o600, stop)
+}
+
+// WriteAtomicMode is WriteAtomic for a file at mode, which only the owner may
+// write (no bit outside 0755). name.tmp is set to mode as it is made, by its
+// descriptor and whatever the umask, so name never exists at another mode: a
+// crash after the rename leaves the new file at its mode, not a step short of
+// it (MUT-6368-fu, #6511).
+func WriteAtomicMode(dir, name string, b []byte, mode os.FileMode, stop func(i int) bool) error {
+	if mode&^0o755 != 0 {
+		return fmt.Errorf("run: %s: mode %v lets another uid write it or is not a plain mode", name, mode)
+	}
 	d, r, err := OpenDir(dir)
 	if err != nil {
 		return err
@@ -73,6 +85,9 @@ func WriteAtomic(dir, name string, b []byte, stop func(i int) bool) error {
 			}
 			var err error
 			f, err = r.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+			if err == nil {
+				err = f.Chmod(mode)
+			}
 			return err
 		},
 		func() error { _, err := f.Write(b); return err },
