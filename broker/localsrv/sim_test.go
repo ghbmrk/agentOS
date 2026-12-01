@@ -50,6 +50,7 @@ func TestAdoptingASIMAlwaysTakesACode(t *testing.T) {
 	if a.Text != "Done. I'll use that SIM for my number. Texts with you start again within a minute." {
 		t.Fatalf("reply: %q", a.Text)
 	}
+	localsrv10Kills(t) // MUT-kill-localui-10 (#6774): subtests, so mutgate's targets stay theirs
 }
 
 // The vault unlock's sign-in proof is not a code the owner holds in hand

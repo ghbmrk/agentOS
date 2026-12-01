@@ -301,6 +301,7 @@ func TestAccountPlanSendersReadErrorIsAnError(t *testing.T) {
 			t.Fatalf("read %d: a failed senders read planned %+v", i, p)
 		}
 	}
+	run10Kills(t) // MUT-kill-localui-10 (#6774): subtests, so mutgate's targets stay theirs
 }
 
 // A sign-in the IMAP server refuses while the plan is read is that
