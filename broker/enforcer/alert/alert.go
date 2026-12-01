@@ -465,14 +465,17 @@ func (a *Alerts) Paused() { _, _ = a.Raise(ChannelPaused, "") }
 // owner resumed the channel there (slice b).
 func (a *Alerts) Resumed() error {
 	a.mu.Lock()
-	i := a.open(ChannelPaused, "")
-	var err error
-	if i >= 0 {
-		err = a.resolve(i)
-	}
+	err := a.resumedLocked()
 	a.mu.Unlock()
 	a.show()
 	return err
+}
+
+func (a *Alerts) resumedLocked() error {
+	if i := a.open(ChannelPaused, ""); i >= 0 {
+		return a.resolve(i)
+	}
+	return nil
 }
 
 // Resolve closes open alert id. Only the enforcer's page calls it, after
@@ -552,15 +555,53 @@ func (a *Alerts) Reseal(ids []uint64) {
 // has an ID no cover names, whatever the journal kept of the covered
 // alerts' counts.
 func (a *Alerts) LiftedCovered(device string, ids []uint64) error {
-	if len(ids) == 0 {
-		a.show()
-		return nil
+	err := a.CloseCovered(device, ids, false)
+	a.show()
+	return err
+}
+
+// CloseCovered is LiftedCovered without showing the light, and, when
+// paused, Resumed too. The daemon's cuts call it under their own lock,
+// which the channel's Stage and the drop's hold take on every request, so
+// a slow bulb must not be waited on there (#6015 item 3); the caller shows
+// the light (Refresh) once it has let that lock go.
+func (a *Alerts) CloseCovered(device string, ids []uint64, paused bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var err error
+	if paused {
+		err = a.resumedLocked()
 	}
-	return a.lifted(device, ids)
+	if len(ids) == 0 {
+		return err
+	}
+	return errors.Join(err, a.liftedLocked(device, ids))
+}
+
+// Uncovered reports whether an open trip or missing record from device is
+// one no lift covers (not sealed by Cover or Reseal): a cut stands for it,
+// or should. The daemon asks at start-up, after a saved lift's IDs are
+// sealed again, so a box whose record and alerts disagree is set right
+// (#6015).
+func (a *Alerts) Uncovered(device string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.ContainsFunc(a.log, func(r Record) bool {
+		return r.Open && r.Kind.Lights() && r.Device == device && !a.sealed[r.ID]
+	})
 }
 
 func (a *Alerts) lifted(device string, ids []uint64) error {
 	a.mu.Lock()
+	err := a.liftedLocked(device, ids)
+	a.mu.Unlock()
+	a.show()
+	return err
+}
+
+// liftedLocked resolves device's open trips and missing records, only
+// those ids names when it is not nil; a.mu is held.
+func (a *Alerts) liftedLocked(device string, ids []uint64) error {
 	var err error
 	for i := range a.log {
 		r := a.log[i]
@@ -569,8 +610,6 @@ func (a *Alerts) lifted(device string, ids []uint64) error {
 		}
 		err = errors.Join(err, a.resolve(i))
 	}
-	a.mu.Unlock()
-	a.show()
 	return err
 }
 

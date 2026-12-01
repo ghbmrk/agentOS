@@ -878,9 +878,12 @@ func nonZero(d time.Duration) time.Duration {
 // is longer than MaxSentence runes (#5683). cut is false while the
 // sentence may still go on.
 func Cut(s string) (sentence, rest string, cut bool) {
-	n := 0
+	n, b := 0, len(s)
 	for i, r := range s {
 		if n == MaxSentence {
+			// b is a byte index taken from s itself, never re-encoded:
+			// an invalid byte is one rune here but three bytes as U+FFFD (#6900).
+			b = i
 			break
 		}
 		n++
@@ -895,10 +898,9 @@ func Cut(s string) (sentence, rest string, cut bool) {
 			}
 		}
 	}
-	if utf8.RuneCountInString(s) <= MaxSentence {
+	if b == len(s) {
 		return "", s, false
 	}
-	b := len(string([]rune(s)[:MaxSentence]))
 	if sp := strings.LastIndexFunc(s[:b], unicode.IsSpace); sp > 0 {
 		b = sp
 	}
