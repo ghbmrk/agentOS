@@ -4,7 +4,7 @@ package privfile
 // that ends the write after a step as a crash would, but nothing required a
 // caller's package to test it: #3311, #3444, #3476, #3434, #3868 and #3881
 // were each a save whose failure path no test reached until review found it.
-// So every WriteAtomic call in a non-test file under broker/ (this package
+// So every WriteAtomic or WriteAtomicMode call (stop is its last argument) in a non-test file under broker/ (this package
 // aside) passes stop as a struct field or as a parameter of the function or
 // method the call is in, and a _test.go file in the caller's directory that
 // the per-PR race run compiles (raceRun) sets it to a provably non-nil value:
@@ -74,7 +74,7 @@ func TestEveryWriteAtomicCallerTestsACrash(t *testing.T) {
 		t.Helper()
 		files = clone(files)
 		if _, ok := files["broker/kernel/privfile/privfile.go"]; !ok {
-			files["broker/kernel/privfile/privfile.go"] = "package privfile\n\nfunc WriteAtomic(dir, name string, b []byte, stop func(int) bool) error { return nil }\n"
+			files["broker/kernel/privfile/privfile.go"] = "package privfile\n\nfunc WriteAtomic(dir, name string, b []byte, stop func(int) bool) error { return nil }\n\nfunc WriteAtomicMode(dir, name string, b []byte, mode uint32, stop func(int) bool) error { return nil }\n"
 		}
 		problems, err := crashLint(fakeRepo(t, files), pending)
 		if err != nil {
@@ -92,6 +92,16 @@ func TestEveryWriteAtomicCallerTestsACrash(t *testing.T) {
 		src := call + "func Save(dir string, b []byte) error { return privfile.WriteAtomic(dir, \"f\", b, nil) }\n"
 		one(t, lint(t, map[string]string{"broker/side/side.go": src}, ""), "broker/side/side.go:5: Save")
 		one(t, lint(t, map[string]string{"broker/side/side.go": src, "broker/side/side_test.go": "package side\n"}, ""), "nil stop")
+	})
+	t.Run("WriteAtomicMode is held as WriteAtomic", func(t *testing.T) {
+		src := call + "func Save(dir string, stop func(int) bool) error { return privfile.WriteAtomicMode(dir, \"f\", nil, 0o644, stop) }\n"
+		one(t, lint(t, map[string]string{"broker/side/side.go": src}, ""), "broker/side/side.go:5: Save")
+		files := map[string]string{"broker/side/side.go": src, "broker/side/side_test.go": "package side\n\nfunc f() { Save(\"d\", func(int) bool { return true }) }\n"}
+		if problems := lint(t, files, ""); len(problems) != 0 {
+			t.Fatalf("got %q, want none", problems)
+		}
+		files["broker/side/side.go"] = call + "func Save(dir string, stop func(int) bool) error { return privfile.WriteAtomicMode(dir, \"f\", nil, 0o644, nil) }\n"
+		one(t, lint(t, files, ""), "broker/side/side.go:5: Save")
 	})
 	t.Run("a test-set stop field passes", func(t *testing.T) {
 		for name, test := range map[string]string{
@@ -545,7 +555,7 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 	}
 	isWriteAtomic := func(o types.Object) bool {
 		fn, ok := o.(*types.Func)
-		return ok && fn.Pkg() != nil && fn.Pkg().Path() == importPath && fn.Name() == "WriteAtomic"
+		return ok && fn.Pkg() != nil && fn.Pkg().Path() == importPath && (fn.Name() == "WriteAtomic" || fn.Name() == "WriteAtomicMode")
 	}
 	var seams []stopSeam
 	for _, f := range srcs {
@@ -567,7 +577,7 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 					if id := calleeIdent(c.Fun); id != nil && isWriteAtomic(info.Uses[id]) {
 						called[id] = true
 						fn := enclosingName(stack)
-						if s, msg := seamOf(info, c.Args[3], stack); msg != "" {
+						if s, msg := seamOf(info, c.Args[len(c.Args)-1], stack); msg != "" {
 							report(c.Pos(), fn, msg)
 						} else {
 							s.pos, s.caller = c.Pos(), fn

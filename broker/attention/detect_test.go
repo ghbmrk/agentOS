@@ -160,7 +160,7 @@ func TestMeasurePersists(t *testing.T) {
 	clean(t, o, "pay", t0.Add(-80*24*time.Hour), 300)
 	earnOn(t, o, t0.Add(-10*24*time.Hour))
 	before := o.Measure("pay")
-	o2, err := New(Config{Store: st, UserContent: func(string) bool { return false }})
+	o2, err := New(Config{Store: st, UserContent: func(string) bool { return false }, Head: farHead})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +437,7 @@ func TestRecordSaves(t *testing.T) {
 		recordAll(t, o, Outcome{Clerk: "pay", Step: "pay-" + strconv.Itoa(i), Ran: at, At: t0, Corrected: true})
 	}
 	before := o.Measure("pay")
-	o2, err := New(Config{Store: st, UserContent: func(string) bool { return false }})
+	o2, err := New(Config{Store: st, UserContent: func(string) bool { return false }, Head: farHead})
 	if err != nil {
 		t.Fatal(err)
 	}

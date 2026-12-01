@@ -6,8 +6,6 @@ package sipline_test
 // simulated provider records the SIP the line sends and can rewrite or
 // drop messages, as a provider or network could.
 
-// REQ: ADP-12
-
 import (
 	"bufio"
 	"context"

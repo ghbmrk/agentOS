@@ -2,11 +2,10 @@
 
 package sipline_test
 
-// REQ: ADP-12
-//
 // SIP-route-pin (#6932, Security R1 on #6931): the line connects only to
-// the provider, whatever route a message names (ASSUMPTIONS SL15). Also kills the TLS ServerName
-// (sipline.go) and dialog-context (call.go) mutants #6931 found.
+// the provider, whatever route a message names (ASSUMPTIONS SL15). Also
+// kills the TLS ServerName (sipline.go) and dialog-context (call.go)
+// mutants #6931 found.
 
 import (
 	"bufio"
