@@ -180,10 +180,10 @@ func TestFreshAfter(t *testing.T) {
 	}
 }
 
-// failJournal is an alert journal that refuses every append.
-type failJournal struct{ memJournal }
+// refuseJournal is an alert journal that refuses every append.
+type refuseJournal struct{ memJournal }
 
-func (failJournal) Append([]byte) error { return errors.New("disk full") }
+func (*refuseJournal) Append([]byte) error { return errors.New("disk full") }
 
 // TestStallAlertRefusedIsLogged (#6017, P6): a stall whose alert the
 // journal refuses still reaches the log, with the alert's kind and the
@@ -193,7 +193,7 @@ func TestStallAlertRefusedIsLogged(t *testing.T) {
 	var mu sync.Mutex
 	n := bareAP(&log, &mu, nil)
 	var err error
-	if n.d.alerts, err = alert.New(alert.Config{Send: func(wire.Alert) error { return errNoCore }, Light: &fakeLight{}, Journal: &failJournal{}}); err != nil {
+	if n.d.alerts, err = alert.New(alert.Config{Send: func(wire.Alert) error { return errNoCore }, Light: &fakeLight{}, Journal: &refuseJournal{}}); err != nil {
 		t.Fatal(err)
 	}
 	n.report(n.points[0], 1, push.Result{Abandoned: push.MaxAbandoned}, push.ErrStalled)
