@@ -1068,10 +1068,11 @@ jobs:
         # CODEX_HOME's auth.json, and must run under the CLI's bwrap and seccomp (CRED-5, C5).
         # Built as root, as the rootfs test builds it: inside the CLI's user namespace root keeps no override
         # on a workspace owned by an unmapped uid, and bwrap cannot create the .git mount point.
+        # The fetches are two plain lines, not a loop: tools/root_tests.py counts a step with shell
+        # control flow as covering no root test.
         run: |
-          for t in codex.tgz bubblewrap.tar.xz; do
-            PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins "$t" "$RUNNER_TEMP/$t"
-          done
+          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins codex.tgz "$RUNNER_TEMP/codex.tgz"
+          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins bubblewrap.tar.xz "$RUNNER_TEMP/bubblewrap.tar.xz"
           sudo env "PATH=$PATH" GOTOOLCHAIN=local GOWORK=off HOME=/root GOCACHE=/tmp/gocache GUEST_BASE=/tmp/guest-base \
             CODEX_TARBALL="$RUNNER_TEMP/codex.tgz" BWRAP_TARBALL="$RUNNER_TEMP/bubblewrap.tar.xz" \
             GUEST_SHIPPED=/tmp/guest-shipped-codex sh guest/codex/build-rootfs.sh /tmp/cxroot
