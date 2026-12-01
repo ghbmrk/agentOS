@@ -35,8 +35,6 @@ sh "$HERE/debian-archive-keyring.sh"
 OUT=$(realpath -m "${1:-$HERE/out}"); DRIVERS=${3:+$(realpath "$3")}
 SOURCE_DATE_EPOCH=$(git -c safe.directory="$REPO" -C "$REPO" log -1 --format=%ct); export SOURCE_DATE_EPOCH
 VERSION=${2:-$(TZ=UTC git -c safe.directory="$REPO" -C "$REPO" log -1 --date=format-local:%Y%m%d.%H%M%S --format=%cd)}
-GVISOR=release-20260928.0
-GVISOR_SHA512=c8d3a9fd4d4c4f5b8ff213caa4517356be128d18659ec4cde37828fe797f61a9725a602a846c81a8ed19c057a996515d31c081eba343ed4613a89951ba32ed59
 
 mkdir -p "$OUT"
 # One debian-security snapshot for the whole build (IMG-repro-security-pin, #5021): the apt sources
@@ -73,11 +71,9 @@ done
 (cd "$REPO/broker" && CGO_ENABLED=0 go build -trimpath -ldflags=-buildid= \
 	-o "$STAGE/usr/lib/agentos/agentos-requal-driver" ./vm/requal/driver/cmd/agentos-requal-driver)
 
-# gVisor, the same release and hash as CI's machine tests, with its sidecars beside runsc as CI
+# gVisor, the same pin as CI's machine tests (gvisor.tar.bz2 in tools/fetch.pins), with its sidecars beside runsc as CI
 # installs them: this release's runsc refuses to start a sandbox without gvisor-bin/ (#1701).
-curl -fsSLo "$OUT/gvisor.tar.bz2" \
-	"https://storage.googleapis.com/gvisor/releases/release/${GVISOR#release-}/x86_64/gvisor.tar.bz2"
-echo "$GVISOR_SHA512  $OUT/gvisor.tar.bz2" | sha512sum -c -
+python3 -I "$REPO/tools/pins.py" fetch "$REPO/tools/fetch.pins" gvisor.tar.bz2 "$OUT/gvisor.tar.bz2"
 mkdir -p "$OUT/gvisor" && tar -xjf "$OUT/gvisor.tar.bz2" -C "$OUT/gvisor"
 install -m 0755 "$OUT/gvisor/runsc" "$STAGE/usr/lib/agentos/runsc"
 mkdir -p "$STAGE/usr/lib/agentos/gvisor-bin"
@@ -117,7 +113,7 @@ sh "$HERE/infer.sh" "$STAGE" "$OUT/infer"
 # The OpenClaw guest's root file system (P1-7), as an agent-machine image.
 sh "$REPO/guest/openclaw/build-rootfs.sh" "$STAGE/usr/lib/agentos/images/openclaw"
 # The Codex provider worker's (S8-W1, #1721): provagent's codex declaration names this image, and
-# agentosd registers it (-image codex=); the CLI is pinned by npm's integrity hash.
+# agentosd registers it (-image codex=); the CLI is the codex.tgz pin in tools/fetch.pins.
 sh "$REPO/guest/codex/build-rootfs.sh" "$STAGE/usr/lib/agentos/images/codex"
 sh "$HERE/check_codex_pin.sh" "$REPO" "$STAGE/usr/lib/agentos/images/codex"
 # The dpkg status of the packages whose files the guests carry, beside their manifest: the image

@@ -643,7 +643,7 @@ if [ -n "${INFER:-}" ]; then
 	IS=$W/infer-share
 	rm -rf "$IS"; mkdir -p "$IS"
 	cp "$INFER/infer.test" "$IS/infer.test" && echo "ok   infer.test for the inference boot" || { echo "MISS infer.test for the inference boot"; fail=1; }
-	PIN=$(sed -n 's/^embed_sha256=//p' "$HERE/../broker/cmd/agentos-infer/llama.pins")
+	PIN=$(python3 -I "$HERE/../tools/pins.py" get "$HERE/../broker/cmd/agentos-infer/llama.pins" Qwen3-Embedding-0.6B-Q8_0.gguf)
 	P9="trans=virtio,version=9p2000.L"
 	INFER_UNITS="$(smbios_cred systemd.extra-unit.ci-infer.service "[Unit]\nDescription=agentOS local inference real test (CI only)\nAfter=systemd-sysusers.service systemd-tmpfiles-setup.service\nBefore=agentos-boot-report.service serial-getty@ttyS0.service\n[Service]\nType=oneshot\nTimeoutStartSec=1800\nPrivateNetwork=yes\nStandardOutput=journal+console\nStandardError=journal+console\nEnvironment=AGENTOS_LLAMA_SERVER=/usr/lib/agentos/infer/llama-server AGENTOS_LLAMA_EMBED_MODEL=/usr/lib/agentos/infer/Qwen3-Embedding-0.6B-Q8_0.gguf AGENTOS_LLAMA_EMBED_SHA256=$PIN\nExecStart=/bin/sh -c 'mkdir -p /run/agentos-ci-infer && mount -t 9p -o $P9,ro infer /run/agentos-ci-infer && setpriv --reuid=agentos-infer --regid=agentos-infer --clear-groups --no-new-privs /run/agentos-ci-infer/infer.test -test.run ^TestRealRuntime -test.v -test.timeout 25m; echo agentos-infer-boot: DONE'\n")"
 	INFER_UNITS="$INFER_UNITS$(smbios_cred systemd.unit-dropin.multi-user.target '[Unit]\nWants=ci-infer.service\n')"

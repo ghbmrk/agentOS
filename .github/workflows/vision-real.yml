@@ -1,13 +1,13 @@
 name: vision-real
 # VIS-models (#3515 parts e1, e2, e3): the vision service on the real ONNX Runtime, detector,
-# face, plate and sound models. Every file is downloaded, checked against its pin and refused on a
+# face, plate and sound models. Every file is fetched through tools/pins.py, which refuses it on a
 # mismatch before anything runs: the runtime library and the models against
 # broker/cmd/agentos-vision/models.pins (the same pins the runtime checks again when it
 # loads), the scene set against scenes.pins, the face set against faces.pins, the plate set
-# against plates.pins and the sound set against sounds.pins. The tests then run under the tags vision_onnx
-# and vision_real, and fail, never skip, without the files. It runs when the service, the
-# protocol or the pins change, nightly, or on demand; ci.yml compiles the same tests on
-# every change, so a break to them shows there first.
+# against plates.pins and the sound set against sounds.pins, one pin per file. The tests then
+# run under the tags vision_onnx and vision_real, and fail, never skip, without the files. It
+# runs when the service, the protocol or the pins change, nightly, or on demand; ci.yml compiles
+# the same tests on every change, so a break to them shows there first.
 on:
   pull_request:
     paths:
@@ -70,49 +70,40 @@ jobs:
             python3 -I tools/pins.py fetch "$pins" $m "$d/$m"
           done
           echo "AGENTOS_VISION_MODELS=$d" >> "$GITHUB_ENV"
+      # The scene and sound sets are pinned file by file (#6515): the names come from the pinned
+      # metadata, checked against a strict pattern, and must be exactly the pinned members, each
+      # fetched through tools/pins.py (its retry; a file off its pin fails the step).
       - name: Download the pinned scene set, check its hashes
         run: |
           pins=broker/cmd/agentos-vision/scenes.pins
-          pin() { awk -v k="$1" '$1 == k {print $2}' "$pins"; }
           d="$RUNNER_TEMP/vision-scenes"
           mkdir -p "$d/images"
-          base="$(pin base)/$(pin revision)"
-          curl -fsSL --retry 3 --retry-delay 5 -o "$d/instances.json" "$base/annotations/instances_val2017_mini500.json"
-          got=$(sha256sum "$d/instances.json" | cut -d' ' -f1)
-          [ "$got" = "$(pin instances_sha256)" ] || { echo "::error file=$pins::instances.json hashes to $got"; exit 1; }
+          python3 -I tools/pins.py fetch "$pins" instances_val2017_mini500.json "$d/instances.json"
           jq -r '.images[].file_name' "$d/instances.json" | sort > "$d/names"
           grep -qvE '^[0-9]{12}\.jpg$' "$d/names" && { echo "::error file=$pins::an image name outside [0-9]{12}.jpg"; exit 1; }
-          xargs -P 8 -I{} curl -fsSL --retry 3 --retry-delay 5 -o "$d/images/{}" "$base/images/val2017/{}" < "$d/names"
-          got=$(cd "$d/images" && xargs sha256sum < "$d/names" | sha256sum | cut -d' ' -f1)
-          [ "$got" = "$(pin images_sha256)" ] || { echo "::error file=$pins::the images hash to $got"; exit 1; }
+          python3 -I tools/pins.py names "$pins" | grep -vx instances_val2017_mini500.json | sort | cmp - "$d/names" ||
+            { echo "::error file=$pins::the annotations name other images than the pins"; exit 1; }
+          xargs -P 8 -I{} python3 -I tools/pins.py fetch "$pins" {} "$d/images/{}" < "$d/names"
           echo "AGENTOS_VISION_SCENES=$d" >> "$GITHUB_ENV"
       - name: Download the pinned face set, check its hash
         run: |
           pins=broker/cmd/agentos-vision/faces.pins
-          pin() { awk -v k="$1" '$1 == k {print $2}' "$pins"; }
           d="$RUNNER_TEMP/vision-faces"
           mkdir -p "$d/images"
-          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/faces.tar" "$(pin base)/$(pin revision)/$(pin shard)"
-          got=$(sha256sum "$RUNNER_TEMP/faces.tar" | cut -d' ' -f1)
-          [ "$got" = "$(pin shard_sha256)" ] || { echo "::error file=$pins::the face shard hashes to $got"; exit 1; }
+          python3 -I tools/pins.py fetch "$pins" validation-000000.tar "$RUNNER_TEMP/faces.tar"
           # Only plain portrait names are taken out, so no member can name a path.
           tar -tf "$RUNNER_TEMP/faces.tar" | grep -E '^SFHQ_pt1_[0-9]{8}_resize\.\.jpg$' > "$d/names"
           tar -xf "$RUNNER_TEMP/faces.tar" -C "$d/images" --no-same-owner --no-same-permissions -T "$d/names"
           echo "AGENTOS_VISION_FACES=$d" >> "$GITHUB_ENV"
       - name: Download the pinned plate set, check its hash, unpack it
         run: |
-          pins=broker/cmd/agentos-vision/plates.pins
-          pin() { awk -v k="$1" '$1 == k {print $2}' "$pins"; }
           d="$RUNNER_TEMP/vision-plates"
           mkdir -p "$d"
-          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/plates.parquet" "$(pin base)/$(pin revision)/$(pin shard)"
-          got=$(sha256sum "$RUNNER_TEMP/plates.parquet" | cut -d' ' -f1)
-          [ "$got" = "$(pin shard_sha256)" ] || { echo "::error file=$pins::the plate shard hashes to $got"; exit 1; }
+          python3 -I tools/pins.py fetch broker/cmd/agentos-vision/plates.pins train-00000-of-00003.parquet "$RUNNER_TEMP/plates.parquet"
           # pyarrow, held to its wheels' hashes and no dependency, only reads the shard; the
           # files are named by row number, so no value in the shard can name a path.
           python3 -m venv "$RUNNER_TEMP/pa"
-          { printf 'pyarrow==%s' "$(pin pyarrow)"; awk '$1 == "pyarrow_wheel" {printf " --hash=sha256:%s", $2}' "$pins"; echo; } > "$RUNNER_TEMP/requirements-pa.txt"
-          (cd "$RUNNER_TEMP" && pa/bin/pip install --quiet --no-deps --only-binary :all: --require-hashes -r requirements-pa.txt)
+          "$RUNNER_TEMP/pa/bin/pip" install --quiet --no-deps --only-binary :all: --require-hashes -r broker/cmd/agentos-vision/requirements-plates.txt
           "$RUNNER_TEMP/pa/bin/python" -I - "$RUNNER_TEMP/plates.parquet" "$d" <<'EOF'
           import sys, pyarrow.parquet as pq
           src, d = sys.argv[1], sys.argv[2]
@@ -128,23 +119,21 @@ jobs:
           EOF
           echo "AGENTOS_VISION_PLATES=$d" >> "$GITHUB_ENV"
       - name: Download the pinned sound set, check its hashes
+        env:
+          FOLDS: "3 4" # the folds sounds.pins pins; the thresholds were set on 1 and 2
         run: |
           pins=broker/cmd/agentos-vision/sounds.pins
-          pin() { awk -v k="$1" '$1 == k {print $2}' "$pins"; }
           d="$RUNNER_TEMP/vision-sounds"
           mkdir -p "$d/audio"
-          curl -fsSL --retry 3 --retry-delay 5 -o "$d/esc50.csv" "$(pin base)/meta/esc50.csv"
-          got=$(sha256sum "$d/esc50.csv" | cut -d' ' -f1)
-          [ "$got" = "$(pin meta_sha256)" ] || { echo "::error file=$pins::esc50.csv hashes to $got"; exit 1; }
-          folds=$(awk '$1 == "folds" {$1 = ""; print}' "$pins")
-          awk -F, -v folds="$folds" 'BEGIN {n = split(folds, f, " "); for (i = 1; i <= n; i++) want[f[i]] = 1}
+          python3 -I tools/pins.py fetch "$pins" esc50.csv "$d/esc50.csv"
+          awk -F, -v folds="$FOLDS" 'BEGIN {n = split(folds, f, " "); for (i = 1; i <= n; i++) want[f[i]] = 1}
             NR > 1 && ($2 in want) {print $1 "\t" $4}' "$d/esc50.csv" > "$d/clips.tsv"
           cut -f1 "$d/clips.tsv" | sort > "$d/names"
           grep -qvE '^[1-5]-[0-9]+-[A-Z]-[0-9]+\.wav$' "$d/names" && { echo "::error file=$pins::a clip name outside the ESC-50 pattern"; exit 1; }
           cut -f2 "$d/clips.tsv" | grep -qvE '^[a-z_]+$' && { echo "::error file=$pins::a category outside [a-z_]"; exit 1; }
-          xargs -P 8 -I{} curl -fsSL --retry 3 --retry-delay 5 -o "$d/audio/{}" "$(pin base)/audio/{}" < "$d/names"
-          got=$(cd "$d/audio" && xargs sha256sum < "$d/names" | sha256sum | cut -d' ' -f1)
-          [ "$got" = "$(pin audio_sha256)" ] || { echo "::error file=$pins::the clips hash to $got"; exit 1; }
+          python3 -I tools/pins.py names "$pins" | grep -vx esc50.csv | sort | cmp - "$d/names" ||
+            { echo "::error file=$pins::the folds name other clips than the pins"; exit 1; }
+          xargs -P 8 -I{} python3 -I tools/pins.py fetch "$pins" {} "$d/audio/{}" < "$d/names"
           echo "AGENTOS_VISION_SOUNDS=$d" >> "$GITHUB_ENV"
       - name: The real runtime (detection, faces, plates, sound, thermal, floor figures)
         working-directory: broker

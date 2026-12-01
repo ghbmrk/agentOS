@@ -104,11 +104,11 @@ func sighting(rng *rand.Rand, p vision.Frame, w, h int, lo, hi float64, grayOut 
 	return out
 }
 
-// faceTwins is faces.pins' twins: each portrait that is a copy of
+// faceTwins is faces.twins: each portrait that is a copy of
 // another, to the one it copies.
 func faceTwins(t *testing.T) map[string]string {
 	t.Helper()
-	b, err := os.ReadFile("faces.pins")
+	b, err := os.ReadFile("faces.twins")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func faceTwins(t *testing.T) map[string]string {
 		}
 	}
 	if len(twins) == 0 {
-		t.Fatal("faces.pins names no twins")
+		t.Fatal("faces.twins names no twins")
 	}
 	return twins
 }

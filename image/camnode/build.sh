@@ -22,20 +22,15 @@ case $BOARD in cm4 | qemu) ;; *) echo "build.sh: BOARD is cm4 or qemu" >&2; exit
 SOURCE_DATE_EPOCH=$(git -c safe.directory="$REPO" -C "$REPO" log -1 --format=%ct); export SOURCE_DATE_EPOCH
 CAMNODE_VERSION=${3:-$SOURCE_DATE_EPOCH}; export CAMNODE_VERSION
 
-# Buildroot's long-term release, checked against the SHA-256 in its signed release notice
-# (buildroot-2026.02.3.tar.xz.sign, signed by Arnout Vandecappelle).
+# Buildroot's long-term release, pinned in tools/fetch.pins by the SHA-256 in its signed release
+# notice (buildroot-2026.02.3.tar.xz.sign, signed by Arnout Vandecappelle).
 BR=buildroot-2026.02.3
-BR_SHA256=5a59e7501b0b4ec52c41f4bfa79412320e0b37eae5f719605a258e8d0c6fc7fb
 
 mkdir -p "$OUT"
 DL=$(realpath -m "${CAMNODE_DL:-$OUT/dl}"); CCACHE=$(realpath -m "${CAMNODE_CCACHE:-$OUT/ccache}")
 mkdir -p "$DL" "$CCACHE" "$OUT/stage"
-if [ ! -f "$DL/$BR.tar.xz" ] || ! echo "$BR_SHA256  $DL/$BR.tar.xz" | sha256sum -c --status -; then
-	curl -fsSLo "$DL/$BR.tar.xz.part" "https://buildroot.org/downloads/$BR.tar.xz"
-	mv "$DL/$BR.tar.xz.part" "$DL/$BR.tar.xz"
-fi
-echo "$BR_SHA256  $DL/$BR.tar.xz" | sha256sum -c -
-rm -rf "$OUT/$BR" && tar -xf "$DL/$BR.tar.xz" -C "$OUT"
+PINS_CACHE=$DL python3 -I "$REPO/tools/pins.py" fetch "$REPO/tools/fetch.pins" "$BR.tar.xz" "$OUT/$BR.tar.xz"
+rm -rf "${OUT:?}/$BR" && tar -xf "$OUT/$BR.tar.xz" -C "$OUT" && rm -f "$OUT/$BR.tar.xz"
 
 # The node's one service, static, from this checkout (broker/cmd/agentos-camnode).
 gobuild() { # OUTPUT PACKAGE-OR-FILE

@@ -1,8 +1,7 @@
 name: pin-liveness
 # CI-pin-liveness (#6424): every source of every pinned external download still serves the bytes its
-# sha256 pins. tools/pins.py live reads every tracked pin file (bar tools/pins.py NOT_YET, owed by
-# its release row), downloads each source and fails naming file:line, the pin and the URL of each one
-# that 404s, moved or changed, so a dead pin shows here within a day, not as another PR's red check.
+# sha256 (or git commit) pins. tools/pins.py live reads every tracked pin file, downloads each
+# source and fails naming file:line, the pin and the URL of each one that 404s, moved or changed, so a dead pin shows here within a day, not as another PR's red check.
 # A repin goes through review like any pin change; nothing here writes a pin.
 on:
   schedule:

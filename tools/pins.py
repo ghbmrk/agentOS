@@ -22,9 +22,11 @@ costs nothing; the cache is never an authority, only a place the hash is checked
 
   pins.py fetch FILE NAME DEST   download NAME from its first source that serves the pinned bytes
   pins.py verify FILE NAME PATH  exit 1 unless PATH hashes to NAME's pin
-  pins.py get FILE NAME          print NAME's sha256
+  pins.py get FILE NAME          print NAME's sha256 (or a git pin's commit)
+  pins.py source FILE NAME       print NAME's first source
+  pins.py names FILE             print each pinned name once, in file order
   pins.py live [FILE ...]        download every source of every pin (default: every tracked pin
-                                 file but those in NOT_YET); exit 1 naming each one that fails
+                                 file); exit 1 naming each one that fails
 """
 import ast
 import fnmatch
@@ -43,6 +45,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 HEX = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 URL = re.compile(r"https://[A-Za-z0-9.-]+(?::443)?/[!#$%&'()*+,./0-9:;=?@A-Z_a-z~-]*")
+# A git commit pin (#6515): `<40-hex commit> <name> git+<https repository>[@refs/tags/<tag>]`. git checks
+# the commit's objects against its id, so the commit is the authority, as a sha256 is for a file; a tag,
+# when named, must still point at it. `fetch` and `verify` refuse one (its users fetch it with git and
+# check `rev-parse`); `live` fetches the commit and reads the tag.
+GIT = re.compile(r"git\+(https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+?)(?:@(refs/tags/[A-Za-z0-9._+-]+))?")
+COMMIT = re.compile(r"[0-9a-f]{40}")
 # curl reads no .curlrc (-q, honoured only first), follows redirects only to https, fails on an HTTP
 # error, gives up on a transfer stalled under 1 byte/s for 60 s, and prints the last HTTP status (000
 # for none). It retries nothing itself: `download` owns the retry, so one policy covers every site.
@@ -55,36 +63,10 @@ RETRY = {"fallthrough": (2, 20), "last": (8, 600)}
 CURL_HTTP_ERROR = 22  # curl -f's exit for an HTTP status of 400 or more; every other failure is transport
 sleep, clock = time.sleep, time.monotonic  # tests replace both
 
-# Pin files not yet in this format, and direct downloads not yet through this reader. Each entry is
-# owed by the release row it names; tests/test_pins.py fails on an entry that no longer exists or
-# that main's copy of this file lacks (`grown`), so this list only shrinks (a count rises only for a file
-# byte-identical to main's, when the reader grew stricter). A pin here is not checked by `live`.
-NOT_YET = {
-    "broker/cmd/agentos-infer/llama.pins": "#6515",
-    "broker/cmd/agentos-vision/faces.pins": "#6515",
-    "broker/cmd/agentos-vision/plates.pins": "#6515",
-    "broker/cmd/agentos-vision/scenes.pins": "#6515",
-    "broker/cmd/agentos-vision/sounds.pins": "#6515",
-    "broker/drone/sitl/ardupilot.pin": "#6515",
-    "broker/enforcer/radio/thread/openthread.pin": "#6515",
-}
-
-
-# Files that fetch over the network directly instead of through this reader, with how many fetch
-# sites `fetch_sites` finds in each (tests/test_pins.py requires that exact count, so a new fetch in a
-# listed file fails too). Owed by the row named; shrink-only like NOT_YET.
-FETCH_NOT_YET = {
-    ".github/workflows/infer-real.yml": ("#6515", 1),
-    ".github/workflows/vision-real.yml": ("#6515", 6),
-    "guest/openclaw/build-rootfs.sh": ("#6515", 6),
-    "image/build.sh": ("#6515", 1),
-    "image/camnode/build.sh": ("#6515", 1),
-    "image/infer.sh": ("#6515", 1),
-    "image/libavcodec.sh": ("#6515", 2),
-    "image/llamaserver.sh": ("#6515", 2),
-}
 # Files whose fetch sites are not pinned downloads: the count, and why.
 FETCH_EXEMPT = {
+    "guest/openclaw/build-rootfs.sh": (4, "npm and npx named as members of node's pinned tarball, and npm in a "
+                                          "comment; its `npm ci` (the committed lockfile's sha512s) is credited"),
     "image/security-snapshot.sh": (5, "probes which debian-security snapshot run is served; apt's signed "
                                       "InRelease is the authority for what it then installs"),
     "spikes/S4-openclaw-guest/run_gateway.sh": (2, "talks to a gateway on 127.0.0.1; downloads nothing"),
@@ -636,34 +618,6 @@ def fetch_sites(path, kind):
     return {"yaml": yaml_sites, "python": py_sites, "text": text_sites, "requirements": req_sites}[kind](text)
 
 
-def owed(text):
-    """{list name: {file: count or None}} for NOT_YET and FETCH_NOT_YET in a copy of this file's text,
-    read as literals (never run); a count is None where that copy records none."""
-    out = {}
-    for node in ast.parse(text).body:
-        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] in (["NOT_YET"], ["FETCH_NOT_YET"]):
-            v = ast.literal_eval(node.value)
-            out[node.targets[0].id] = {f: (row[1] if isinstance(row, tuple) else None) for f, row in v.items()}
-    if sorted(out) != ["FETCH_NOT_YET", "NOT_YET"]:
-        raise PinError("NOT_YET or FETCH_NOT_YET is not a literal assignment")
-    return out
-
-
-def grown(base, head, same=()):
-    """Entries of the owed lists in head's text that base's lacks, or whose count rose. A count may rise
-    only for a file in same, the files whose bytes equal base's copy: the rise then comes from a stricter
-    reader, not a new fetch (#6549), and the reader is a gate file, so the Security accept holds it."""
-    b, h = owed(base), owed(head)
-    out = []
-    for name in sorted(h):
-        for f, n in sorted(h[name].items()):
-            if f not in b[name]:
-                out.append("%s adds %s" % (name, f))
-            elif n is not None and b[name][f] is not None and n > b[name][f] and f not in same:
-                out.append("%s raises %s from %d to %d" % (name, f, b[name][f], n))
-    return out
-
-
 class PinError(Exception):
     pass
 
@@ -685,10 +639,11 @@ def parse(path, text):
             continue
         f = raw.split(" ")
         f = [x for x in f if x != ""]
-        if len(f) != 3 or not HEX.fullmatch(f[0]) or not NAME.fullmatch(f[1]):
-            raise PinError("%s:%d: not `<sha256> <name> <source>`" % (path, n))
+        git = len(f) == 3 and GIT.fullmatch(f[2]) is not None
+        if len(f) != 3 or not (COMMIT if git else HEX).fullmatch(f[0]) or not NAME.fullmatch(f[1]):
+            raise PinError("%s:%d: not `<sha256> <name> <source>` or `<commit> <name> git+<https url>`" % (path, n))
         sha, name, source = f
-        if URL.fullmatch(source):
+        if URL.fullmatch(source) or git:
             pass
         elif ":" in source and NAME.fullmatch(source.split(":", 1)[0]):
             parent = [p for p in pins if p.name == source.split(":", 1)[0]]
@@ -714,6 +669,37 @@ def sources(path, name):
     if not found:
         raise PinError("%s: no pin named %s" % (path, name))
     return found
+
+
+def downloads(path, name):
+    """sources, refused for a git pin, which git fetches and checks itself."""
+    found = sources(path, name)
+    if GIT.fullmatch(found[0].source):
+        raise PinError("%s: %s is a git commit; fetch it with git and check rev-parse" % (found[0].where(), name))
+    return found
+
+
+def git_check(source, commit):
+    """None when the repository serves commit (and its tag, if named, points at it), else why not."""
+    m = GIT.fullmatch(source)
+    with tempfile.TemporaryDirectory() as d:
+        run = lambda *a: subprocess.run(["git", "-c", "init.defaultBranch=x", *a], cwd=d, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        r = run("init", "-q")
+        if r.returncode == 0:
+            r = run("fetch", "-q", "--depth", "1", m.group(1), commit)
+        if r.returncode != 0:
+            return "does not serve commit %s: %s" % (commit, r.stderr.strip()[-200:])
+        got = run("rev-parse", "FETCH_HEAD").stdout.strip()
+        if got != commit:
+            return "served %s for commit %s" % (got, commit)
+        if m.group(2):
+            r = run("ls-remote", m.group(1), m.group(2), m.group(2) + "^{}")
+            refs = dict(reversed(x.split("\t")) for x in r.stdout.splitlines() if "\t" in x)
+            got = refs.get(m.group(2) + "^{}") or refs.get(m.group(2))
+            if got != commit:
+                return "%s names %s, pinned %s" % (m.group(2), got, commit)
+    return None
 
 
 def sha256(path):
@@ -778,7 +764,7 @@ def _drop(path):
 def fetch(path, name, dest):
     """Writes the pinned bytes of name to dest: from PINS_CACHE when a file there hashes to the pin,
     else from its first source that serves them (and then into PINS_CACHE)."""
-    pins = sources(path, name)
+    pins = downloads(path, name)
     if not URL.fullmatch(pins[0].source):
         raise PinError("%s: %s is a member, not a download; verify it after extracting" % (pins[0].where(), name))
     d = os.path.dirname(os.path.abspath(dest))
@@ -820,7 +806,7 @@ def fetch(path, name, dest):
 
 
 def verify(path, name, file):
-    want = sources(path, name)[0].sha
+    want = downloads(path, name)[0].sha
     got = sha256(file)
     if got != want:
         raise PinError("%s: %s hashes to %s, pinned %s" % (sources(path, name)[0].where(), file, got, want))
@@ -849,7 +835,7 @@ def member_sha256(zpath, member):
     return h.hexdigest()
 
 
-def live(paths, fetcher=download):
+def live(paths, fetcher=download, git=git_check):
     """Problems, one per source that no longer serves its pinned bytes; empty when all do."""
     problems = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -862,6 +848,13 @@ def live(paths, fetcher=download):
             got = {}  # name -> the downloaded file whose bytes matched its pin
             for i, p in enumerate(pins):
                 f = os.path.join(tmp, "%d" % i)
+                if GIT.fullmatch(p.source):
+                    why = git(p.source, p.sha)
+                    if why:
+                        problems.append("%s: %s: %s %s" % (p.where(), p.name, p.source, why))
+                    else:
+                        print("ok %s %s %s" % (p.where(), p.name, p.source))
+                    continue
                 if URL.fullmatch(p.source):
                     if not fetcher(p.source, f):
                         problems.append("%s: %s no longer downloads from %s" % (p.where(), p.name, p.source))
@@ -895,10 +888,14 @@ def main(argv):
             verify(argv[1], argv[2], argv[3])
         elif len(argv) == 3 and argv[0] == "get":
             print(sources(argv[1], argv[2])[0].sha)
+        elif len(argv) == 3 and argv[0] == "source":
+            print(sources(argv[1], argv[2])[0].source)
+        elif len(argv) == 2 and argv[0] == "names":
+            print("".join(n + "\n" for n in dict.fromkeys(p.name for p in load(argv[1]))), end="")
         elif argv[:1] == ["live"]:
             if not argv[1:]:
                 os.chdir(ROOT)  # names in the report are repo-relative
-            paths = argv[1:] or [p for p in tracked() if p not in NOT_YET]
+            paths = argv[1:] or tracked()
             problems = live(paths)
             for p in problems:
                 print("::error::pin no longer live: " + p)

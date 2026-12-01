@@ -2,8 +2,7 @@
 
 REQ: CI-pin-liveness-1 (one format, fail closed), CI-pin-liveness-2 (the hash is the only authority),
 CI-pin-liveness-3 (liveness names each dead source), CI-pin-liveness-4 (every pin and download
-site is covered or owed by a release row), CI-pin-liveness-fu (#6524: the owed lists shrink against
-main, fetch sites are found structurally and counted per file, `live` opens only a zip that matched),
+site is covered or exempt; nothing is owed since #6515), CI-pin-liveness-fu (#6524: fetch sites are found structurally and counted per file, `live` opens only a zip that matched),
 CI-pin-liveness-fu2 (#6549: this reader and its test are gate files; attribute and dynamic Python reach
 and unchecked package-manager fetches are sites), CI-pin-liveness-sites (#6515: `fetch` is the one fetch
 layer, retrying transport and 5xx failures on a bound and never a hash mismatch, with a cache keyed by
@@ -502,21 +501,15 @@ class Live(unittest.TestCase):
 class Repository(unittest.TestCase):
     """CI-pin-liveness-4: the repository's pins and download sites."""
 
-    def test_every_tracked_pin_file_parses_or_is_owed(self):
+    def test_every_tracked_pin_file_parses(self):
         tracked = pins.tracked()
-        self.assertIn("tools/fetch.pins", tracked)
-        self.assertIn("broker/cmd/agentos-vision/models.pins", tracked)
+        for f in ("tools/fetch.pins", "broker/cmd/agentos-vision/models.pins", "broker/drone/sitl/ardupilot.pin"):
+            self.assertIn(f, tracked)
         for f in tracked:
             with self.subTest(f=f):
-                if f in pins.NOT_YET:
-                    self.assertRegex(pins.NOT_YET[f], r"^#[1-9][0-9]*$")
-                    # Shrink-only: a file that parses now leaves the list, so live checks it.
-                    self.assertRaises(pins.PinError, pins.load, ROOT / f)
-                else:
-                    self.assertTrue(pins.load(ROOT / f), f)
-        self.assertEqual(sorted(set(pins.NOT_YET) - set(tracked)), [], "NOT_YET names an untracked file")
+                self.assertTrue(pins.load(ROOT / f), f)  # so live checks every one
 
-    def test_every_direct_fetch_is_owed_or_exempt_site_for_site(self):
+    def test_every_direct_fetch_is_exempt_site_for_site(self):
         kinds = pins.scanned()
         for f in (".github/workflows/formal.yml", ".github/actions/scope/action.yml", "image/build.sh",
                   "tools/board.py", "image/mkosi/mkosi.extra/usr/lib/agentos/health"):
@@ -527,33 +520,11 @@ class Repository(unittest.TestCase):
             self.assertEqual(kinds.get(f), "requirements", f)
         self.assertNotIn("broker/clerk/header/requests.txt", kinds)
         found = {f: n for f, n in ((f, pins.fetch_sites(ROOT / f, k)) for f, k in kinds.items()) if n}
-        listed = {f: v[1] for f, v in pins.FETCH_NOT_YET.items()}
-        listed.update({f: v[0] for f, v in pins.FETCH_EXEMPT.items()})
-        self.assertEqual(found, listed, "fetch through tools/pins.py, or set the file's count to what it holds; a hashed "
+        listed = {f: v[0] for f, v in pins.FETCH_EXEMPT.items()}
+        self.assertEqual(found, listed, "fetch through tools/pins.py, or exempt the file in FETCH_EXEMPT with its count and why; a hashed "
                          "pip install also needs --only-binary=:all: or --no-build-isolation, a requirements file "
                          "only plain `name==version --hash=sha256:...` lines, and no PIP_* variable may be set")
-        self.assertEqual(set(pins.FETCH_NOT_YET) & set(pins.FETCH_EXEMPT), set())
-        for row, _ in pins.FETCH_NOT_YET.values():
-            self.assertRegex(row, r"^#[1-9][0-9]*$")
         self.assertNotIn(".github/workflows/formal.yml", found)
-
-    def test_the_owed_lists_hold_nothing_mains_copy_lacks(self):
-        def git(*a):
-            return subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True)
-        base = git("merge-base", "HEAD", "origin/main")
-        self.assertEqual(base.returncode, 0, "no origin/main to compare the owed lists with: " + base.stderr)
-        text = git("show", base.stdout.strip() + ":tools/pins.py")
-        self.assertEqual(text.returncode, 0, text.stderr)
-        head = (ROOT / "tools/pins.py").read_text()
-        # Raw bytes, not `git diff`, which reads through clean filters and `.gitattributes` (L3 r3 on #6630).
-        same = {f for f in pins.FETCH_NOT_YET if subprocess.run(
-            ["git", "-C", str(ROOT), "show", base.stdout.strip() + ":" + f], capture_output=True).stdout
-            == (ROOT / f).read_bytes()}
-        self.assertEqual(pins.grown(text.stdout, head, same), [])
-        # The literals read are the lists in force: nothing later in the file adds to them.
-        self.assertEqual(pins.owed(head), {"NOT_YET": {f: None for f in pins.NOT_YET},
-                                           "FETCH_NOT_YET": {f: v[1] for f, v in pins.FETCH_NOT_YET.items()}})
-
 
     def test_the_tlc_pin_is_the_one_vectors_py_checks(self):
         src = (ROOT / "broker/kernel/formal/vectors.py").read_text()
@@ -572,41 +543,6 @@ class Repository(unittest.TestCase):
         for f in ("tools/fetch.pins", "tools/pins.py", ".github/workflows/pin-liveness.yml"):
             self.assertNotIn("weekly", (ROOT / f).read_text(), f)  # the schedule above is daily
         self.assertIn(" downloads every\n# source daily ", (ROOT / "tools/fetch.pins").read_text())
-
-
-class Grown(unittest.TestCase):
-    """CI-pin-liveness-fu item 1: NOT_YET and FETCH_NOT_YET only shrink against main."""
-    BASE = ('NOT_YET = {"a.pins": "#1", "b.pins": "#1"}\n'
-            'FETCH_NOT_YET = {"x.yml": ("#1", 2), "y.sh": ("#1", 1)}\n')
-
-    def test_a_removed_entry_or_a_lower_count_passes(self):
-        head = 'NOT_YET = {"a.pins": "#1"}\nFETCH_NOT_YET = {"x.yml": ("#1", 1)}\n'
-        self.assertEqual(pins.grown(self.BASE, head), [])
-        self.assertEqual(pins.grown(self.BASE, self.BASE), [])
-
-    def test_an_added_entry_or_a_higher_count_fails(self):
-        head = ('NOT_YET = {"a.pins": "#1", "b.pins": "#1", "c.pins": "#2"}\n'
-                'FETCH_NOT_YET = {"x.yml": ("#1", 3), "y.sh": ("#1", 1), "z.py": ("#1", 1)}\n')
-        self.assertEqual(pins.grown(self.BASE, head), ["FETCH_NOT_YET raises x.yml from 2 to 3", "FETCH_NOT_YET adds z.py",
-                                                       "NOT_YET adds c.pins"])
-
-    def test_a_count_rises_only_for_a_file_whose_bytes_are_unchanged(self):
-        head = 'NOT_YET = {"a.pins": "#1", "b.pins": "#1"}\nFETCH_NOT_YET = {"x.yml": ("#1", 5), "y.sh": ("#1", 4)}\n'
-        self.assertEqual(pins.grown(self.BASE, head, {"x.yml"}), ["FETCH_NOT_YET raises y.sh from 1 to 4"])
-        self.assertEqual(pins.grown(self.BASE, head, {"x.yml", "y.sh"}), [])
-        added = 'NOT_YET = {"a.pins": "#1", "b.pins": "#1", "c.pins": "#1"}\nFETCH_NOT_YET = {"z.sh": ("#1", 1)}\n'
-        self.assertEqual(pins.grown(self.BASE, added, {"c.pins", "z.sh"}), ["FETCH_NOT_YET adds z.sh", "NOT_YET adds c.pins"])
-
-    def test_a_base_without_counts_still_refuses_a_new_file(self):
-        base = 'NOT_YET = {}\nFETCH_NOT_YET = {"x.yml": "#1"}\n'
-        self.assertEqual(pins.grown(base, 'NOT_YET = {}\nFETCH_NOT_YET = {"x.yml": ("#1", 9)}\n'), [])
-        self.assertEqual(pins.grown(base, 'NOT_YET = {}\nFETCH_NOT_YET = {"q.sh": ("#1", 1)}\n'),
-                         ["FETCH_NOT_YET adds q.sh"])
-
-    def test_a_list_that_is_not_a_literal_fails(self):
-        for text in ['NOT_YET = {}\n', 'NOT_YET = dict()\nFETCH_NOT_YET = {}\n']:
-            with self.subTest(text=text):
-                self.assertRaises((pins.PinError, ValueError), pins.owed, text)
 
 
 class Sites(unittest.TestCase):
@@ -677,7 +613,7 @@ class FollowUp2(unittest.TestCase):
     """CI-pin-liveness-fu2 (#6549)."""
 
     def test_the_reader_and_its_test_are_gate_files(self):
-        # FETCH_EXEMPT can grow, and this test holds the owed lists shrink-only: each changes only with a
+        # FETCH_EXEMPT can grow, and this test holds every other file to no direct fetch: each changes only with a
         # Security accept (`premerge.py --needs-mark` prints `mark` for the files mark_paths returns).
         for f in ("tools/pins.py", "tests/test_pins.py"):
             self.assertEqual(premerge.mark_paths([f]), [f], f)
@@ -843,3 +779,87 @@ class FollowUp2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GitPins(unittest.TestCase):
+    """CI-pin-liveness-sites (#6515): a source tree pinned by git commit, the class build scripts clone."""
+    C = "e577777c308f6c87e5da3056239231a8fc147cb2"
+
+    def test_a_git_pin_parses_with_or_without_a_tag(self):
+        got = pins.parse("f", "%s  ot  git+https://github.com/o/r\n%s  ap  git+https://g.org/A/b.git@refs/tags/Copter-4.7.2\n"
+                         % (self.C, self.C))
+        self.assertEqual([(p.sha, p.source) for p in got],
+                         [(self.C, "git+https://github.com/o/r"), (self.C, "git+https://g.org/A/b.git@refs/tags/Copter-4.7.2")])
+
+    def test_a_malformed_git_pin_fails(self):
+        for line in ["%s  r  git+https://g.org/o/r" % HA,                  # a sha256, not a commit
+                     "%s  r  git+https://g.org/o/r" % self.C.upper(),
+                     "%s  r  git+http://g.org/o/r" % self.C,
+                     "%s  r  git+https://u@g.org/o/r" % self.C,
+                     "%s  r  git+https://g.org/o/r@main" % self.C,         # a branch moves; only a tag is named
+                     "%s  r  git+https://g.org/o/r@refs/heads/main" % self.C,
+                     "%s  r  git+https://g.org" % self.C,
+                     "%s  r  https://g.org/o/r" % self.C]:                 # a URL pin needs a sha256
+            with self.subTest(line=line):
+                self.assertRaises(pins.PinError, pins.parse, "f", line + "\n")
+
+    def test_fetch_and_verify_refuse_a_git_pin(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "x.pins")
+            pathlib.Path(f).write_text("%s  r  git+https://g.org/o/r\n" % self.C)
+            pathlib.Path(d, "out").write_bytes(A)
+            with mock.patch.object(pins, "download", side_effect=AssertionError("downloaded")):
+                self.assertRaisesRegex(pins.PinError, "is a git commit", pins.fetch, f, "r", os.path.join(d, "o"))
+            self.assertRaisesRegex(pins.PinError, "is a git commit", pins.verify, f, "r", os.path.join(d, "out"))
+            run = lambda *a: subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "pins.py"), *a],
+                                            capture_output=True, text=True)
+            self.assertEqual(run("get", f, "r").stdout, self.C + "\n")
+            self.assertEqual(run("source", f, "r").stdout, "git+https://g.org/o/r\n")
+
+    def test_names_prints_each_name_once_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "x.pins")
+            pathlib.Path(f).write_text("%s  b  %s\n%s  b  %s\n%s  a  %s\n" % (HA, U1, HA, U2, HB, U1))
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "pins.py"), "names", f],
+                               capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (0, "b\na\n"))
+
+    def test_live_hands_a_git_pin_to_git_and_names_its_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "x.pins")
+            pathlib.Path(f).write_text("%s  r  git+https://g.org/o/r\n%s  a  %s\n" % (self.C, HA, U1))
+            seen = []
+
+            def fetcher(url, dest):
+                pathlib.Path(dest).write_bytes(A)
+                return True
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                ok = pins.live([f], fetcher, lambda s, c: seen.append((s, c)))
+                bad = pins.live([f], fetcher, lambda s, c: "does not serve commit %s" % c)
+            self.assertEqual(seen, [("git+https://g.org/o/r", self.C)])
+            self.assertEqual(ok, [])
+            self.assertEqual(bad, ["%s:1: r: git+https://g.org/o/r does not serve commit %s" % (f, self.C)])
+
+    def test_git_check_against_a_real_repository(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"GIT_CONFIG_NOSYSTEM": "1", "HOME": d, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t.invalid"}
+            git = lambda *a: subprocess.run(["git", "-C", d + "/r", *a], env={**os.environ, **env}, check=True,
+                                            capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "init", "-q", d + "/r"], check=True, env={**os.environ, **env})
+            git("commit", "-q", "--allow-empty", "-m", "one")
+            one = git("rev-parse", "HEAD")
+            git("tag", "-a", "-m", "v1", "v1")
+            git("commit", "-q", "--allow-empty", "-m", "two")
+            two = git("rev-parse", "HEAD")
+            # https://g.test/o/r is this local repository, for the git that git_check runs.
+            cfg = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.%s/r.insteadOf" % d,
+                   "GIT_CONFIG_VALUE_0": "https://g.test/o/r"}
+            with mock.patch.dict(os.environ, {**env, **cfg}):
+                self.assertIsNone(pins.git_check("git+https://g.test/o/r", two))
+                self.assertIsNone(pins.git_check("git+https://g.test/o/r@refs/tags/v1", one))  # peeled
+                self.assertEqual(pins.git_check("git+https://g.test/o/r@refs/tags/v1", two),
+                                 "refs/tags/v1 names %s, pinned %s" % (one, two))
+                self.assertEqual(pins.git_check("git+https://g.test/o/r@refs/tags/v2", two),
+                                 "refs/tags/v2 names None, pinned %s" % two)
+                self.assertRegex(pins.git_check("git+https://g.test/o/r", "1" * 40), "^does not serve commit 1{40}: ")

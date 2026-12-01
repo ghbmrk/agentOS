@@ -4,11 +4,10 @@
 # image build (P2-1). Everything it downloads is pinned by version and hash.
 #
 # Usage: build-rootfs.sh OUT_DIR    (MODEL=<provider model id> to set the model)
-# Needs: curl, xz, sha256sum, go, and GUEST_BASE, a root from image/guest-base.sh,
+# Needs: python3 (tools/pins.py and its downloader), xz, go, and GUEST_BASE, a root from image/guest-base.sh,
 # whose /bin/sh and coreutils are copied in with their libraries for OpenClaw's exec tool.
 set -eu
 NODE_VERSION=v24.22.3
-NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
 OPENCLAW_VERSION=2026.10.9
 OPENCLAW_INTEGRITY=sha512-KbIl0/7an0/nKBo92FnJg7LFcEpFVQyOgSRfHNE9yxELg1Ebql7BmBsdLL+1dDOLZnQtuwjt6Hy45CCrmYdJNA==
 MODEL=${MODEL:-broker-default}
@@ -22,9 +21,11 @@ trap 'rm -rf "$work"' EXIT
 cd "$out"
 mkdir -p usr/local/bin usr/bin bin lib64 etc/openclaw opt/openclaw root tmp proc dev sys run/agentos
 
-# Node, from the release tarball, checked against its published SHA-256.
-curl -fsSLo "$work/node.tar.xz" "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.xz"
-echo "$NODE_SHA256  $work/node.tar.xz" | sha256sum -c -
+# Node, from the release tarball pinned in tools/fetch.pins (its published SHA-256), fetched and
+# checked by tools/pins.py; the pin's URL names NODE_VERSION, or the build stops.
+python3 -I "$repo/tools/pins.py" source "$repo/tools/fetch.pins" node.tar.xz | grep -qF "/node-$NODE_VERSION-linux-x64.tar.xz" ||
+	{ echo "tools/fetch.pins node.tar.xz is not node $NODE_VERSION" >&2; exit 1; }
+python3 -I "$repo/tools/pins.py" fetch "$repo/tools/fetch.pins" node.tar.xz "$work/node.tar.xz"
 n=node-$NODE_VERSION-linux-x64
 tar -xJf "$work/node.tar.xz" --strip-components=1 -C usr/local "$n/bin/node" "$n/bin/npm" "$n/bin/npx" "$n/lib/node_modules/npm"
 # Node links its own OpenSSL statically, apart from Debian's libssl3t64, so no Debian scan reads it

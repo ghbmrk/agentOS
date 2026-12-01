@@ -21,7 +21,6 @@ set -eu
 export GOWORK=off
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/.." && pwd)
 PINS=$REPO/broker/cmd/agentos-infer/llama.pins
-pin() { sed -n "s/^$1=//p" "$PINS"; }
 STAGE=$(realpath -m "$1"); WORK=$(realpath -m "$2")
 MODEL=Qwen3-Embedding-0.6B-Q8_0.gguf
 rm -rf "$WORK"; mkdir -p "$WORK"
@@ -33,10 +32,10 @@ sh "$HERE/llamaserver.sh" "$WORK/server"
 if [ -n "${INFER_MODEL:-}" ]; then
 	cp "$INFER_MODEL" "$WORK/model.gguf"
 else
-	curl -fsSL --retry 3 --retry-delay 5 -o "$WORK/model.gguf" "$(pin embed_url)"
+	python3 -I "$REPO/tools/pins.py" fetch "$PINS" "$MODEL" "$WORK/model.gguf"
 fi
-GOT=$(sha256sum "$WORK/model.gguf" | cut -d' ' -f1)
-[ "$GOT" = "$(pin embed_sha256)" ] || { echo "model: sha256 $GOT; embed_sha256 in $PINS is $(pin embed_sha256)" >&2; exit 1; }
+python3 -I "$REPO/tools/pins.py" verify "$PINS" "$MODEL" "$WORK/model.gguf"
+GOT=$(python3 -I "$REPO/tools/pins.py" get "$PINS" "$MODEL")
 # INFER-A4: the licence the exact file declares, read from its own header, must be Apache-2.0.
 LIC=$(python3 -I "$HERE/gguf_licence.py" "$WORK/model.gguf")
 [ "$LIC" = apache-2.0 ] || { echo "model: general.license is '$LIC', not apache-2.0 (INFER-A4)" >&2; exit 1; }

@@ -25,3 +25,15 @@ a9da028861a0cf789ff25c2fed45f5f1aaf969ed9247835b6a7821a4f7af9d1d  chrome-headles
 # repository's release asset first (#5463), then the dated snapshot; the hash decides, not the host.
 b8757670b7ec8aead358d4fba420064b9f31d344c3393548105aca2b3956d2ab  guest-kernel.deb  https://github.com/ghbmrk/agentOS/releases/download/guest-kernel-6.8.0-149.149/linux-image-6.8.0-149-generic_6.8.0-149.149_amd64.deb
 b8757670b7ec8aead358d4fba420064b9f31d344c3393548105aca2b3956d2ab  guest-kernel.deb  https://snapshot.ubuntu.com/ubuntu/20261107T000000Z/pool/main/l/linux-signed/linux-image-6.8.0-149-generic_6.8.0-149.149_amd64.deb
+
+# Node for the OpenClaw guest (guest/openclaw/build-rootfs.sh, P1-7): the release's published SHA-256.
+4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb  node.tar.xz  https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz
+
+# Buildroot's long-term release for the camera node (image/camnode/build.sh): the SHA-256 in its
+# signed release notice (buildroot-2026.02.3.tar.xz.sign, signed by Arnout Vandecappelle).
+5a59e7501b0b4ec52c41f4bfa79412320e0b37eae5f719605a258e8d0c6fc7fb  buildroot-2026.02.3.tar.xz  https://buildroot.org/downloads/buildroot-2026.02.3.tar.xz
+
+# FFmpeg 9.0.2 for the pinned libavcodec (image/libavcodec.sh, #3514), signed by the FFmpeg release
+# key FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8; Ubuntu's orig tarball is the same file.
+8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  ffmpeg.tar.xz  https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  ffmpeg.tar.xz  https://archive.ubuntu.com/ubuntu/pool/universe/f/ffmpeg/ffmpeg_9.0.2.orig.tar.xz

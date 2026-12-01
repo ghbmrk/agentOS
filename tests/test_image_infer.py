@@ -9,6 +9,7 @@ Kept apart from tests/test_image.py, which several open PRs edit (D-111)."""
 import pathlib
 import re
 import struct
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,12 +38,13 @@ def git_dir_changes(s, iso):
 
 
 def pins():
-    out = {}
-    for line in PINS.read_text().splitlines():
-        if line and not line.startswith("#"):
-            k, v = line.split("=", 1)
-            out[k] = v
-    return out
+    """llama.pins read through tools/pins.py (#6515), under the names the scripts once used."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import pins as reader
+    one = lambda name: reader.sources(PINS, name)[0]
+    src, commit, embed = one("llama.cpp.tar.gz"), one("llama.cpp"), one("Qwen3-Embedding-0.6B-Q8_0.gguf")
+    return {"llama_src_url": src.source, "llama_src_sha256": src.sha, "llama_src_commit": commit.sha,
+            "llama_src_git": commit.source, "embed_url": embed.source, "embed_sha256": embed.sha}
 
 
 def exec_words():
@@ -104,12 +106,16 @@ class TestInferImage(unittest.TestCase):
         self.assertTrue(p["embed_url"].startswith("https://huggingface.co/"))
         # The model is pinned at a revision (a commit id), never a moving branch.
         self.assertRegex(p["embed_url"], r"/resolve/[0-9a-f]{40}/")
+        # The commit's git pin names the source URL's repository and tag (#6515).
+        tag = p["llama_src_url"].rsplit("/", 1)[1][:-len(".tar.gz")]
+        self.assertEqual(p["llama_src_git"], "git+https://github.com/ggml-org/llama.cpp@refs/tags/" + tag)
         server = (IMG / "llamaserver.sh").read_text()
-        self.assertIn('WANT=$(pin llama_src_sha256)', server)
-        self.assertIn('[ "$GOT" = "$WANT" ] || {', server)
-        self.assertIn('[ "$COMMIT" = "$(pin llama_src_commit)" ] || {', server)
+        self.assertIn('python3 -I "$REPO/tools/pins.py" verify "$PINS" llama.cpp.tar.gz "$WORK/src.tar.gz"\n', server)
+        self.assertIn('[ "$COMMIT" = "$COMMIT_PIN" ] || {', server)
+        self.assertIn("COMMIT_PIN=$(pin get llama.cpp)", server)
         infer = (IMG / "infer.sh").read_text()
-        self.assertIn('[ "$GOT" = "$(pin embed_sha256)" ] || {', infer)
+        self.assertIn('python3 -I "$REPO/tools/pins.py" verify "$PINS" "$MODEL" "$WORK/model.gguf"\n', infer)
+        self.assertIn("MODEL=Qwen3-Embedding-0.6B-Q8_0.gguf\n", infer)
         # The prebuilt release asset is gone: the server tested is the one built from the pin.
         self.assertNotIn("llama_url", p)
 
@@ -157,7 +163,10 @@ class TestInferImage(unittest.TestCase):
                 work = t / "work"
                 pins = work / "broker/cmd/agentos-infer/llama.pins"
                 pins.parent.mkdir(parents=True, exist_ok=True)
-                pins.write_text("llama_src_url=%s\nllama_src_sha256=%s\nllama_src_commit=%s\n" % (url, sha, commit))
+                git_src = url.split("/archive/")[0] + "@refs/tags/" + url.rsplit("/", 1)[1].split(".tar.gz")[0]
+                pins.write_text("%s  llama.cpp.tar.gz  %s\n%s  llama.cpp  git+%s\n" % (sha, url, commit, git_src))
+                (work / "tools").mkdir(exist_ok=True)
+                shutil.copy(ROOT / "tools/pins.py", work / "tools/pins.py")
                 subprocess.run(["rm", "-rf", str(t / "rt")], check=True)
                 (t / "rt").mkdir()
                 r = subprocess.run(["bash", "-eo", "pipefail", "-c", step], cwd=work, env=env,
@@ -181,12 +190,11 @@ class TestInferImage(unittest.TestCase):
             rc, out = run(tag_url % "b3", archive(one, "b3"), two)
             self.assertEqual(rc, 1, out)
             for bad in ("https://example.com/owner/llama.cpp/archive/refs/tags/b1.tar.gz",
-                        "https://github.com/owner/llama.cpp/archive/refs/heads/b1.tar.gz",
-                        "https://github.com/owner/llama.cpp/archive/refs/tags/b1.tar.gz x"):
+                        "https://github.com/owner/llama.cpp/archive/refs/heads/b1.tar.gz"):
                 rc, out = run(bad, archive(one, "b1"), one)
                 self.assertEqual(rc, 1, bad)
                 self.assertIn("not a GitHub tag archive", out)
-        # Nothing names the release by hand: the tag comes from llama_src_url.
+        # Nothing names the release by hand: the tag comes from the source URL.
         self.assertNotRegex(step, r"b\d{4,}")
 
     def test_the_server_is_static_cpu_only_and_fetches_nothing(self):
@@ -308,7 +316,7 @@ class TestInferImage(unittest.TestCase):
         # local rebuild differed from CI's. The tag and commit come from llama.pins instead, and git
         # finds no repository during the build.
         s = (IMG / "llamaserver.sh").read_text()
-        self.assertIn('-DLLAMA_BUILD_NUMBER="$TAG" -DLLAMA_BUILD_COMMIT="$(pin llama_src_commit)"', s)
+        self.assertIn('-DLLAMA_BUILD_NUMBER="$TAG" -DLLAMA_BUILD_COMMIT="$COMMIT_PIN"', s)
         cmake = s[s.index("\njail cmake -S "):s.index("\nUI_H=")]
         self.assertEqual(cmake.count("-DLLAMA_BUILD_NUMBER="), 1)
         tag = script_line(s, "TAG=")
@@ -331,7 +339,7 @@ class TestInferImage(unittest.TestCase):
                 self.assertEqual(r.stdout.strip(), want)
                 if rc:
                     # #5622: the refusal names the pins file, the form it wants and the rejected value.
-                    self.assertIn("llama_src_url in /fixture/llama.pins is not a https://github.com/ggml-org/"
+                    self.assertIn("llama.cpp.tar.gz in /fixture/llama.pins is not a https://github.com/ggml-org/"
                                   "llama.cpp/archive/refs/tags/bNNNN.tar.gz URL: '%s'" % url, r.stderr)
         # The script's own GIT_DIR line stops the discovery cmake relies on, here inside a real repo.
         iso = script_line(s, "export GIT_DIR=")
@@ -447,7 +455,8 @@ class TestInferImage(unittest.TestCase):
     def test_the_booted_image_runs_the_real_test_on_the_installed_files(self):
         boot = (IMG / "ci_boot.sh").read_text()
         self.assertIn("AGENTOS_LLAMA_SERVER=%s AGENTOS_LLAMA_EMBED_MODEL=%s" % (SERVER, MODEL), boot)
-        self.assertIn("PIN=$(sed -n 's/^embed_sha256=//p' \"$HERE/../broker/cmd/agentos-infer/llama.pins\")", boot)
+        self.assertIn('PIN=$(python3 -I "$HERE/../tools/pins.py" get "$HERE/../broker/cmd/agentos-infer/llama.pins" '
+                      "Qwen3-Embedding-0.6B-Q8_0.gguf)", boot)
         self.assertIn("setpriv --reuid=agentos-infer --regid=agentos-infer --clear-groups --no-new-privs /run/agentos-ci-infer/infer.test", boot)
         self.assertIn('has "$W/console-infer.log" "PASS: TestRealRuntimeEmbed"', boot)
         wf = (ROOT / ".github/workflows/image.yml").read_text()

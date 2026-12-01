@@ -1,7 +1,7 @@
 name: infer-real
 # INFER-llama (G4, #3654): the llama.cpp adapter against the real llama-server and real model
-# files. The pins are in broker/cmd/agentos-infer/llama.pins. Each file is downloaded, checked
-# against its pin and refused on a mismatch before anything runs; llama-server is built from the
+# files. The pins are in broker/cmd/agentos-infer/llama.pins. Each file is fetched through
+# tools/pins.py, which refuses it on a mismatch before anything runs; llama-server is built from the
 # pinned source by image/llamaserver.sh in the guest base, the build the image ships (INFER-image,
 # #3655; #5885); the test
 # then runs the adapter under the tags infer_real and infer_llamacpp. It runs only when the adapter, the
@@ -17,6 +17,7 @@ on:
       - image/guest-base.sh
       - image/guest-shipped.sh
       - .github/workflows/infer-real.yml
+      - tools/pins.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -66,38 +67,33 @@ jobs:
           # could keep it. Instead rebuild the archive from the pinned commit fetched over git, as
           # GitHub makes it (git archive, gzip -n), and require the hash llamaserver.sh checked.
           pins=broker/cmd/agentos-infer/llama.pins
-          pin() { sed -n "s/^$1=//p" "$pins"; }
-          url=$(pin llama_src_url); want=$(pin llama_src_sha256); commit=$(pin llama_src_commit)
+          pin() { python3 -I tools/pins.py "$1" "$pins" "$2"; }
+          url=$(pin source llama.cpp.tar.gz); want=$(pin get llama.cpp.tar.gz); commit=$(pin get llama.cpp)
           echo "$url" | grep -Eqx 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/archive/refs/tags/[A-Za-z0-9_.-]+\.tar\.gz' ||
-            { echo "::error file=$pins::llama_src_url is not a GitHub tag archive: $url"; exit 1; }
+            { echo "::error file=$pins::llama.cpp.tar.gz is not a GitHub tag archive: $url"; exit 1; }
           repo=${url%/archive/refs/tags/*}; tag=${url##*/archive/refs/tags/}; tag=${tag%.tar.gz}
+          # The commit's git pin names the same repository and tag, so pin-liveness checks this tag daily.
+          [ "$(pin source llama.cpp)" = "git+$repo@refs/tags/$tag" ] ||
+            { echo "::error file=$pins::the llama.cpp git pin is not $repo at tag $tag"; exit 1; }
           # An annotated tag's peeled line (^{}) is the commit; a lightweight tag has only the one line.
           refs=$(git ls-remote "$repo" "refs/tags/$tag" "refs/tags/$tag^{}")
           got=$(echo "$refs" | awk -v r="refs/tags/$tag^{}" '$2 == r {print $1}')
           [ -n "$got" ] || got=$(echo "$refs" | awk -v r="refs/tags/$tag" '$2 == r {print $1}')
           echo "tag $tag: commit $got (pinned: $commit)"
-          [ -n "$got" ] && [ "$got" = "$commit" ] || { echo "::error file=$pins::llama_src_commit is '$commit'; the tag $tag names $got"; exit 1; }
+          [ -n "$got" ] && [ "$got" = "$commit" ] || { echo "::error file=$pins::the llama.cpp commit pin is '$commit'; the tag $tag names $got"; exit 1; }
           g="$RUNNER_TEMP/llama-git"
           git init -q "$g"
           git -C "$g" fetch -q --depth 1 "$repo" "$commit"
           [ "$(git -C "$g" rev-parse FETCH_HEAD)" = "$commit" ] || { echo "the fetch is not $commit" >&2; exit 1; }
           got=$(git -C "$g" archive --format=tar --prefix="${repo##*/}-$tag/" FETCH_HEAD | gzip -cn | sha256sum | cut -d' ' -f1)
           echo "commit $commit rebuilt as an archive: sha256 $got (pinned: $want)"
-          [ "$got" = "$want" ] || { echo "::error file=$pins::llama_src_sha256 is '$want'; commit $commit's tree archives to $got"; exit 1; }
+          [ "$got" = "$want" ] || { echo "::error file=$pins::llama.cpp.tar.gz is pinned '$want'; commit $commit's tree archives to $got"; exit 1; }
       - name: Download the pinned model, check its hash
         run: |
           pins=broker/cmd/agentos-infer/llama.pins
-          pin() { sed -n "s/^$1=//p" "$pins"; }
           d="$RUNNER_TEMP/llama"
-          url=$(pin embed_url); want=$(pin embed_sha256)
-          curl -fsSL --retry 3 --retry-delay 5 -o "$d/embed.gguf" "$url"
-          got=$(sha256sum "$d/embed.gguf" | cut -d' ' -f1)
-          echo "embed: $url"
-          echo "embed: sha256 $got (pinned: $want)"
-          if [ "$got" != "$want" ]; then
-            echo "::error file=$pins::embed_sha256 pin is '$want'; the download hashes to $got"
-            exit 1
-          fi
+          python3 -I tools/pins.py fetch "$pins" Qwen3-Embedding-0.6B-Q8_0.gguf "$d/embed.gguf"
+          want=$(python3 -I tools/pins.py get "$pins" Qwen3-Embedding-0.6B-Q8_0.gguf)
           {
             echo "AGENTOS_LLAMA_SERVER=$d/server/llama-server"
             echo "AGENTOS_LLAMA_EMBED_MODEL=$d/embed.gguf"

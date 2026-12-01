@@ -67,13 +67,13 @@ class Credit(unittest.TestCase):
 
     def test_the_repositorys_credited_installs_still_read_as_credited(self):
         # ci.yml's three hashed installs and vision-real.yml's one each close the build path with
-        # `--only-binary` `:all:`, so their counts are only the owed fetches FETCH_NOT_YET lists.
+        # `--only-binary` `:all:`, so neither file holds a fetch site.
         for f in (".github/workflows/ci.yml", ".github/workflows/vision-real.yml"):
             with self.subTest(f=f):
                 text = (ROOT / f).read_text()
                 hashed = [x for x in text.splitlines() if "--require-hashes" in x and "pip" in x]
                 self.assertTrue(hashed and all(":all:" in x for x in hashed), f)
-                n = pins.FETCH_NOT_YET[f][1] if f in pins.FETCH_NOT_YET else 0  # ci.yml owes none since #6515
+                n = 0
                 self.assertEqual(pins.yaml_sites(text), n)
                 # Dropping the flag from one install adds that install as a site.
                 flag = "--only-binary=:all: " if "--only-binary=:all: " in text else "--only-binary :all: "

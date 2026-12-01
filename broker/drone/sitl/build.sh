@@ -10,13 +10,15 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build.sh OUT_DIR}
-pin() { awk -v k="$1" '$1 == k { print $2 }' "$here/ardupilot.pin"; }
-repo=$(pin repo)
-tag=$(pin tag)
-commit=$(pin commit)
-patch=$here/$(pin patch)
-[[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "ardupilot.pin: commit is not a full SHA" >&2; exit 1; }
-[ -f "$patch" ] || { echo "ardupilot.pin: patch $patch is missing" >&2; exit 1; }
+# The pin (tools/pins.py format): git+<repo>@refs/tags/<tag>, and the commit the tag must name.
+pins=$here/../../../tools/pins.py
+commit=$(python3 -I "$pins" get "$here/ardupilot.pin" ardupilot)
+source=$(python3 -I "$pins" source "$here/ardupilot.pin" ardupilot)
+repo=${source#git+}; repo=${repo%@refs/tags/*}
+tag=${source##*@refs/tags/}
+patch=$here/ardupilot-signed-only.patch
+[ -n "$tag" ] && [ "$tag" != "$source" ] || { echo "ardupilot.pin: the source names no tag" >&2; exit 1; }
+[ -f "$patch" ] || { echo "patch $patch is missing" >&2; exit 1; }
 tagged=$(git ls-remote "$repo" "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{ print $1 }' | tail -n 1)
 [ "$tagged" = "$commit" ] || { echo "tag $tag is $tagged, the pin says $commit" >&2; exit 1; }
 

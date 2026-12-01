@@ -19,15 +19,16 @@ set -eu
 # Its mbedtls submodule (and that one's framework submodule) is pinned by
 # that commit's tree.
 PIN=$(dirname "$0")/../broker/enforcer/radio/thread/openthread.pin
-OT_COMMIT=$(sed -n 's/^commit \([0-9a-f]\{40\}\)$/\1/p' "$PIN")
-[ -n "$OT_COMMIT" ]
+OT_COMMIT=$(python3 -I "$(dirname "$0")/pins.py" get "$PIN" openthread)
+OT_REPO=$(python3 -I "$(dirname "$0")/pins.py" source "$PIN" openthread)
+OT_REPO=${OT_REPO#git+}
 
 OUT=$1
 SIM=${2:-}
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 git init -q "$W/src"
-git -C "$W/src" fetch -q --depth 1 https://github.com/openthread/openthread "$OT_COMMIT"
+git -C "$W/src" fetch -q --depth 1 "$OT_REPO" "$OT_COMMIT"
 git -C "$W/src" checkout -q FETCH_HEAD
 [ "$(git -C "$W/src" rev-parse HEAD)" = "$OT_COMMIT" ]
 git -C "$W/src" submodule update -q --init --recursive --depth 1 third_party/mbedtls/repo

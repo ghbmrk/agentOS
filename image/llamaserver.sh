@@ -1,14 +1,14 @@
 #!/bin/sh
 # Build llama-server, the local inference service's model runtime (INFER-image, #3655; INFER-SVC E2),
-# from the pinned llama.cpp release's source (llama_src_* in broker/cmd/agentos-infer/llama.pins):
+# from the pinned llama.cpp release's source (llama.cpp.tar.gz in broker/cmd/agentos-infer/llama.pins):
 # the tarball checked by hash, CPU only, static, with no network client in it. The image ships this
 # build (image/infer.sh) and the infer-real workflow runs the real test on it, so the server tested is
 # the server shipped. See NOTICE.
 #
 # Usage: llamaserver.sh DEST    (as root, with GUEST_BASE and LINKED_SHIPPED set)
 # Writes DEST/llama-server and DEST/LICENSE (llama.cpp's MIT text). LLAMA_TARBALL=<file> uses a local
-# copy (still hash-checked). The host gives only the download and its checks: curl (unless
-# LLAMA_TARBALL is set), sha256sum, gzip, git (get-tar-commit-id) and chroot.
+# copy (still hash-checked). The host gives only the download and its checks: python3 (tools/pins.py
+# fetches and checks it), gzip, git (get-tar-commit-id) and chroot.
 #
 # The build runs inside GUEST_BASE, a root from image/guest-base.sh, at a fixed path (reproducibility:
 # the source path is mapped out of the binary) removed after, by chroot with a clean environment
@@ -35,15 +35,15 @@
 # The build info comes from the pins, never from git (#5022): llama.cpp's and ggml's cmake ask git for
 # the commit and commit count from the source directory, and from a WORK inside a git checkout git
 # found that checkout, so its commit went into the binary and a local rebuild differed from CI's.
-# The build number is llama_src_url's release tag, the commit is llama_src_commit, and GIT_DIR names
+# The build number is the source URL's release tag, the commit is the llama.cpp git pin, and GIT_DIR names
 # no repository for the build (the jail passes it through), so ggml's own commit reads "unknown".
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/.." && pwd)
 PINS=$REPO/broker/cmd/agentos-infer/llama.pins
-pin() { sed -n "s/^$1=//p" "$PINS"; }
-URL=$(pin llama_src_url); WANT=$(pin llama_src_sha256)
+pin() { python3 -I "$REPO/tools/pins.py" "$1" "$PINS" "$2"; }
+URL=$(pin source llama.cpp.tar.gz); COMMIT_PIN=$(pin get llama.cpp)
 TAG=$(printf '%s\n' "$URL" | sed -n 's|^https://github\.com/ggml-org/llama\.cpp/archive/refs/tags/b\([0-9][0-9]*\)\.tar\.gz$|\1|p')
-[ -n "$TAG" ] || { echo "llama.cpp source: llama_src_url in $PINS is not a https://github.com/ggml-org/llama.cpp/archive/refs/tags/bNNNN.tar.gz URL: '$URL'" >&2; exit 1; }
+[ -n "$TAG" ] || { echo "llama.cpp source: llama.cpp.tar.gz in $PINS is not a https://github.com/ggml-org/llama.cpp/archive/refs/tags/bNNNN.tar.gz URL: '$URL'" >&2; exit 1; }
 [ $# -eq 1 ] || { echo "usage: llamaserver.sh DEST" >&2; exit 2; }
 DEST=$(realpath -m "$1")
 base=${GUEST_BASE:?set GUEST_BASE to a root from image/guest-base.sh}
@@ -63,15 +63,14 @@ trap 'rm -rf "${WORK:?}"' EXIT
 if [ -n "${LLAMA_TARBALL:-}" ]; then
 	cp "$LLAMA_TARBALL" "$WORK/src.tar.gz"
 else
-	curl -fsSL --retry 3 --retry-delay 5 -o "$WORK/src.tar.gz" "$URL"
+	python3 -I "$REPO/tools/pins.py" fetch "$PINS" llama.cpp.tar.gz "$WORK/src.tar.gz"
 fi
 # The archive names the commit it was made from (git archive's pax header); it must be the pinned
 # one, which infer-real also checks against the release tag over git, a second path to the source.
-GOT=$(sha256sum "$WORK/src.tar.gz" | cut -d' ' -f1)
+python3 -I "$REPO/tools/pins.py" verify "$PINS" llama.cpp.tar.gz "$WORK/src.tar.gz"
 COMMIT=$(gzip -dc "$WORK/src.tar.gz" | git get-tar-commit-id) || COMMIT=none
-echo "llama.cpp source: $URL sha256 $GOT commit $COMMIT (pinned: $WANT, $(pin llama_src_commit))"
-[ "$GOT" = "$WANT" ] || { echo "llama.cpp source: the download does not match llama_src_sha256 in $PINS" >&2; exit 1; }
-[ "$COMMIT" = "$(pin llama_src_commit)" ] || { echo "llama.cpp source: the archive's commit is not llama_src_commit in $PINS" >&2; exit 1; }
+echo "llama.cpp source: $URL commit $COMMIT (pinned: $COMMIT_PIN)"
+[ "$COMMIT" = "$COMMIT_PIN" ] || { echo "llama.cpp source: the archive's commit is not the llama.cpp git pin in $PINS" >&2; exit 1; }
 export GIT_DIR=/dev/null
 mkdir "$WORK/src" && jail tar -xzf "$lib/src.tar.gz" -C "$lib/src" --strip-components=1
 
@@ -83,7 +82,7 @@ jail cmake -S "$lib/src" -B "$lib/build" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=
 	-DGGML_BMI2=ON -DGGML_AVX512=OFF -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF \
 	-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
 	-DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
-	-DLLAMA_BUILD_NUMBER="$TAG" -DLLAMA_BUILD_COMMIT="$(pin llama_src_commit)" >/dev/null
+	-DLLAMA_BUILD_NUMBER="$TAG" -DLLAMA_BUILD_COMMIT="$COMMIT_PIN" >/dev/null
 jail sh -c 'cmake --build "$0" --target llama-server -j"$(nproc)"' "$lib/build" >/dev/null
 UI_H=$WORK/build/tools/ui/ui.h
 [ -f "$UI_H" ] || { echo "llama-server: $UI_H was not generated; the web UI check cannot run" >&2; exit 1; }

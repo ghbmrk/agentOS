@@ -15,7 +15,7 @@
 /usr/lib/agentos/images/photo/agentos-photo go
 /usr/lib/agentos/images/codex/usr/local/bin/agentos-codex-forwarder go
 /usr/lib/agentos/images/openclaw/usr/local/bin/agentos-guest-bridge go
-# gVisor's release (GVISOR_SHA512 in image/build.sh), built by Bazel, whose build info records no cgo
+# gVisor's release (the gvisor.tar.bz2 pin in tools/fetch.pins), built by Bazel, whose build info records no cgo
 # setting: none holds runtime/cgo's C code. Its two sidecars below are not Go.
 /usr/lib/agentos/runsc go
 /usr/lib/agentos/gvisor-bin/checkpointgofer go

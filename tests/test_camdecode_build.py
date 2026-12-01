@@ -93,7 +93,7 @@ class RefusalTest(unittest.TestCase):
                                env=dict(os.environ, FFMPEG_TARBALL=str(fake), PATH=shims(d)),
                                capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("ffmpeg tarball hash", r.stderr)
+            self.assertRegex(r.stderr, r"tools/fetch\.pins:[0-9]+: .*/ffmpeg\.tar\.xz hashes to [0-9a-f]{64}, pinned ")
             self.assertTrue(old.exists())
             self.assertFalse((pathlib.Path(d) / "ran").exists())
 
