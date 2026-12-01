@@ -56,6 +56,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ghbmrk/agentos/broker/internal/lintload"
@@ -370,7 +371,7 @@ func TestEveryWriteAtomicCallerTestsACrash(t *testing.T) {
 		}
 	})
 	t.Run("main", func(t *testing.T) {
-		problems, err := crashLint(repoRoot(t), crashPending)
+		problems, _, err := scanMain(t)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -385,9 +386,31 @@ func TestEveryWriteAtomicCallerTestsACrash(t *testing.T) {
 // pending directory whose stop no test sets, or a pending line that is
 // malformed or matches no failing directory.
 func crashLint(root, pendingText string) ([]string, error) {
+	problems, _, err := scanCallers(root, pendingText)
+	return problems, err
+}
+
+// scanMain is scanCallers on this repository, loaded once for the crash and
+// mode lints (zz_modeallow_test.go) alike.
+var scanMain = func() func(t *testing.T) ([]string, []modeCall, error) {
+	var once sync.Once
+	var problems []string
+	var modes []modeCall
+	var err error
+	return func(t *testing.T) ([]string, []modeCall, error) {
+		root := repoRoot(t)
+		once.Do(func() { problems, modes, err = scanCallers(root, crashPending) })
+		return problems, modes, err
+	}
+}()
+
+// scanCallers is crashLint's walk, which also returns every WriteAtomicMode
+// call and value for the mode lint, privfile's own included, whatever the
+// pending lines say.
+func scanCallers(root, pendingText string) ([]string, []modeCall, error) {
 	mod, err := os.ReadFile(filepath.Join(root, "broker", "go.mod"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	modPath := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(string(mod), "\n", 2)[0], "module "))
 	importPath := modPath + "/kernel/privfile"
@@ -409,8 +432,8 @@ func crashLint(root, pendingText string) ([]string, error) {
 	}
 
 	// The directories whose non-test files import privfile, under any
-	// build; only they can call WriteAtomic.
-	var dirs []string
+	// build; only they and privfile can call WriteAtomic.
+	dirs := []string{"broker/kernel/privfile"}
 	err = filepath.WalkDir(filepath.Join(root, "broker"), func(p string, d os.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return err
@@ -429,28 +452,30 @@ func crashLint(root, pendingText string) ([]string, error) {
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	failing := map[string]bool{}
-	if len(dirs) > 0 {
+	var modes []modeCall
+	if _, err := os.Stat(filepath.Join(root, "broker", "kernel", "privfile")); err == nil {
 		var patterns []string
 		for _, d := range dirs {
 			patterns = append(patterns, "./"+strings.TrimPrefix(d, "broker/"))
 		}
 		l, err := lintload.Load(filepath.Join(root, "broker"), raceRun, patterns...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		byDir := map[string][]*lintload.Package{}
 		for _, p := range l.Packages {
 			byDir[p.Dir] = append(byDir[p.Dir], p)
 		}
 		for _, rel := range dirs {
-			found, err := crashLintDir(l, byDir[filepath.Join(root, filepath.FromSlash(rel))], root, rel, importPath)
+			found, m, err := crashLintDir(l, byDir[filepath.Join(root, filepath.FromSlash(rel))], root, rel, importPath)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			if len(found) == 0 {
+			modes = append(modes, m...)
+			if rel == "broker/kernel/privfile" || len(found) == 0 {
 				continue
 			}
 			failing[rel] = true
@@ -465,7 +490,7 @@ func crashLint(root, pendingText string) ([]string, error) {
 		}
 	}
 	sort.Strings(problems)
-	return problems, nil
+	return problems, modes, nil
 }
 
 // importsPrivfile reports whether a non-test Go file in dir, under any
@@ -502,9 +527,10 @@ type stopSeam struct {
 // files against what its test files set. pkgs are the directory's loaded
 // packages: the package with its in-package tests, and its external test
 // package, as the race run compiles them.
-func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, importPath string) ([]string, error) {
+func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, importPath string) ([]string, []modeCall, error) {
 	fset := l.Fset
 	var problems []string
+	var modes []modeCall
 	report := func(pos token.Pos, fn, msg string) {
 		p := fset.PositionFor(pos, false)
 		problems = append(problems, fmt.Sprintf("%s/%s:%d: %s %s", rel, filepath.Base(p.Filename), p.Line, fn, msg))
@@ -517,6 +543,7 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 		Defs:       map[*ast.Ident]types.Object{},
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
+		Types:      map[ast.Expr]types.TypeAndValue{},
 	}
 	self := ""
 	for _, p := range pkgs {
@@ -536,11 +563,12 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 		maps.Copy(info.Defs, p.Info.Defs)
 		maps.Copy(info.Uses, p.Info.Uses)
 		maps.Copy(info.Selections, p.Info.Selections)
+		maps.Copy(info.Types, p.Info.Types)
 	}
 	dir := filepath.Join(root, filepath.FromSlash(rel))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, e := range entries {
 		n := e.Name()
@@ -548,9 +576,11 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 			continue
 		}
 		if ok, err := importsPrivfileFile(filepath.Join(dir, n), importPath); err != nil {
-			return nil, err
-		} else if ok {
-			problems = append(problems, fmt.Sprintf("%s/%s: imports privfile, but the race run does not compile it, so the lint cannot see its WriteAtomic calls", rel, n))
+			return nil, nil, err
+		} else if ok || rel == "broker/kernel/privfile" {
+			msg := fmt.Sprintf("%s/%s: imports privfile, but the race run does not compile it, so the lint cannot see its WriteAtomic calls", rel, n)
+			problems = append(problems, msg)
+			modes = append(modes, modeCall{problem: msg})
 		}
 	}
 	isWriteAtomic := func(o types.Object) bool {
@@ -577,6 +607,9 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 					if id := calleeIdent(c.Fun); id != nil && isWriteAtomic(info.Uses[id]) {
 						called[id] = true
 						fn := enclosingName(stack)
+						if id.Name == "WriteAtomicMode" {
+							modes = append(modes, modeOf(fset, info, c, rel, stack))
+						}
 						if s, msg := seamOf(info, c.Args[len(c.Args)-1], stack); msg != "" {
 							report(c.Pos(), fn, msg)
 						} else {
@@ -587,6 +620,10 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 				case *ast.Ident:
 					if isWriteAtomic(info.Uses[c]) && !called[c] {
 						report(c.Pos(), enclosingName(stack), "uses privfile.WriteAtomic but not called; call it directly so the lint sees its stop")
+						if c.Name == "WriteAtomicMode" {
+							p := fset.PositionFor(c.Pos(), false)
+							modes = append(modes, modeCall{problem: fmt.Sprintf("%s/%s:%d: %s uses privfile.WriteAtomicMode but not called; call it directly so the mode lint sees its mode", rel, filepath.Base(p.Filename), p.Line, callerKey(stack))})
+						}
 					}
 				}
 				return true
@@ -603,7 +640,7 @@ func crashLintDir(l *lintload.Loaded, pkgs []*lintload.Package, root, rel, impor
 			report(s.pos, s.caller, fmt.Sprintf("calls privfile.WriteAtomic with its parameter as stop, but no test in %s calls %s with a non-nil stop", rel, s.fn.Name()))
 		}
 	}
-	return problems, nil
+	return problems, modes, nil
 }
 
 // importsPrivfileFile reports whether the Go file at path imports privfile.

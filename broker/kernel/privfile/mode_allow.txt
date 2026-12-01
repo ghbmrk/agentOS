@@ -1,0 +1,10 @@
+# WriteAtomicMode calls at a mode other than 0600 that zz_modeallow_test.go
+# lets through (PRIVFILE-mode-allow, #6912). One line form:
+#   allow <file> <func> <mode> <reason>
+#     every WriteAtomicMode call at that constant mode (four octal digits,
+#     0NNN) in that top-level function (Type.Method for a method) of that
+#     file; the reason says why the file holds nothing private, and review
+#     checks it (STO-2: secrets at rest are root's alone).
+# A line that matches no call fails, so this file only shrinks.
+
+allow broker/cmd/agentos-unlock/main.go putClerkAnchors 0644 the clerks' public anchor keys (handoff.EncodeAnchors), which every clerk uid reads, in a root-owned 0755 directory (ownDir); no private key or secret is in them
