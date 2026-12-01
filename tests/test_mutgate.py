@@ -6735,6 +6735,35 @@ class GremlinsMemoryCap(unittest.TestCase):
             self.assertEqual(workers[0], 4)
             self.assertEqual(workers.count(4), 2, workers)
 
+    def test_tests_killed_at_their_cap_run_again_on_one_worker(self):
+        # #6534 item 1: a coverage run whose test binary the cap killed has no peak to fit to, so go_cover
+        # writes an empty HEADROOM and the next attempt runs on one worker under all of the memory. The
+        # peak at the kill (64 to about 110 MB of a 64 MB share) in its place would read as a fit for 2 or 3.
+        with tempfile.TemporaryDirectory() as d:
+            code, workers = self.fitted_run(d, 96 << 20, 1024 << 20, 8)
+            self.assertEqual(code, 0)
+            self.assertEqual(workers, [8, 1])
+
+    def test_a_failure_after_a_refit_package_is_not_refit(self):
+        # #6534 item 1: a package that ended on one worker leaves its HEADROOM behind; the next package's
+        # failure for any other reason must not read it as its own and run again on fewer workers.
+        calls = []
+
+        def unleash(cmd, **kw):
+            calls.append(cmd[cmd.index("--workers") + 1])
+            if len(calls) == 1:  # package A: its coverage run past half of all of it
+                (pathlib.Path(d) / mutgate.HEADROOM).write_text(str(1 << 30))
+            return subprocess.CompletedProcess(cmd, 1)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(mutgate, "unleash", unleash), \
+                mock.patch.object(mutgate, "go_shim"), mock.patch.object(mutgate, "default_jobs", return_value=1), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mutgate.unleash_fitted(["gremlins", "unleash"], d, 1 << 30).returncode, 1)
+            self.assertTrue((pathlib.Path(d) / mutgate.HEADROOM).exists())  # A ended on one worker
+            with mock.patch.object(mutgate, "default_jobs", return_value=4):
+                self.assertEqual(mutgate.unleash_fitted(["gremlins", "unleash"], d, 1 << 30).returncode, 1)
+        self.assertEqual(calls, ["1", "4"])
+
     @unittest.skipUnless(shutil.which("gremlins"), "gremlins v0.6.0 is not installed")
     def test_gremlins_reads_a_capped_mutant_as_killed(self):
         # #6000's shape: a mutant (`i--`) turns a bounded append into one that grows until the runner dies.
