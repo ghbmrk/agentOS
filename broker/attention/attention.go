@@ -11,7 +11,8 @@
 // is low enough (D-309): the share of its effects the owner later
 // corrected that the clerk's own check of the resulting state did not
 // flag (OWN-13). It also keeps A10's split of owner approvals into
-// necessary and avoidable. The package uses no inference.
+// necessary, avoidable and held by that gate. The package uses no
+// inference.
 //
 // Assumptions are listed in ASSUMPTIONS.md next to this file.
 package attention
@@ -158,6 +159,9 @@ type state struct {
 	Seq       int               `json:"seq"`
 	Necessary int               `json:"necessary"`
 	Avoidable int               `json:"avoidable"`
+	// Held counts approvals a standing key would have covered but for the
+	// clerk's silent-failure gate (D-309), so the gate's cost shows (A10).
+	Held int `json:"held,omitempty"`
 	// Clerks holds each clerk's checked effects and failures (D-309).
 	Clerks map[string]*record `json:"clerks,omitempty"`
 	// Now is the latest time any decision or outcome carried: the
@@ -250,11 +254,15 @@ func (o *Optimizer) Observe(d Decision) error {
 	c := o.st.Classes[k]
 	if d.Approved && !d.Wrong {
 		// A10: avoidable only when a standing key would have let this
-		// exact item through: eligible, verified, unedited, earned.
-		if c != nil && eligible(d.Verb) && d.Verified && !d.Edited && o.earnedLocked(c) {
-			o.st.Avoidable++
-		} else {
+		// exact item through: eligible, verified, unedited, earned. Held
+		// when only the clerk's silent-failure gate kept it back (D-309).
+		switch {
+		case c == nil || !eligible(d.Verb) || !d.Verified || d.Edited || !o.ripeLocked(c):
 			o.st.Necessary++
+		case o.measureLocked(c.Clerk).Ready:
+			o.st.Avoidable++
+		default:
+			o.st.Held++
 		}
 	}
 	if !eligible(d.Verb) {
@@ -299,8 +307,15 @@ func (o *Optimizer) Observe(d Decision) error {
 	return o.save()
 }
 
-// earnedLocked reports whether a class may be suggested now.
+// earnedLocked reports whether a class may be suggested now: it is ripe
+// and its clerk passes the silent-failure gate (D-309).
 func (o *Optimizer) earnedLocked(c *class) bool {
+	return o.ripeLocked(c) && o.measureLocked(c.Clerk).Ready
+}
+
+// ripeLocked reports whether a class has earned a suggestion on its own
+// run, whatever its clerk's silent-failure measure.
+func (o *Optimizer) ripeLocked(c *class) bool {
 	// A templated key always bounds its object: a run that named none
 	// leaves nothing to bound it to, so it earns nothing (KEY-2).
 	if c.Run < o.threshold(c) || c.Snooze > 0 || !c.Templated || (!c.Reply && len(c.Recipients) == 0) {
@@ -317,7 +332,7 @@ func (o *Optimizer) earnedLocked(c *class) bool {
 			return false
 		}
 	}
-	return (o.cfg.UserContent == nil || !o.cfg.UserContent(c.Clerk)) && o.measureLocked(c.Clerk).Ready
+	return o.cfg.UserContent == nil || !o.cfg.UserContent(c.Clerk)
 }
 
 // reset ends the run; the edit-rate window (Recent) is kept, since it
@@ -707,9 +722,11 @@ func (o *Optimizer) Decline(short string) error {
 
 // Split is A10's count of owner approvals: avoidable ones came after the
 // class had earned a suggestion (a standing key would have covered
-// them), necessary ones before.
-func (o *Optimizer) Split() (necessary, avoidable int) {
+// them), necessary ones before. Held ones came after the class's run
+// earned it while its clerk's silent-failure gate was shut (D-309): the
+// gate's cost, which neither of the others shows.
+func (o *Optimizer) Split() (necessary, avoidable, held int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.st.Necessary, o.st.Avoidable
+	return o.st.Necessary, o.st.Avoidable, o.st.Held
 }
