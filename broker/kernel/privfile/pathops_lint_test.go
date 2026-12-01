@@ -2654,6 +2654,8 @@ var imageOverlays = []overlayImage{
 		{"image/camnode/external/board/common/overlay", "image/camnode/external/board/cm4/overlay"},
 		{"image/camnode/external/board/common/overlay", "image/camnode/external/board/qemu/overlay"},
 	}},
+	// Before image/mkosi/, which would also match it: the default initrd is a merge of its own (#6907).
+	{"image/mkosi/initrd/", [][]string{{"image/mkosi/initrd/mkosi.extra"}}},
 	{"image/mkosi/", [][]string{{"image/mkosi/mkosi.extra"}}},
 }
 

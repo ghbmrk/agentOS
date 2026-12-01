@@ -1663,7 +1663,7 @@ class KeyringSpikesTest(unittest.TestCase):
     NAMES = {
         "image/mkosi": {"mkosi.conf", "mkosi.configure", "mkosi.extra", "mkosi.finalize", "mkosi.pkgmngr",
                         "mkosi.postinst", "mkosi.repart"},
-        "image/mkosi/initrd": {"mkosi.conf", "mkosi.configure", "mkosi.finalize", "mkosi.postinst"},
+        "image/mkosi/initrd": {"mkosi.conf", "mkosi.configure", "mkosi.extra", "mkosi.finalize", "mkosi.postinst"},
         "image/enforcer/mkosi": {"mkosi.conf", "mkosi.configure", "mkosi.extra", "mkosi.finalize", "mkosi.pkgmngr",
                                  "mkosi.repart"},
         "spikes/S1S2-testkit/mkosi": {"mkosi.conf", "mkosi.configure", "mkosi.extra", "mkosi.pkgmngr", "mkosi.repart"},
