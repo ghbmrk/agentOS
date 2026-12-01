@@ -655,6 +655,7 @@ func TestScanSafeRecovers(t *testing.T) {
 			t.Fatalf("%q decoded", b)
 		}
 	}
+	vaultTLSKills(t)
 }
 
 // FuzzScanPassphrase: no input makes the scan panic or hang.
@@ -716,6 +717,9 @@ func TestScanBoundsProgressiveJPEG(t *testing.T) {
 			t.Fatalf("segment length %d: progressive frame missed", n)
 		}
 	}
+	// MUT-kill-localui-9's checks (#6773), as subtests for the reason
+	// localui9Kills gives.
+	localui9Kills(t)
 }
 
 // A photo spends an attempt before it is read, even one with no code in

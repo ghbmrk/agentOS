@@ -110,6 +110,9 @@ type config struct {
 	// EDGE-link-core-b-3). A Secret, so a line that formats the config
 	// shows no passphrase (CLK-1, #4833).
 	passphrase secret.Secret[[]byte]
+	// opened, for tests only, is handed the store unlock opened, so a test
+	// sees it closed, its key wiped, on every return (MUT-6368-fu, #6511).
+	opened func(*seal.Store)
 }
 
 func parse(args []string, stderr io.Writer) (config, error) {
@@ -175,7 +178,7 @@ func unlock(c config, pins pinSource) ([]byte, error) {
 	defer t.Close()
 	var k handoff.KernelKeys
 	defer k.Wipe()
-	var f seal.Factor = seal.Passphrase{Phrase: c.passphrase.Get()}
+	var f seal.Factor = seal.Passphrase{Phrase: c.passphrase}
 	k.Slot = handoff.SlotPassphrase
 	if c.passphrase.Get() == nil {
 		pk, anchor, err := pins(t)
@@ -197,6 +200,9 @@ func unlock(c config, pins pinSource) ([]byte, error) {
 		return nil, fmt.Errorf("agentos-unlock: %w", err)
 	}
 	defer st.Close()
+	if c.opened != nil {
+		c.opened(st)
+	}
 	// Lock after use (#2977, K6): with the store open, cap every boot path
 	// of its tpm slots, so for the rest of this boot no connection to this
 	// TPM, the kernel's on handoff.TPMFD included, unseals them again. A
@@ -281,7 +287,7 @@ func unlock(c config, pins pinSource) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		writeClerkAnchors(c.clerkAnchors, ca)
+		writeClerkAnchors(c.clerkAnchors, ca, nil)
 	}
 	if k.Counter, err = counter(st); err != nil {
 		return nil, err
@@ -336,11 +342,11 @@ func readRequest(path string) ([]byte, error) {
 	}
 	defer f.Close()
 	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a file", path)
+	}
 	if err != nil {
 		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a file", path)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxRequest+1))
 	if err == nil && len(b) > maxRequest {
@@ -426,8 +432,8 @@ func lostCard(st *seal.Store, request []byte, head ed25519.PublicKey, now int64)
 	// slots and recipient in place (seal.Store.commit): only the new card
 	// opens the store, so it is handed on.
 	id, err := st.ReplaceAndPut(handoff.RecipientEntry, v,
-		seal.Swap{ID: slot[seal.KindRecovery][0], F: seal.Recovery{Key: rec}},
-		seal.Swap{ID: slot[seal.KindPassphrase][0], F: seal.Passphrase{Phrase: pass}})
+		seal.Swap{ID: slot[seal.KindRecovery][0], F: seal.Recovery{Key: secret.Hide(rec)}},
+		seal.Swap{ID: slot[seal.KindPassphrase][0], F: seal.Passphrase{Phrase: secret.Hide(pass)}})
 	if id == nil {
 		clear(bits)
 		return nil, err
@@ -445,11 +451,11 @@ func storeRecipientID(st *seal.Store) (string, error) {
 	if err != nil || !ok {
 		return "", err
 	}
+	var x, ek []byte
 	w, err := handoff.ParseRecipient(v)
-	if err != nil {
-		return "", fmt.Errorf("the backup recipient in my store: %w", err)
+	if err == nil {
+		x, ek, err = handoff.SplitRecipient(w)
 	}
-	x, ek, err := handoff.SplitRecipient(w)
 	if err != nil {
 		return "", fmt.Errorf("the backup recipient in my store: %w", err)
 	}
@@ -547,11 +553,11 @@ func logStart(path string) ([]byte, error) {
 	}
 	defer f.Close()
 	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a file", path)
+	}
 	if err != nil {
 		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a file", path)
 	}
 	b := make([]byte, 4+kernel.MaxSetupFrame)
 	n, err := io.ReadFull(f, b)
@@ -567,8 +573,9 @@ func logStart(path string) ([]byte, error) {
 // the clerk mains require (MAIL-main-a-3). No anchors removes it, so a
 // clerk never starts on an earlier boot's. A failure is said, the file is
 // removed, and the kernel still starts: only the clerks go without.
-func writeClerkAnchors(path string, anchors []key.PublicKey) {
-	if err := putClerkAnchors(path, anchors); err != nil {
+// stop is putClerkAnchors'.
+func writeClerkAnchors(path string, anchors []key.PublicKey, stop func(int) bool) {
+	if err := putClerkAnchors(path, anchors, stop); err != nil {
 		fmt.Fprintf(os.Stderr, "agentos-unlock: the clerks' hardware keys: %v\n", err)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "agentos-unlock: remove %s: %v\n", path, err)
@@ -576,7 +583,11 @@ func writeClerkAnchors(path string, anchors []key.PublicKey) {
 	}
 }
 
-func putClerkAnchors(path string, anchors []key.PublicKey) error {
+// putClerkAnchors writes the file for writeClerkAnchors through
+// privfile.WriteAtomicMode at 0644, so it is open to every reader from the
+// rename on and a crash at any step leaves no file at another mode
+// (MUT-6368-fu, #6511). stop is a test seam only, as putCheckerSeed's.
+func putClerkAnchors(path string, anchors []key.PublicKey, stop func(int) bool) error {
 	dir := filepath.Dir(path)
 	if err := ownDir(dir, 0o755, 0o022); err != nil {
 		return err
@@ -588,28 +599,10 @@ func putClerkAnchors(path string, anchors []key.PublicKey) error {
 		return nil
 	}
 	b, err := handoff.EncodeAnchors(anchors)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".anchors-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(b)
 	if err == nil {
-		err = f.Chmod(0o644)
+		err = privfile.WriteAtomicMode(dir, filepath.Base(path), b, 0o644, stop)
 	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path) // durable:exempt lifecycle:exempt durable is old core (tools/old_core.txt), so the trusted unlock step cannot link it; the anchors are public, rewritten each boot, and pinned in the store
+	return err
 }
 
 // writeCheckerSeed makes path hold the store's code seed sealed under the
@@ -669,11 +662,11 @@ func putCheckerSeed(path string, st *seal.Store, root *[32]byte, stop func(int) 
 		return fmt.Errorf("in my store: %w", err)
 	}
 	defer s.Wipe()
+	var sealer []byte
 	k, err := clerkkey.Derive(root, handoff.CheckerName)
-	if err != nil {
-		return err
+	if err == nil {
+		sealer, err = k.Sealer()
 	}
-	sealer, err := k.Sealer()
 	k.Wipe()
 	if err != nil {
 		return err
@@ -688,12 +681,10 @@ func putCheckerSeed(path string, st *seal.Store, root *[32]byte, stop func(int) 
 
 // tpmSelections is every PCR selection of the store's tpm slots' boot
 // paths: a rotation cut short leaves two slots, and either would unseal.
+// Only a tpm slot has boot paths (seal.SlotInfo.Policies).
 func tpmSelections(st *seal.Store) [][]uint {
 	var out [][]uint
 	for _, sl := range st.Slots() {
-		if sl.Kind != seal.KindTPM {
-			continue
-		}
 		for _, p := range sl.Policies {
 			out = append(out, p.PCRs)
 		}
@@ -825,10 +816,6 @@ func drop(uid, gid int) error {
 			return errors.New("agentos-unlock: root came back after the drop")
 		}
 	}
-	gs, err := syscall.Getgroups()
-	if err != nil {
-		return err
-	}
 	ru, eu, su := getresuid()
 	rg, eg, sg := getresgid()
 	if ru != uid || eu != uid || su != uid || rg != gid || eg != gid || sg != gid {
@@ -839,6 +826,16 @@ func drop(uid, gid int) error {
 	}
 	// Last, so a test that cannot shed its own groups (below) has had
 	// every other check.
+	gs, err := syscall.Getgroups()
+	return groupsIn(gid, gs, err)
+}
+
+// groupsIn checks one read of this process's supplementary groups: nil only
+// when it read, and holds no group but gid.
+func groupsIn(gid int, gs []int, err error) error {
+	if err != nil {
+		return err
+	}
 	for _, g := range gs {
 		if g != gid {
 			return fmt.Errorf("%w %d", errExtraGroup, g)
@@ -856,7 +853,12 @@ var errExtraGroup = errors.New("agentos-unlock: still in group")
 // no-setuid-fixup securebits or ambient capabilities would otherwise carry
 // some through setresuid and the exec (#2896 L3 item 3).
 func noCaps() error {
-	b, err := os.ReadFile("/proc/self/status")
+	return capsIn(os.ReadFile("/proc/self/status"))
+}
+
+// capsIn checks one read of /proc/self/status: nil only when it read, and
+// it holds CapPrm, CapEff and CapAmb each empty.
+func capsIn(b []byte, err error) error {
 	if err != nil {
 		return err
 	}

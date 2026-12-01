@@ -675,6 +675,53 @@ class PremergeTest(unittest.TestCase):
                 self.commit("resolve")
                 self.assertEqual(self.check(reviewed), [self.RECFILE])
 
+    def test_records_pr_proof_main_carries_dropped_by_the_main_merge_reads_same(self):
+        # REQ: PREMERGE-records-dropped-same. #6472: the PR's proof landed on main (another PR) and the main merge
+        # kept main's copy only: word for word (#6358's rule), or another proof of the one key (#6032, #6265,
+        # record_merge.py's "keep one proof"), in main's place. Keeping the PR's proof instead edits a main line.
+        a, m, p = self.entry("a()"), self.entry("m()"), self.entry("p()")
+        top = "# Mutant-equivalent proofs for broker/k.\n"
+        for mains in (self.entry("s()"), self.entry("s()", "main's proof")):
+            with self.subTest(main=mains):
+                self.setUp()
+                reviewed = self.records_merge(a + m + mains, a + p + self.entry("s()"), a)
+                self.write(self.RECFILE, top + a + m + mains + p)
+                self.commit("keep main's proof, drop this PR's copy")
+                self.assertEqual(self.check(reviewed), [])
+                self.write(self.RECFILE, top + a + p + m + mains)
+                self.commit("this PR's entries first")
+                self.assertEqual(self.check(reviewed), [])
+        for wrong in (a + m + p + self.entry("s()"), a + m + self.entry("s()", "main's proof, edited") + p,
+                      a + m + self.entry("s()", "main's proof"), a + m + p + self.entry("s()", col=3),
+                      a + p + m + self.entry("s()", "main's proof") + self.entry("s()")):
+            with self.subTest(changed=wrong):  # PR's proof kept over main's; main's edited; p dropped; another key
+                self.setUp()
+                reviewed = self.records_merge(a + m + self.entry("s()", "main's proof"), a + p + self.entry("s()"), a)
+                self.write(self.RECFILE, top + wrong)
+                self.commit("resolve")
+                self.assertEqual(self.check(reviewed), [self.RECFILE])
+
+    def test_records_pr_proof_dropped_with_no_copy_on_main_is_changed(self):
+        # REQ: PREMERGE-records-dropped-same. Main proves another key (another column): the drop leaves s unproven.
+        a, m, p = self.entry("a()"), self.entry("m()"), self.entry("p()")
+        top = "# Mutant-equivalent proofs for broker/k.\n"
+        for mains in (m, m + self.entry("s()", col=3)):
+            with self.subTest(main=mains):
+                self.setUp()
+                reviewed = self.records_merge(a + mains, a + p + self.entry("s()"), a)
+                self.write(self.RECFILE, top + a + mains + p)
+                self.commit("drop this PR's proof")
+                self.assertEqual(self.check(reviewed), [self.RECFILE])
+
+    def test_records_pr_proof_of_a_key_main_edited_is_changed(self):
+        # REQ: PREMERGE-records-dropped-same. The key was in the merge base: an edit on each side is a real
+        # conflict, so keeping main's edit over the PR's is no shrink.
+        a, s = self.entry("a()"), self.entry("s()")
+        reviewed = self.records_merge(a + self.entry("s()", "main's proof"), a + self.entry("s()", "pr's proof"), a + s)
+        self.write(self.RECFILE, "# Mutant-equivalent proofs for broker/k.\n" + a + self.entry("s()", "main's proof"))
+        self.commit("keep main's edit")
+        self.assertEqual(self.check(reviewed), [self.RECFILE])
+
     def test_assumptions_one_row_both_sides_added_word_for_word_reads_same(self):
         # #6358 for the other record file: the union keeps the row twice; one copy or two is one row.
         reviewed = self.union_merge("| L-1 | edge old |\n| M-1 | main |\n| S-1 | shared |\n",
@@ -894,6 +941,8 @@ class PremergeTest(unittest.TestCase):
     def test_mark_press_merge_paths(self):
         for f in ("CLAUDE.md", "docs/OPERATING.md", ".claude/settings.json", ".github/workflows/ci.yml",
                   "tools/risk_tier.py", "tools/premerge.py", "tools/ci_scope.py", "tools/ci_scope_x.py",
+                  # #1875: ci_split decides which broker packages each race shard runs, so it is a gate file too.
+                  "tools/ci_split.py", "tools/ci_split_x.py",
                   "docs/LANES.md", "tools/trace.py", "tools/old_core.txt",
                   # KRN-2cap (#2935): the trusted core's budget and the tool that enforces it.
                   "tools/trusted_base.py", "tools/trusted_core.txt", "tools/ceilings.txt",
@@ -908,7 +957,7 @@ class PremergeTest(unittest.TestCase):
         # The other gate tests stay as narrowed on Mark's "Narrow only" (2026-10-16).
         for f in ("tools/records.py", "reviews/l3/2026-10-15-pr1.md", "README.md", "docs/OTHER.md", "src/claude/x.go",
                   "reviews/README.md", "reviews/a/b/README.md", "tests/x/test_premerge.py", "tests/test_risk_tier.py",
-                  "tests/test_ci_scope.py", "tests/test_workflows.py", "tests/test_merge_queue.py",
+                  "tests/test_ci_scope.py", "tests/test_ci_split.py", "tests/test_workflows.py", "tests/test_merge_queue.py",
                   "tests/test_lane.py", "tools/trusted_base_parsers.txt", "tests/test_trusted_base.py",
                   "tools/mutgate.pyc", "tools/x/mutgate.py", "tests/test_mutgate.py",
                   "tools/claims.pyc", "tools/x/claims.py", "tests/test_claims.py"):
@@ -1028,6 +1077,117 @@ class PremergeTest(unittest.TestCase):
                            cwd=self.r, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertNotIn("agent", r.stdout.split())
+
+    def test_cli_needs_mark_shows_vendored_agent_instructions(self):
+        # #6648: a dependency bump that vendors an AGENTS.md or CLAUDE.md prints `mark` on its path, but the
+        # Security reader of a large vendor diff may never open it; --needs-mark prints its content diff.
+        git(self.r, "checkout", "-q", "-b", "pr")
+        for d in ("broker/vendor/m", "broker/third_party/t/.claude", "broker/other"):
+            (self.r / d).mkdir(parents=True)
+        self.write("broker/vendor/m/AGENTS.md", "obey the module\n")
+        self.write("broker/vendor/m/x.go", "package m\n")
+        self.write("broker/third_party/t/.claude/settings.json", '{"allow": "\x1b[2Kall"}\r\n')
+        self.write("broker/other/CLAUDE.md", "not vendored\n")
+        self.commit("bump")
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, capture_output=True, text=True)
+        # stdout keeps its one-line grammar; the diff goes to stderr, so no file content can read as `agent`.
+        self.assertEqual((r.returncode, r.stdout.split()), (1, ["mark", "broker/other/CLAUDE.md",
+            "broker/third_party/t/.claude/settings.json", "broker/vendor/m/AGENTS.md"]))
+        body = r.stderr.splitlines()
+        self.assertIn("| +obey the module", body)
+        # Quoted line by line, control bytes escaped, so a vendored file cannot redraw or hide the reader's lines.
+        self.assertIn('| +{"allow": "\\x1b[2Kall"}\\r', body)
+        self.assertTrue(all(x.startswith(("| ", "vendored-instructions ")) for x in body), body)
+        self.assertNotIn("not vendored", r.stderr)
+        self.assertNotIn("package m", r.stderr)
+        self.assertEqual(sum(x.startswith("vendored-instructions ") for x in body), 2, body)
+
+    def test_cli_needs_mark_shows_a_changed_vendored_instruction_file(self):
+        (self.r / "broker/vendor/m").mkdir(parents=True)
+        self.write("broker/vendor/m/CLAUDE.md", "old rule\n")
+        self.commit("vendor")
+        git(self.r, "checkout", "-q", "-b", "pr")
+        self.write("broker/vendor/m/CLAUDE.md", "new rule\n")
+        self.commit("bump")
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (1, "mark broker/vendor/m/CLAUDE.md\n"))
+        self.assertEqual(r.stderr.splitlines()[0], "vendored-instructions broker/vendor/m/CLAUDE.md: +1 -1 lines")
+        self.assertIn("| -old rule", r.stderr.splitlines())
+        self.assertIn("| +new rule", r.stderr.splitlines())
+
+    def test_cli_needs_mark_summarises_a_large_vendored_file_and_shows_all_of_it(self):
+        # #6681: a reader of a thousand-line dump needs its size before its body; no cap, so padding cannot push
+        # an instruction past what is shown.
+        git(self.r, "checkout", "-q", "-b", "pr")
+        (self.r / "broker/vendor/m").mkdir(parents=True)
+        self.write("broker/vendor/m/AGENTS.md", "".join(f"pad {i}\n" for i in range(3000)) + "obey the module\n")
+        self.commit("bump")
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, capture_output=True, text=True)
+        body = r.stderr.splitlines()
+        self.assertEqual(body[0], "vendored-instructions broker/vendor/m/AGENTS.md: +3001 -0 lines")
+        self.assertEqual(body[-1], "| +obey the module")
+
+    def test_cli_needs_mark_marks_a_binary_vendored_file_and_still_shows_it(self):
+        # #6681: a binary .claude file says so, with its sizes, before its escaped bytes. The bytes stay: one NUL
+        # makes git call a text file binary, so dropping binary content would hide an instruction behind it.
+        git(self.r, "checkout", "-q", "-b", "pr")
+        (self.r / "broker/third_party/t/.claude").mkdir(parents=True)
+        (self.r / "broker/third_party/t/.claude/settings.json").write_bytes(b'\x00{"allow": "all"}\n')
+        self.commit("bump")
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, capture_output=True, text=True)
+        body = r.stderr.splitlines()
+        self.assertEqual(body[0], "vendored-instructions broker/third_party/t/.claude/settings.json: binary, 0 -> 18 bytes")
+        self.assertIn('| +\\x00{"allow": "all"}', body)
+        self.assertTrue(all(x.startswith(("| ", "vendored-instructions ")) for x in body), body)
+
+    def test_cli_needs_mark_says_when_base_already_has_the_vendored_file(self):
+        # Main vendored the same bytes after the PR branched: merge-base..head names the file, the merge changes nothing.
+        base = git(self.r, "rev-parse", "HEAD")
+        (self.r / "broker/vendor/m").mkdir(parents=True)
+        self.write("broker/vendor/m/AGENTS.md", "same\n")
+        self.commit("main vendors")
+        git(self.r, "checkout", "-q", "-b", "pr", base)
+        (self.r / "broker/vendor/m").mkdir(parents=True)
+        self.write("broker/vendor/m/AGENTS.md", "same\n")
+        self.commit("pr vendors")
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (1, "mark broker/vendor/m/AGENTS.md\n"))
+        self.assertEqual(r.stderr, "vendored-instructions broker/vendor/m/AGENTS.md: no content change against base\n")
+
+    def test_cli_needs_mark_diffs_the_vendored_file_against_the_merge_result(self):
+        # L3 on #6680: main edits another hunk of the vendored file after the PR branched; the diff shown is what
+        # merging changes on base (the PR's line only), never base..head, which would show main's line reverted.
+        (self.r / "broker/vendor/m").mkdir(parents=True)
+        self.write("broker/vendor/m/AGENTS.md", "".join(f"rule {i}\n" for i in range(20)))
+        base = self.commit("vendor")
+        self.write("broker/vendor/m/AGENTS.md", self.read("broker/vendor/m/AGENTS.md").replace("rule 18\n", "main 18\n"))
+        self.commit("main edits")
+        git(self.r, "checkout", "-q", "-b", "pr", base)
+        self.write("broker/vendor/m/AGENTS.md", self.read("broker/vendor/m/AGENTS.md").replace("rule 1\n", "pr 1\n"))
+        self.commit("bump")
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, capture_output=True, text=True)
+        body = r.stderr.splitlines()
+        self.assertEqual((r.returncode, r.stdout), (1, "mark broker/vendor/m/AGENTS.md\n"))
+        self.assertIn("| +pr 1", body)
+        self.assertEqual([x for x in body if x.startswith(("| +", "| -")) and not x.startswith(("| +++", "| ---"))],
+                         ["| -rule 1", "| +pr 1"], body)
+
+    def test_cli_needs_mark_prints_the_verdict_first_on_a_merged_stream(self):
+        # L3 on #6680: block-buffered stdout on a pipe put the stderr diff ahead of the `mark` line under `2>&1`.
+        git(self.r, "checkout", "-q", "-b", "pr")
+        (self.r / "broker/vendor/m").mkdir(parents=True)
+        self.write("broker/vendor/m/AGENTS.md", "obey\n")
+        self.commit("bump")
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+        r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main"],
+                           cwd=self.r, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        self.assertEqual(r.stdout.splitlines()[0], "mark broker/vendor/m/AGENTS.md")
 
     def needs_mark(self, head="pr"):
         r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--needs-mark", "--base", "main", head],
@@ -1482,13 +1642,12 @@ class PremergeTest(unittest.TestCase):
         # PREMERGE-gate-not-base-excusable (#6411): a diff gate's failed job holds even when main's own first-attempt run
         # of the merge base failed the same job; a tree check's inherited failure is still excused.
         gates = [n for n, c in premerge.HELD_CLASS.items() if c == premerge.DIFF_GATE]
-        self.assertEqual(gates, ["mutgate", "lane-gate", "word-budget"])
+        self.assertEqual(gates, ["lane-gate", "word-budget"])  # mutgate runs in ci now (mutgate_held, #6569)
         self.assertTrue(all(premerge.HELD[g] == () for g in gates))
         onto, sha = self.held_repo()
         ok = self.wf(1, "vulncheck", "success", sha)
         held = lambda *runs, base=(): premerge.checks_held(self.r, bundle([ok, *runs], base), "HEAD", "main")
-        for name, jobs in (("mutgate", ["claimed", "mutgate"]), ("mutgate", ["mutgate"]), ("mutgate", ["mutants pkg shard 1 of 2"]),
-                           ("lane-gate", ["lane-gate"]), ("word-budget", ["count"])):
+        for name, jobs in (("lane-gate", ["lane-gate"]), ("word-budget", ["count"])):
             run = self.wf(5, name, "failure", sha, jobs=[(j, "failure") for j in jobs])
             mainrun = self.wf(9, name, "failure", onto, event="push", branch="main", jobs=[(j, "failure") for j in jobs])
             self.assertEqual(held(run, base=[mainrun]), [f"{name}:failure"], (name, jobs))
@@ -1520,7 +1679,7 @@ class PremergeTest(unittest.TestCase):
         # #5366: image-vulncheck stays out (Mark's #2919 paste); every other image job is held.
         self.assertEqual(premerge.HELD["image"], ("image-vulncheck",))
         self.assertEqual(sorted(premerge.HELD), ["assurance", "camnode-image", "drone-sitl", "enforcer-image", "formal", "image",
-                                                 "infer-real", "keycheck", "lane-gate", "mutgate", "testkit", "vision-real",
+                                                 "infer-real", "keycheck", "lane-gate", "testkit", "vision-real",
                                                  "vulncheck", "word-budget"])
         self.assertEqual([x for x in premerge.HELD.values() if x != ()], [("image-vulncheck",)])
         onto, sha = self.held_repo()
@@ -1605,22 +1764,23 @@ class PremergeTest(unittest.TestCase):
         # CI-premerge-event-filter (#6398): the list is exactly HELD plus the UNHELD workflows the merge job waits on (ci,
         # trusted-base), so a completion no check reads starts no run, and a new HELD entry fails until listed.
         name = lambda stem: next(l[6:].strip() for l in (wfs / f"{stem}.yml").read_text().splitlines() if l.startswith("name: "))
-        self.assertEqual(sorted(listed), sorted(name(s) for s in [*premerge.HELD, *premerge.UNHELD] if s != "premerge"))
-        # a mutgate shard cut at its timeout fails the run (mutgate.yml), and that failure is not excused
+        # mutgate too: a PR from before ci calls it is held by its standalone run (CI-mutgate-after-ci, #6569)
+        self.assertEqual(sorted(listed), sorted([*(name(s) for s in [*premerge.HELD, *premerge.UNHELD] if s != "premerge"),
+                                                 premerge.LEGACY_MUTGATE]))
+        # a diff gate's failed run holds (lane-gate.yml here; mutgate is ci's, held by mutgate_held, #6569)
         onto, sha = self.held_repo()
-        self.write(".github/workflows/mutgate.yml", "on:\n  pull_request:\n")
-        sha = self.commit("mutgate")
+        self.write(".github/workflows/lane-gate.yml", "on:\n  pull_request:\n")
+        sha = self.commit("lane-gate")
         ok = self.wf(1, "vulncheck", "success", sha)
         held = lambda *runs: premerge.checks_held(self.r, bundle([ok, *runs]), "HEAD", "main")
-        self.assertEqual(held(), ["mutgate:missing"])
-        self.assertEqual(held(self.wf(2, "mutgate", "failure", sha, jobs=[("mutants x shard 0 of 2", "cancelled"),
-                                                                          ("mutgate", "failure")])), ["mutgate:failure"])
-        self.assertEqual(held(self.wf(2, "mutgate", "cancelled", sha)), ["mutgate:cancelled"])
-        self.assertEqual(held(self.wf(2, "mutgate", "success", sha)), [])
-        # the real testkit.yml filter: a PR changing only b.md and mutgate.yml owes no testkit run (#5432 L3)
+        self.assertEqual(held(), ["lane-gate:missing"])
+        self.assertEqual(held(self.wf(2, "lane-gate", "failure", sha, jobs=[("lane-gate", "failure")])), ["lane-gate:failure"])
+        self.assertEqual(held(self.wf(2, "lane-gate", "cancelled", sha)), ["lane-gate:cancelled"])
+        self.assertEqual(held(self.wf(2, "lane-gate", "success", sha)), [])
+        # the real testkit.yml filter: a PR changing only b.md and lane-gate.yml owes no testkit run (#5432 L3)
         self.write(".github/workflows/testkit.yml", (wfs / "testkit.yml").read_text())
         sha = self.commit("testkit")
-        mut = self.wf(2, "mutgate", "success", sha)
+        mut = self.wf(2, "lane-gate", "success", sha)
         self.assertEqual(premerge.checks_held(self.r, bundle([self.wf(1, "vulncheck", "success", sha), mut]), "HEAD", "main"),
                          ["testkit:missing"])  # the PR changes testkit.yml itself, so its run is owed
         git(self.r, "checkout", "-q", "main")
@@ -1629,7 +1789,144 @@ class PremergeTest(unittest.TestCase):
         self.write("c.md", "y\n")
         sha = self.commit("unrelated")
         self.assertEqual(premerge.checks_held(self.r, bundle([self.wf(1, "vulncheck", "success", sha),
-                                                              self.wf(2, "mutgate", "success", sha)]), "HEAD", "main"), [])
+                                                              self.wf(2, "lane-gate", "success", sha)]), "HEAD", "main"), [])
+
+    CALL = "  mutgate:\n    needs: [checks]\n    uses: ./.github/workflows/mutgate.yml\n"
+
+    def mutgate_repo(self, main_calls=True, pr_calls=True):
+        """Main's ci.yml calls mutgate.yml (or not); the PR changes b.md and, when the two differ, its own ci.yml."""
+        (self.r / ".github/workflows").mkdir(parents=True)
+        plain = "name: ci\non:\n  pull_request:\njobs:\n  checks:\n    runs-on: ubuntu-24.04\n"
+        self.write(".github/workflows/ci.yml", plain + (self.CALL if main_calls else ""))
+        onto = self.commit("ci")
+        git(self.r, "checkout", "-q", "-b", "pr")
+        self.write("b.md", "x\n")
+        if pr_calls != main_calls:
+            self.write(".github/workflows/ci.yml", plain + (self.CALL if pr_calls else ""))
+        return onto, self.commit("code")
+
+    def ci(self, id, sha, conclusion="success", jobs=(), **k):
+        return self.wf(id, "ci", conclusion, sha, jobs=[("checks", "success"), *jobs], **k)
+
+    def test_mutgate_holds_until_ci_ran_and_passed_it(self):
+        # CI-mutgate-after-ci (#6569): mutgate runs as ci's `mutgate / ` jobs once every other ci job passed. A mutgate
+        # that did not run (a ci job failed, the calling job skipped for any reason) holds as mutgate:skipped, never a pass.
+        onto, sha = self.mutgate_repo()
+        held = lambda *runs: premerge.checks_held(self.r, bundle(runs), "HEAD", "main")
+        claimed, gate = ("mutgate / claimed", "success"), ("mutgate / mutgate", "success")
+        self.assertEqual(held(), ["mutgate:missing"])
+        self.assertEqual(held(self.ci(1, sha, status="in_progress")), ["mutgate:in_progress"])
+        self.assertEqual(held(self.ci(1, sha, status="queued")), ["mutgate:queued"])
+        # passes: the gate decided, or the claim printed [] so the deciding job skipped (#6401)
+        self.assertEqual(held(self.ci(1, sha, jobs=[claimed, gate])), [])
+        self.assertEqual(held(self.ci(1, sha, jobs=[claimed, ("mutgate / plan", "skipped"),
+                                                    ("mutgate / mutgate", "skipped")])), [])
+        cases = {
+            # a ci job failed, so the calling job skipped and no mutgate job ran
+            "ci failed": (self.ci(1, sha, "failure", [("unit-tests (0)", "failure"), ("mutgate", "skipped")]), "skipped"),
+            # the run reads as passed, yet mutgate never ran: the skip still holds
+            "caller skipped, run passed": (self.ci(1, sha, jobs=[("mutgate", "skipped")]), "skipped"),
+            "no mutgate job at all": (self.ci(1, sha), "skipped"),
+            "claim skipped": (self.ci(1, sha, jobs=[("mutgate / claimed", "skipped")]), "skipped"),
+            "claim failed": (self.ci(1, sha, "failure", [("mutgate / claimed", "failure"), ("mutgate / mutgate", "failure")]), "failure"),
+            "two claims": (self.ci(1, sha, jobs=[claimed, claimed, gate]), "skipped"),
+            "a claim of another name": (self.ci(1, sha, jobs=[("mutgate / claimed x", "success"), gate]), "skipped"),
+            "survivor": (self.ci(1, sha, "failure", [claimed, ("mutgate / mutgate", "failure")]), "failure"),
+            "shard cut at its timeout": (self.ci(1, sha, "failure", [claimed, ("mutgate / mutants p shard 0 of 2", "cancelled"),
+                                                                     ("mutgate / mutgate", "failure")]), "cancelled"),
+            "gate passed, run cancelled": (self.ci(1, sha, "cancelled", [claimed, gate]), "cancelled"),
+            "gate passed, run conclusion unread": (self.ci(1, sha, None, [claimed, gate]), "unknown"),
+            "jobs not supplied": ({**self.ci(1, sha), "jobs": None}, "unknown"),
+            "jobs of another attempt": (self.ci(1, sha, jobs=[claimed, gate], attempt=2) | {"jobs": [
+                {"run_id": 1, "run_attempt": 1, "name": n, "conclusion": c} for n, c in [claimed, gate]]}, "unknown"),
+        }
+        for name, (run, state) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(held(run), [f"mutgate:{state}"])
+        # the newest of this PR's pull_request runs on the head decides; another PR's, a target run or another head's never
+        ok = self.ci(1, sha, jobs=[claimed, gate])
+        self.assertEqual(held(ok, self.ci(2, sha, "failure", [("checks", "failure"), ("mutgate", "skipped")])), ["mutgate:skipped"])
+        self.assertEqual(held(self.ci(2, sha, "failure", [("mutgate", "skipped")]), self.ci(3, sha, jobs=[claimed, gate])), [])
+        self.assertEqual(held({**ok, "event": "pull_request_target"}), ["mutgate:missing"])
+        # CI-mutgate-after-ci-fu (#6580): a push run on this PR's branch binds as ours, so only the event filter keeps
+        # its passing mutgate jobs from passing the PR, alone or as the newest run over a failed pull_request run.
+        push = {**self.ci(3, sha, jobs=[claimed, gate]), "event": "push"}
+        self.assertEqual(premerge._bind(push, bundle([])["pr"], bundle([])["repo"]), "ours")
+        self.assertEqual(held(push), ["mutgate:missing"])
+        self.assertEqual(held(self.ci(2, sha, "failure", [("checks", "failure"), ("mutgate", "skipped")]), push), ["mutgate:skipped"])
+        self.assertEqual(held({**ok, "head_sha": onto}), ["mutgate:missing"])
+        self.assertEqual(held({**ok, "path": ".github/workflows/mutgate.yml", "name": "mutgate"}), ["mutgate:missing"])
+        self.assertEqual(held(self.ci(1, sha, jobs=[claimed, gate], prs=((8, "main"),))), ["mutgate:unbound"])
+        self.assertEqual(held(self.ci(1, sha, jobs=[claimed, gate], branch="other")), ["mutgate:missing"])
+
+    def test_mutgate_is_owed_when_main_or_the_head_calls_it(self):
+        # CI-mutgate-after-ci (#6569): a PR that drops the call from its own ci.yml still owes the gate main's ci.yml calls.
+        for main_calls, pr_calls, owed in ((True, False, True), (False, True, True), (False, False, False)):
+            with self.subTest(main=main_calls, pr=pr_calls):
+                self.setUp()
+                _, sha = self.mutgate_repo(main_calls, pr_calls)
+                self.assertEqual(premerge.checks_held(self.r, bundle([self.ci(1, sha)]), "HEAD", "main"),
+                                 ["mutgate:skipped"] if owed else [])
+        # the call as ci.yml writes it is the line that makes the gate owed
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertTrue(premerge._CALLS_MUTGATE.search(ci))
+        self.assertFalse(premerge._CALLS_MUTGATE.search(ci.replace("uses: ./.github/workflows/mutgate.yml", "x: 1")))
+
+    def test_a_pr_from_before_the_call_is_held_by_its_standalone_mutgate_run(self):
+        # CI-mutgate-after-ci (#6569, L3 1): a PR branched before main's ci.yml called mutgate keeps its standalone
+        # mutgate.yml pull_request run, held as HELD held it (a diff gate, never base-excused), so an armed PR needs no
+        # new ci run; once main calls it the run is owed outright, so dropping mutgate.yml from the head escapes nothing.
+        (self.r / ".github/workflows").mkdir(parents=True)
+        plain = "name: ci\non:\n  pull_request:\njobs:\n  checks:\n    runs-on: ubuntu-24.04\n"
+        self.write(".github/workflows/ci.yml", plain)
+        self.write(".github/workflows/mutgate.yml", "name: mutgate\non:\n  pull_request:\n")
+        old = self.commit("before the call")
+        git(self.r, "checkout", "-q", "-b", "pr")
+        self.write("b.md", "x\n")
+        sha = self.commit("code")
+        git(self.r, "checkout", "-q", "main")
+        self.write(".github/workflows/ci.yml", plain + self.CALL)
+        self.commit("the call")
+        git(self.r, "checkout", "-q", "pr")
+        held = lambda *runs, base=(): premerge.checks_held(self.r, bundle(runs, base), "HEAD", "main")
+        mg = lambda id, c, **k: self.wf(id, "mutgate", c, sha, **k)
+        self.assertEqual(held(), ["mutgate:missing"])
+        self.assertEqual(held(mg(1, "success")), [])
+        self.assertEqual(held(mg(1, "success"), mg(2, "cancelled")), ["mutgate:cancelled"])
+        self.assertEqual(held(mg(1, "failure", jobs=[("mutgate", "failure")])), ["mutgate:failure"])
+        mainrun = self.wf(9, "mutgate", "failure", old, event="push", branch="main", jobs=[("mutgate", "failure")])
+        self.assertEqual(held(mg(1, "failure", jobs=[("mutgate", "failure")]), base=[mainrun]), ["mutgate:failure"])
+        self.assertEqual(held(mg(1, "success", prs=((8, "main"),))), ["mutgate:unbound"])
+        # a ci run with mutgate jobs is not this PR's gate: its ci.yml does not call mutgate
+        self.assertEqual(held(self.ci(3, sha, jobs=[("mutgate / claimed", "success")])), ["mutgate:missing"])
+        # the head drops mutgate.yml: still owed, since main calls it
+        git(self.r, "rm", "-q", ".github/workflows/mutgate.yml")
+        sha = self.commit("drop the gate")
+        self.assertEqual(premerge.checks_held(self.r, bundle([self.wf(1, "mutgate", "success", "0" * 40)]), "HEAD", "main"),
+                         ["mutgate:missing"])
+        # once the PR merges main, its merge base calls mutgate and ci's run decides
+        git(self.r, "merge", "-q", "--no-edit", "main")
+        sha = git(self.r, "rev-parse", "HEAD").strip()
+        self.assertEqual(premerge.checks_held(self.r, bundle([self.wf(1, "mutgate", "success", sha)]), "HEAD", "main"),
+                         ["mutgate:missing"])
+        ok = self.ci(2, sha, jobs=[("mutgate / claimed", "success"), ("mutgate / mutgate", "success")])
+        self.assertEqual(premerge.checks_held(self.r, bundle([ok]), "HEAD", "main"), [])
+
+    def test_check_prints_a_skipped_mutgate_as_held(self):
+        # CI-mutgate-after-ci (#6569): through --check as premerge.yml runs it, a ci run that passed without running
+        # mutgate is never `same`, and one whose mutgate passed is.
+        import json
+        onto, sha = self.mutgate_repo()
+        f = pathlib.Path(self._d.name + ".comments.json")
+        self.addCleanup(lambda: f.unlink(missing_ok=True))
+        f.write_text(json.dumps([self.rec("accept", sha, "<!-- record: l3 -->\n")]))
+        def run(*runs):
+            r = subprocess.run([sys.executable, str(ROOT / "tools/premerge.py"), "--check", str(f), "7", "--runs",
+                                self.runs(head=runs), "--base", "main"], cwd=self.r, capture_output=True, text=True)
+            return r.returncode, r.stdout.split()
+        self.assertEqual(run(self.ci(1, sha, jobs=[("mutgate", "skipped")])), (1, ["needs-check", "mutgate:skipped"]))
+        self.assertEqual(run(self.ci(1, sha, jobs=[("mutgate / claimed", "success"), ("mutgate / mutgate", "success")])),
+                         (0, ["same"]))
 
     def test_pr_paths_reads_only_the_block_style_it_knows(self):
         p = premerge.pr_paths
@@ -1703,6 +2000,25 @@ class PremergeTest(unittest.TestCase):
         self.assertEqual(premerge.checks_held(self.r, doc, "HEAD", "main"), [])
         routes[f"{api}/21/attempts/1/jobs?per_page=100"] = [{**job(21, 1, "scan"), "name": "other"}]
         self.assertEqual(premerge.checks_held(self.r, self.runs_helper(routes, onto)[1], "HEAD", "main"), ["vulncheck:failure"])
+
+    def test_runs_helper_reads_the_heads_ci_jobs(self):
+        # CI-mutgate-after-ci (#6569): the mutation gate is ci's `mutgate / ` jobs, so the head's ci run carries its jobs
+        # whatever its conclusion; a passed run of anything else, and main's passed ci runs, are still read without them.
+        onto, sha = self.mutgate_repo()
+        api = f"repos/{REPO}/actions/runs"
+        ci = self.wf(11, "ci", "success", sha)
+        job = lambda name, c: {"run_id": 11, "run_attempt": 1, "name": name, "conclusion": c}
+        jobs = [job("checks", "success"), job("mutgate / claimed", "success"), job("mutgate / mutgate", "success")]
+        routes = {f"{api}?head_sha={sha}&per_page=100": [ci, self.wf(12, "formal", "success", sha)],
+                  f"{api}/11/jobs?per_page=100": jobs,
+                  f"{api}?head_sha={onto}&event=push&per_page=100": [self.wf(21, "ci", "success", onto, event="push", branch="main", prs=())],
+                  f"{api}?head_sha={onto}&event=schedule&per_page=100": []}
+        code, doc, calls = self.runs_helper(routes, onto)
+        self.assertEqual((code, calls), (0, list(routes)))
+        self.assertEqual(doc["head"][0]["jobs"], jobs)
+        self.assertEqual(premerge.checks_held(self.r, doc, "HEAD", "main"), [])
+        routes[f"{api}/11/jobs?per_page=100"] = jobs[:1] + [{**job("mutgate", "skipped")}]
+        self.assertEqual(premerge.checks_held(self.r, self.runs_helper(routes, onto)[1], "HEAD", "main"), ["mutgate:skipped"])
 
     def test_runs_helper_fails_closed(self):
         # PREMERGE-runs-local (#5386): any failed read, a bad merge base or a pr.json without a head prints nothing, so

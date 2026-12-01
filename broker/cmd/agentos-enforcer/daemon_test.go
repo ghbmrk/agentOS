@@ -95,7 +95,7 @@ func TestDepsRequired(t *testing.T) {
 	for name, f := range map[string]func(*deps){
 		"Elapsed": func(d *deps) { d.Elapsed = nil },
 		"Fire":    func(d *deps) { d.Fire = nil },
-		"Network": func(d *deps) { d.Network = nil },
+		"AP":      func(d *deps) { d.AP = nil },
 		"Light":   func(d *deps) { d.Light = nil },
 		"Radio":   func(d *deps) { d.Radio = nil },
 		"Logf":    func(d *deps) { d.Logf = nil },
@@ -616,7 +616,8 @@ func isAlertKind(e ast.Expr, names ...string) bool {
 // was refused, then a restart, finds the box open, but its trip stays open
 // and the light red: the start-up close covers only the alerts the last
 // saved lift recorded (Covers), so it cannot tell the owner all is clear
-// when they never lifted anything. Checked with no lift before and after
+// when they never lifted anything; start-up then cuts the box again
+// (#6015, TestUncoveredTripCutsAgainAtRestart). Checked with no lift before and after
 // a lift. Catches a start-up close that resolves every open trip.
 func TestUnsavedTripStaysRedAfterRestart(t *testing.T) {
 	x, _ := enrolled(t, true)

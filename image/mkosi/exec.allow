@@ -18,13 +18,16 @@
 etc/modules-load.d/modules.conf	sha256:c0d37c5c430cb5c978a4ea00e42ddc4551b04f76352d149d6be5d5b65346df65
 usr/lib/environment.d/99-environment.conf	mask
 usr/lib/modprobe.d/agentos-no-bluetooth.conf	sha256:31cfea974ef954d2f75240cd117f0003f5c7b74bb5df2d520020d3c613a0b69c
+usr/lib/modprobe.d/agentos-no-helpers.conf	sha256:0aaa0afd9b1da48c4679924a2e6786c1ea63a329c13f7d4d3eb7cd1e03c87121
 usr/lib/modprobe.d/aliases.conf	sha256:0ffc97a5b69113438c1b7e162ef6871e197e24973f359bfbeef448b089bd67e5
 usr/lib/modprobe.d/fbdev-blacklist.conf	sha256:e99b6166cf309aa1cbbd296d9fbf93af567148c7316c8d5d7a057cf3e85113ea
 usr/lib/modprobe.d/systemd.conf	sha256:e5a3958cbd3684b63f3cada6604469cc56f727b106d5524daf5aefa6935a48ce
 usr/lib/sysctl.d/10-coredump-debian.conf	sha256:3d5c444546b233789f329861de2561afa8cd58340ef70aa81ca0ccbbd5a55068
 usr/lib/sysctl.d/50-pid-max.conf	sha256:a8917a1218bf2809643c2f3931f794ac6d4edfd6da28b250526f9bf11f34f1fd
+usr/lib/sysctl.d/99-agentos-bpf.conf	sha256:9bfe5e463cf9fe879f67d14754972c64d16fb445aad3ec802ad798f0b9d6aad8
 usr/lib/sysctl.d/99-agentos-kexec.conf	sha256:fee0eb67d5c2c9700aea0986fc052e4502c37cae7cd7f45c174497ad2fd667b3
 usr/lib/sysctl.d/99-agentos-nodump.conf	sha256:c10f9a86da9cb018ff13d753e95fc5220fba8450ec9f3e6b2bde0112f766e7fc
+usr/lib/sysctl.d/99-agentos-umh.conf	sha256:242cc843778f56be36895c6938573a99653fc56f641f6230be4935adb73bb6fb
 usr/lib/systemd/system-generators/systemd-bless-boot-generator	sha256:7fa0690753b215a64306e0f45bd78823e500c345005e0564d272bcffeb9a89b5
 usr/lib/systemd/system-generators/systemd-debug-generator	sha256:0ed5110c491db1663a505b27658464d18516be2436310ab3e7074872a6b78d57
 usr/lib/systemd/system-generators/systemd-fstab-generator	sha256:48b1e471ae09e84b1077275bf3e3620c28b7aa915837bf333cef20147ef370ea
@@ -125,3 +128,4 @@ usr/share/dbus-1/system.conf	sha256:c0a02340950ce376ccee26d58df2c77466c534dcd368
 etc/pam.conf	sha256:8aa7f3472ec88a24a572d6ffd9748ce3da223fba3b2545098eaaae768b6408c4
 usr/lib/systemd/system/dbus.service	sha256:dd0c15ee9b45ee75295d0d44e81052dbd20302db600ae80ebd6ede076eefad0f
 usr/lib/systemd/system/dbus.socket	sha256:e05359bbdc083b8db2b49542b26429166b5e13367a63668a4e8ff8a1b496f7ae
+usr/lib/systemd/system/service.d/99-agentos-bpf.conf	sha256:4558e213ec1a9611aab39a98c209dcf1e2fbe2d930d79d34b1e97a9788692b8b

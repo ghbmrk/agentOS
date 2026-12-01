@@ -1,6 +1,6 @@
 package main
 
-// REQ: LOG-4, CH-3, CH-26
+// REQ: LOG-4, CH-3, CH-26, OWN-6
 
 import (
 	"context"
@@ -70,7 +70,7 @@ func TestTheForgetTapErasesTheListShown(t *testing.T) {
 	r := newForgetPageRig(t)
 	f := r.find("sess-a", "alice smith")
 	want, _ := newForgetFlow(r.k, r.b.rw).find(context.Background(), "alice smith")
-	if f.Text != want.Text() || !strings.HasPrefix(f.Text, "Found 3 items named alice smith (message 3).") {
+	if f.Text != want.Text() || !strings.HasPrefix(f.Text, "Found 3 items named alice smith (3 messages).") {
 		t.Fatalf("readback %q, b's %q", f.Text, want.Text())
 	}
 	c := key.Challenge(forgetMsg("sess-a", f.Handle, []string{"s1"}))
@@ -94,7 +94,7 @@ func TestTheForgetTapErasesTheListShown(t *testing.T) {
 	// The owner is texted of the page erase by count and kind, its time
 	// and the passkey that tapped, never by the name. A hardware key
 	// cannot be cut off on the page, so STOP is the step.
-	note := "I forgot 3 items (message 3) on my Wi-Fi page at 14:05 after a tap by passkey " + noticePrint(r.pk.anchors[1].public(t)) + ". Not you? Text STOP."
+	note := "I forgot 3 items (3 messages) on my Wi-Fi page at 14:05 after a tap by passkey " + noticePrint(r.pk.anchors[1].public(t)) + ". Not you? Text STOP."
 	if !slices.Equal(r.told, []string{note}) || strings.Contains(strings.ToLower(note), "alice") || owner.CodeShaped(note) || owner.SecretShaped(note) {
 		t.Fatalf("told %q", r.told)
 	}
@@ -159,6 +159,8 @@ func TestATapOverAnythingElseErasesNothing(t *testing.T) {
 	if _, err := r.tap("sess-a", bob, bob.Challenge, r.pk.anchors[0]); err != nil || !slices.Equal(r.k.erases, []string{"s2"}) {
 		t.Fatalf("Bob's own tap: %v, erased %v", err, r.k.erases)
 	}
+	// Unreadable owner keys are an error, never an empty key set (zforgetmut_test.go).
+	ownerKeysFailOnUnreadableKeys(t)
 }
 
 // A tap replayed after its confirm, or made after the find expired,
@@ -187,6 +189,9 @@ func TestAReplayedOrLateTapErasesNothing(t *testing.T) {
 	if !slices.Equal(r.k.erases, []string{"s2"}) {
 		t.Fatalf("erased %v", r.k.erases)
 	}
+	// A find expiring before its challenge or after the tap (zforgetmut_test.go).
+	aFindExpiredBeforeItsChallengeOffersNoTap(t)
+	aFindExpiredAfterTheTapIsStale(t)
 }
 
 // namedFails is a kernel whose look-up answers err.
@@ -254,7 +259,7 @@ func TestAPartialPageEraseIsNotTextedAsWhole(t *testing.T) {
 		t.Fatalf("partial: %q %v %v, erased %v", text, err, r.done.Kept, r.k.erases)
 	}
 	// It counts only what went: s3's one item, not s4's two.
-	if len(r.told) != 1 || !strings.HasPrefix(r.told[0], "I forgot 1 item (message 1) on my Wi-Fi page at 14:05 ") ||
+	if len(r.told) != 1 || !strings.HasPrefix(r.told[0], "I forgot 1 item (1 message) on my Wi-Fi page at 14:05 ") ||
 		!strings.Contains(r.told[0], ". Some others found with them are still kept. Not you?") {
 		t.Fatalf("told %q", r.told)
 	}
@@ -278,14 +283,14 @@ func TestTheForgetNoticeCountsOnlyThisErase(t *testing.T) {
 	r.k.add("s4", "Carol", 1, nil)
 	r.k.items["s4"] = append(r.k.items["s4"], kernelsock.Item{Store: "photos", Class: "photo"}, kernelsock.Item{Store: "photos", Class: "photo"})
 	f := r.find("sess-a", "Carol")
-	if !strings.HasPrefix(f.Text, "Found 5 items named Carol (message 3, photo 2).") {
+	if !strings.HasPrefix(f.Text, "Found 5 items named Carol (3 messages, 2 photos).") {
 		t.Fatalf("readback %q", f.Text)
 	}
 	r.k.erased["s3"] = true // erased meanwhile
 	if _, err := r.tap("sess-a", f, f.Challenge, r.pk.anchors[0]); err != nil || r.done.Kept {
 		t.Fatalf("%v kept %v", err, r.done.Kept)
 	}
-	if len(r.told) != 1 || !strings.HasPrefix(r.told[0], "I forgot 3 items (message 1, photo 2) on my Wi-Fi page") || strings.Contains(r.told[0], "still kept") {
+	if len(r.told) != 1 || !strings.HasPrefix(r.told[0], "I forgot 3 items (1 message, 2 photos) on my Wi-Fi page") || strings.Contains(r.told[0], "still kept") {
 		t.Fatalf("told %q", r.told)
 	}
 	r.told = nil
@@ -295,6 +300,21 @@ func TestTheForgetNoticeCountsOnlyThisErase(t *testing.T) {
 	if text, err := r.tap("sess-a", f, f.Challenge, r.pk.anchors[0]); err != nil || len(r.told) != 0 || r.done.Kept {
 		t.Fatalf("all erased meanwhile: %q %v, told %q", text, err, r.told)
 	}
+	// A face reads as a face, as in the kernel's ask, not by its class
+	// name, and a class with no word as an other item, in the readback
+	// before the tap (#6371) as in the notice after it (#5378).
+	r.told = nil
+	r.k.add("s7", "Fay", 1, nil)
+	r.k.items["s7"] = append(r.k.items["s7"], kernelsock.Item{Store: "vision", Class: "vision-wrap-key"}, kernelsock.Item{Store: "misc", Class: "zz-unnamed"})
+	f = r.find("sess-a", "Fay")
+	if f.Text != "Found 3 items named Fay (1 face, 1 message, 1 other item). Confirm to forget them." {
+		t.Fatalf("readback %q", f.Text)
+	}
+	if _, err := r.tap("sess-a", f, f.Challenge, r.pk.anchors[0]); err != nil || len(r.told) != 1 ||
+		!strings.HasPrefix(r.told[0], "I forgot 3 items (1 face, 1 message, 1 other item) on my Wi-Fi page") {
+		t.Fatalf("told %q", r.told)
+	}
+	r.told = nil
 	// A subject with nothing kept under its name is told without a count.
 	r.k.add("s6", "Eve", 0, nil)
 	f = r.find("sess-a", "Eve")
@@ -311,7 +331,7 @@ func TestForgetFindsBothApostrophes(t *testing.T) {
 	r.k.add("s3", "O'Brien", 1, nil)
 	r.k.add("s4", "O\u2019Brien", 2, nil)
 	for _, n := range []string{"O'Brien", "O\u2019Brien"} {
-		if f := r.find("sess-a", n); !strings.HasPrefix(f.Text, "Found 3 items named "+n+" (message 3).") {
+		if f := r.find("sess-a", n); !strings.HasPrefix(f.Text, "Found 3 items named "+n+" (3 messages).") {
 			t.Fatalf("%s: %q", n, f.Text)
 		}
 	}

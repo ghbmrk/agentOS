@@ -12,18 +12,21 @@ on:
 permissions:
   contents: read
 # CI-cancel-superseded (#5345, #5348): a PR's first-attempt run cancels that PR's older first
-# attempts, so a superseded head never holds the queue. A rerun (attempt 2 or later) and every push,
-# merge-queue, schedule or dispatch run is a group of its own (run id), so it never cancels or
-# replaces the current head's run.
+# attempts, so a superseded head never holds the queue. A first-attempt push to main cancels main's
+# older one (CI-main-supersede, #6394), so main's tip always finishes. A rerun (attempt 2 or later) and
+# every other run is a group of its own (run id), so it never cancels or replaces the current head's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 }}
+  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'head' || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ (startsWith(github.event_name, 'pull_request') || github.event_name == 'push' && github.ref == 'refs/heads/main') && github.run_attempt == 1 }}
 # Builds never download a Go toolchain: setup-go installs the one go.mod's
 # toolchain line names (setup-go's go-version-file reads only the go line),
 # each job checks it, and an offline build fails rather than fetch one.
 env:
   GOTOOLCHAIN: local
   GOWORK: "off"
+  # Every apt-get call passes $APT_OPTS, so a stalled mirror fails in minutes, not at the job
+  # timeout (CI-apt-timeout, #6581; tests/test_workflows.py checks each call).
+  APT_OPTS: "-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
 # Both harnesses are stdlib-only, so they use the runner's system python3: no
 # setup action to pin or trust.
 # Every job has a 30-minute timeout: a whole run takes about 4 minutes, and a
@@ -65,7 +68,7 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          command -v newuidmap && command -v newgidmap || { sudo apt-get update -q && sudo apt-get install -yq uidmap; }
+          command -v newuidmap && command -v newgidmap || { sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -yq uidmap; }
           grep -qE "^($(id -un)|$(id -u)):" /etc/subuid || sudo usermod --add-subuids 100000-165535 "$(id -un)"
           grep -qE "^($(id -un)|$(id -u)):" /etc/subgid || sudo usermod --add-subgids 100000-165535 "$(id -un)"
       - name: Canary scan (A5), fresh canaries every round
@@ -110,12 +113,12 @@ jobs:
           fi
           # io_uring socket operations are invisible to strace; disable them outright.
           sudo sysctl -w kernel.io_uring_disabled=2
-          command -v strace || { sudo apt-get update -q && sudo apt-get install -yq strace; }
+          command -v strace || { sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -yq strace; }
           # The scenario runs as uid 1000 of the sandbox's user namespace, mapped to the
           # runner's first subordinate id (DEP-3): newuidmap/newgidmap and a range are needed.
           echo "probe: newuidmap=$(command -v newuidmap || echo none) newgidmap=$(command -v newgidmap || echo none)"
           echo "probe: subuid=$(grep -E "^($(id -un)|$(id -u)):" /etc/subuid || echo none) subgid=$(grep -E "^($(id -un)|$(id -u)):" /etc/subgid || echo none)"
-          command -v newuidmap && command -v newgidmap || { sudo apt-get update -q && sudo apt-get install -yq uidmap; }
+          command -v newuidmap && command -v newgidmap || { sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -yq uidmap; }
           grep -qE "^($(id -un)|$(id -u)):" /etc/subuid || sudo usermod --add-subuids 100000-165535 "$(id -un)"
           grep -qE "^($(id -un)|$(id -u)):" /etc/subgid || sudo usermod --add-subgids 100000-165535 "$(id -un)"
       - name: Static endpoint scan (DEP-2)

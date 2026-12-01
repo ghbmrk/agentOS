@@ -84,12 +84,27 @@ NODUMP_SRC = {"usr/lib/systemd/system/agentos-localui.service":
 # The image's kexec sysctl (#6345), which the tree check refuses a tree without: copied into every tree
 # nodump() makes.
 KEXEC_SYSCTL = "usr/lib/sysctl.d/99-agentos-kexec.conf"
+# The image's bpf sysctl (#6826) and every service's bpf filter (#6836), which the tree check also refuses a
+# tree without.
+BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
+BPF_DROPIN = "usr/lib/systemd/system/service.d/99-agentos-bpf.conf"
+# The image's usermode-helper sysctl (#6897), which the tree check also refuses a tree without, and the
+# merged-/usr /sbin link it requires.
+UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
+
+
+def sbin_link(root):
+    p = pathlib.Path(root) / "sbin"
+    if not p.is_symlink():
+        p.symlink_to("usr/sbin")
 
 
 def nodump(root):
     for rel in NODUMP:
         write(root, rel, NODUMP_SRC.get(rel, MK / "mkosi.extra" / rel).read_text())
-    write(root, KEXEC_SYSCTL, (MK / "mkosi.extra" / KEXEC_SYSCTL).read_text())
+    for rel in (KEXEC_SYSCTL, BPF_SYSCTL, BPF_DROPIN, UMH_SYSCTL):
+        write(root, rel, (MK / "mkosi.extra" / rel).read_text())
+    sbin_link(root)
     noexec(root)
 
 
@@ -138,6 +153,7 @@ MAIN_SIDE_FILES = ("usr/lib/systemd/system/agentos-.service.d/50-main-side.conf"
 
 
 BT_BLOCK = "usr/lib/modprobe.d/agentos-no-bluetooth.conf"
+HELPER_BLOCK = "usr/lib/modprobe.d/agentos-no-helpers.conf"
 
 
 def without_exec_allow(test):
@@ -149,8 +165,10 @@ def without_exec_allow(test):
 
 
 def bt_block(root):
-    # The image's Bluetooth block (#1415); the tree check refuses a tree without it.
-    write(root, BT_BLOCK, (MK / "mkosi.extra" / BT_BLOCK).read_text())
+    # The image's Bluetooth block (#1415) and usermode-helper module block (#6897); the tree check refuses a
+    # tree without them.
+    for rel in (BT_BLOCK, HELPER_BLOCK):
+        write(root, rel, (MK / "mkosi.extra" / rel).read_text())
 
 
 UPLINK_REL = "usr/lib/systemd/network/20-agentos-uplink.network"
@@ -698,7 +716,7 @@ class TreeCheckTest(unittest.TestCase):
                      b"install snd_x sh -c 'modprobe btusb'"):
             with self.subTest(line):
                 write_b(self.root, b"usr/lib/modprobe.d/zz-x.conf", line + b"\n")
-                self.assertIn("could load Bluetooth", " ".join(check.violations(self.root)))
+                self.assertIn("could load a blocked module", " ".join(check.violations(self.root)))
         for line in (b"install snd_x /sbin/modprobe --ignore-remove snd_x", b"install snd_x /bin/true",
                      b"install snd_x modprobe -q snd_y --first-time", b"blacklist btusb",
                      b"install snd_x modprobe --ignore- snd_y"):
@@ -3095,7 +3113,7 @@ class NoDumpTest(unittest.TestCase):
             def run(*a, **k):
                 return None
 
-        entry = ENTRY % H
+        entry = (ENTRY % H).replace("rw quiet", "rw quiet " + finish.CGROUP_NO_V1)  # #6897
         with tempfile.TemporaryDirectory() as d, \
                 unittest.mock.patch.multiple(finish, subprocess=Proc, esp_offset=lambda img: 0,
                                              counted_entry=lambda src, v: ("a+3.conf", entry),
@@ -3217,7 +3235,7 @@ class ConfFilesTest(unittest.TestCase):
         self.assertIn("forwarding must stay 0", self.v())
         link(self.root, "etc/sysctl.d/99-sysctl.conf", "../sysctl.conf")
         self.assertEqual([f.rel for f in check.sysctl_files(self.root)][-2:],
-                         ["usr/lib/sysctl.d/99-agentos-nodump.conf", "etc/sysctl.d/99-sysctl.conf"])
+                         ["usr/lib/sysctl.d/99-agentos-umh.conf", "etc/sysctl.d/99-sysctl.conf"])
         self.assertIn("etc/sysctl.d/99-sysctl.conf: unreadable (etc/sysctl.d/99-sysctl.conf is a link to ../sysctl.conf;",
                       self.v())
 
@@ -3986,7 +4004,7 @@ class ConfFilesTest(unittest.TestCase):
         # P5: kmod's conf_files_list reads a non-directory in its list as a file of its own (named
         # modprobe.d, so it sorts after the block; a pattern the check cannot model is still refused).
         write(self.root, "etc/modprobe.d", "install b[t]usb /sbin/modprobe --ignore-install btusb\n")
-        self.assertIn("etc/modprobe.d: install b[t]usb: a pattern with [", self.v())
+        self.assertIn("etc/modprobe.d: install b[t]usb: a pattern outside [A-Za-z0-9_*?-]", self.v())
 
     def test_config_directory_linked_into_run_is_refused(self):
         # P6: the box mounts a tmpfs over /run, so the directory the tree check reads is not the box's.
@@ -6024,7 +6042,8 @@ class ExecAllowTest(unittest.TestCase):
         self.assertEqual(allowed, {("etc/udev/rules.d/99-x.rules", self.entry(self.HARM)),
                                    ("usr/lib/systemd/system-generators/y", "mask")} | {
                                    (rel, self.entry((MK / "mkosi.extra" / rel).read_text()))
-                                   for rel in (self.TPM, BT_BLOCK, "usr/lib/sysctl.d/99-agentos-nodump.conf", KEXEC_SYSCTL)})
+                                   for rel in (self.TPM, BT_BLOCK, "usr/lib/sysctl.d/99-agentos-nodump.conf", KEXEC_SYSCTL,
+                                               BPF_SYSCTL, UMH_SYSCTL, HELPER_BLOCK)})
         self.assertEqual(self.v(allowed), [])
         self.assertNotEqual(self.v(allowed - {("usr/lib/systemd/system-generators/y", "mask")}), [])
 
@@ -6145,27 +6164,31 @@ class DiffOracleTest(unittest.TestCase):
     reference tool: systemd-tmpfiles is replaced."""
     # REQ: DEV-2, CH-9
 
-    def test_oracles_fail_when_their_subject_is_broken(self):
-        here = sys.modules[__name__]
+    # CI-image-oracle-floor (#6807): one test per oracle, so `unit_tests.py --split` can run them on
+    # different workers, and each runs only test_passed_lines_change_nothing_guarded, the test both
+    # TmpfilesDiffTest assertions sit in. Running the whole class ran that test twice more inside
+    # not_run_misses per fake (354-555 s on CI as one test).
+    def guarded_run_fails(self, fake, needle):
+        result = unittest.TestResult()
+        with unittest.mock.patch.object(sys.modules[__name__], "image_tool", lambda case, tool: [tool]), \
+                unittest.mock.patch.object(subprocess, "run", fake):
+            TmpfilesDiffTest("test_passed_lines_change_nothing_guarded").run(result)
+        self.assertFalse(result.wasSuccessful())
+        self.assertIn(needle, str(result.failures))
 
+    def test_writes_oracle_fails_when_tmpfiles_writes_nothing(self):
         def nothing(args, **kw):
             return subprocess.CompletedProcess(args, 0, b"", b"")
+        self.guarded_run_fails(nothing, "the oracle is vacuous")
 
+    def test_passed_line_oracle_fails_when_every_line_writes_proc_sys(self):
         def proc_sys(args, **kw):
             root = next(a[len("--root="):] for a in args if a.startswith("--root="))
             pathlib.Path(root, "proc/sys/net/ipv4/ip_forward").write_text("1\n")
             return subprocess.CompletedProcess(args, 0, b"", b"")
+        self.guarded_run_fails(proc_sys, "unexpectedly found")
 
-        for name, fake, needle in (("writes nothing", nothing, "the oracle is vacuous"),
-                                   ("writes /proc/sys for every line", proc_sys, "unexpectedly found")):
-            with self.subTest(name):
-                result = unittest.TestResult()
-                with unittest.mock.patch.object(here, "image_tool", lambda case, tool: [tool]), \
-                        unittest.mock.patch.object(subprocess, "run", fake):
-                    unittest.TestLoader().loadTestsFromTestCase(TmpfilesDiffTest).run(result)
-                self.assertFalse(result.wasSuccessful())
-                self.assertIn(needle, str(result.failures))
-
+    def test_must_run_oracle_fails_on_a_skip(self):
         class Skips(MustRun, unittest.TestCase):
             def test_skips(self):
                 self.skipTest("a differential test that did not run")
@@ -6175,12 +6198,13 @@ class DiffOracleTest(unittest.TestCase):
             unittest.TestLoader().loadTestsFromTestCase(Skips).run(result)
         self.assertFalse(result.wasSuccessful())
 
-    def test_allowlist_coverage_fails_on_a_harmful_group(self):
+    def allowlist_coverage_failures(self, harmful):
         # #1543 P/UX P4-1: the tests that run every group of tmpfiles.allow (TmpfilesDiffTest's
         # cases and TmpfilesAllowTest's guard loop) must reach every group: with one harmful group
         # added to the list, sorted last, both must fail on it. systemd-tmpfiles is replaced by a
         # stand-in that writes /proc/sys for exactly TmpfilesDiffTest.WRITES, so that the same run
-        # passes without the harmful group.
+        # passes without the harmful group. CI-image-oracle-floor (#6807): the two runs are two
+        # tests, so the unit-test split can run them apart.
         here = sys.modules[__name__]
         harm_rel, harm = "usr/lib/tmpfiles.d/zz-harm.conf", "f /etc/sysctl.d/zz-harm.conf - - - - net.ipv4.ip_forward=1"
         groups = dict(allow_groups(), **{harm_rel: [harm]})
@@ -6194,22 +6218,25 @@ class DiffOracleTest(unittest.TestCase):
                 pathlib.Path(root, "proc/sys/net/ipv4/ip_forward").write_text("1\n")
             return subprocess.CompletedProcess(args, 0, b"", b"")
 
-        tests = ("test_passed_lines_change_nothing_guarded", "test_every_entry_passes_the_guard_under_its_own_file")
-        for harmful in (False, True):
-            with self.subTest(harmful=harmful), contextlib.ExitStack() as stack:
-                stack.enter_context(unittest.mock.patch.object(here, "image_tool", lambda case, tool: [tool]))
-                stack.enter_context(unittest.mock.patch.object(subprocess, "run", writes))
-                if harmful:
-                    stack.enter_context(unittest.mock.patch.object(here, "allow_groups", lambda: groups))
-                    stack.enter_context(unittest.mock.patch.object(check, "tmpfiles_allowed", lambda path=None: allowed))
-                result = unittest.TestResult()
-                unittest.TestSuite([TmpfilesDiffTest(tests[0]), TmpfilesAllowTest(tests[1])]).run(result)
-                failed = [str(t) + tb for t, tb in result.failures + result.errors]
-                if not harmful:
-                    self.assertEqual(failed, [])
-                    continue
-                for name in tests:
-                    self.assertTrue(any(name in f and "zz-harm" in f for f in failed), (name, failed))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(unittest.mock.patch.object(here, "image_tool", lambda case, tool: [tool]))
+            stack.enter_context(unittest.mock.patch.object(subprocess, "run", writes))
+            if harmful:
+                stack.enter_context(unittest.mock.patch.object(here, "allow_groups", lambda: groups))
+                stack.enter_context(unittest.mock.patch.object(check, "tmpfiles_allowed", lambda path=None: allowed))
+            result = unittest.TestResult()
+            unittest.TestSuite([TmpfilesDiffTest(self.COVERAGE[0]), TmpfilesAllowTest(self.COVERAGE[1])]).run(result)
+        return [str(t) + tb for t, tb in result.failures + result.errors]
+
+    COVERAGE = ("test_passed_lines_change_nothing_guarded", "test_every_entry_passes_the_guard_under_its_own_file")
+
+    def test_allowlist_coverage_passes_without_the_harmful_group(self):
+        self.assertEqual(self.allowlist_coverage_failures(False), [])
+
+    def test_allowlist_coverage_fails_on_a_harmful_group(self):
+        failed = self.allowlist_coverage_failures(True)
+        for name in self.COVERAGE:
+            self.assertTrue(any(name in f and "zz-harm" in f for f in failed), (name, failed))
 
 
 # #1543 Security delta 4 B1: names of file-reading and stat calls, on any object (pathlib, os,
@@ -8443,6 +8470,10 @@ class MkosiRunBoundTest(unittest.TestCase):
         r, calls, _ = self.local_build("stage", "st2", snapshot=self.SECURITY, d=d)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("this host built (/var/lib/agentos-build-host), so it cannot stage", r.stderr)
+        # #6568 (UX item 2 on #6440): the refusal says the host now holds this half's mark too, and where the
+        # route back is.
+        self.assertIn("This host is now marked as staged too (/var/lib/agentos-stage-host); image/README.md says "
+                      "when that mark may be removed", r.stderr)
         self.assertEqual(self.runs(calls), [])
         self.assertFalse((d / "st2").exists())
         # Each half writes its own mark before it reads the other's, so two run at once both refuse: the
@@ -8450,6 +8481,7 @@ class MkosiRunBoundTest(unittest.TestCase):
         self.assertTrue((d / "agentos-stage-host").exists())
         r, calls, _ = self.build(str(tar), "img2", snapshot=self.SECURITY, d=d)
         self.assertIn("this host staged", r.stderr)
+        self.assertIn("This host is now marked as built too (/var/lib/agentos-build-host)", r.stderr)
         self.assertEqual(self.runs(calls), [])
         # #6417 item 3 (B1 of L3 and Security on #6440): what the build reads after its checks lives only in W,
         # a root-only directory mktemp makes in /var/lib, never under DIR or any path a non-root process can
@@ -8469,9 +8501,21 @@ class MkosiRunBoundTest(unittest.TestCase):
         # No log exists before mkosi, so none is named (UX on #6440): the exit line says what W holds and how to remove it.
         self.assertFalse((pathlib.Path(w) / "build.log").exists())
         self.assertNotIn("build log", r.stderr)
-        self.assertIn("stopped before mkosi, so it wrote no log; %s (root-only) holds the copied commit and tar; "
+        self.assertIn("stopped before mkosi, so it wrote no log; %s (root-only) holds what the build copied; "
                       "once read: sudo rm -rf %s" % (w, w), r.stderr)
         self.assertEqual(list((d / "img").iterdir()), [])
+        # #6568 (UX delta on #6440): an exit before the tar is copied (here its install, of a TAR that is not a
+        # file) names no tar W does not hold.
+        shutil.rmtree(d / "img")
+        tar.unlink()
+        tar.mkdir()
+        r, calls, _ = self.build(str(tar), "img", snapshot=self.SECURITY, d=d, sha="0" * 64)
+        self.assertNotEqual(r.returncode, 0)
+        w = self.root_dir(calls) or next(c[-1] for c in calls if c[:2] == ["install", "-m"]).rsplit("/stage-in/", 1)[0]
+        self.assertFalse((pathlib.Path(w) / "stage-in/stage.tar").exists())
+        self.assertIn("stopped before mkosi, so it wrote no log; %s (root-only) holds what the build copied; "
+                      "once read: sudo rm -rf %s" % (w, w), r.stderr)
+        self.assertEqual(self.runs(calls), [])
         d, tar, _ = self.staged(snapshot=self.SECURITY)
         r, calls, _ = self.build(str(tar), "img", snapshot=self.SECURITY, d=d)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -8487,7 +8531,14 @@ class MkosiRunBoundTest(unittest.TestCase):
         # #6417, B2 of Security on #6440: the build's copy of the commit is the commit's tree, whatever the
         # caller's .git/info/attributes, core.attributesFile or tar.* settings say (export-ignore drops a
         # file from git archive, export-subst rewrites one): root checks the tree out from objects index-pack
-        # checked, with env -i and no config but its repository's own, and refuses a copy that differs.
+        # checked, with env -i and no config but its repository's own, into an empty W/src. #6568 (Potency on
+        # #6440): no check follows the checkout, and no document claims more than "checked out from verified
+        # objects".
+        for rel in ("image/README.md", "image/ASSUMPTIONS.md", "image/local-build.sh"):
+            text = (ROOT / rel).read_text()
+            self.assertNotIn("exactly the commit's tree", text, rel)
+            self.assertNotIn("diff-files", text, rel)
+            self.assertNotIn("checks each against its id", text, rel)
         d, tar, _ = self.staged(snapshot=self.SECURITY)
         repo = d / "repo"
         (repo / ".git/info").mkdir(exist_ok=True)
@@ -9139,7 +9190,7 @@ class EveryCheckCalledTest(unittest.TestCase):
               "credstore_violations", "stray_violations", "manager_environment_violations", "unit_made_dirs",
               "unit_made_paths", "unit_made_refusals", "user_unit_made_dir_violations", "inside_refusals", "gpt_auto_violations", "noexec_violations",
               "keeper_violations", "isolate_violations", "ram_kept_violations", "kexec_loader_violations",
-              "kexec_sysctl_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
+              "kexec_sysctl_violations", "bpf_violations", "umh_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
               "e2e_violations", "package_file_violations")
 
     def checks(self):

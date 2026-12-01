@@ -110,6 +110,12 @@ type Config struct {
 	// MaxSilentPerMille. There is no off switch: the gate is a rule, not a
 	// candidate (HLD-3).
 	MaxSilentPerMille int
+	// Head reports the newest time the kernel has stamped on the log (its
+	// head entry's time). No record may be dated after it: Record and
+	// Observe refuse such a time (ErrFuture), and Due's clock stops at it,
+	// so one record dated ahead cannot settle or prune the measure early
+	// (#4950). Required, so a missing check cannot fail open.
+	Head func() time.Time
 }
 
 // MaxSilentPerMille is KEY-5's bound on a clerk's silent-failure rate, 1%
@@ -174,6 +180,9 @@ func New(cfg Config) (*Optimizer, error) {
 	if cfg.UserContent == nil {
 		return nil, errors.New("attention: UserContent is required")
 	}
+	if cfg.Head == nil {
+		return nil, errors.New("attention: Head is required")
+	}
 	if cfg.Threshold < 1 {
 		cfg.Threshold = 10
 	}
@@ -229,6 +238,9 @@ func eligible(v key.Verb) bool {
 func (o *Optimizer) Observe(d Decision) error {
 	if d.Expired {
 		return nil
+	}
+	if d.At.After(o.cfg.Head()) {
+		return ErrFuture
 	}
 	reply := d.Thread && d.Verb == key.Send
 	o.mu.Lock()
@@ -641,7 +653,13 @@ const (
 // as a NO (Decline) instead, so an ignored suggestion stops repeating.
 func (o *Optimizer) Due(now time.Time) ([]Suggestion, error) {
 	o.mu.Lock()
-	o.tick(now) // the gate reads the record on the offer's clock
+	// The gate reads the record on the offer's clock, never past the log's
+	// head (#4950).
+	clock := now
+	if h := o.cfg.Head(); clock.After(h) {
+		clock = h
+	}
+	o.tick(clock)
 	o.mu.Unlock()
 	all, err := o.Suggestions()
 	if err != nil {

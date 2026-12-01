@@ -2577,6 +2577,16 @@ open(a[a.index("-o") + 1], "w").write(json.dumps({{"files": files, "mutants_tota
                 test = reader(path)
                 r, _ = self.gate_run(d, test, test, src, extra={path: pr}, base_extra={path: table}, plan_fails=True)
                 self.assertRegex(r.stderr, UNRUN_5)  # #5942: the plan fails it before any mutant runs
+        # The head narrows a read or embedded file to its readers (#6458, #6657), so the base's run is
+        # of the base's readers, traced in the base's .go files: an empty base run saw nothing.
+        # REQ: MUT-read-reach
+        embed = 'package hint\n\nimport _ "embed"\n\n//go:embed up.txt\nvar upTable string\n'
+        test = reader("up.txt").replace('b, err := os.ReadFile("up.txt")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n',
+                                        "b := upTable\n").replace('\t"os"\n', "")
+        with tempfile.TemporaryDirectory() as d:
+            r, _ = self.gate_run(d, test, test, None, extra={"up.txt": ""}, base_extra={"up.txt": table, "table.go": embed},
+                                 plan_fails=True)
+            self.assertRegex(r.stderr, UNRUN_5)
 
     def test_a_line_no_mutant_names_fails_where_the_base_ran_it_and_the_head_runs_it_nowhere(self):
         # L1 on #5770 (#5942): every target line runs was checked only through NOT COVERED mutants, so
@@ -3479,6 +3489,274 @@ class MovedDecls(unittest.TestCase):
                                     extra={"lib/lib.go": quiet, "lib/lib_test.go": lib.replace("func Par(", "func par(")}),
                          (["TestNew"], []))
 
+    def test_a_parallel_only_on_subtests_reorders_no_other_test(self):
+        # #6675: a parallel subtest pauses until its parent's function returns and runs beside its parallel
+        # siblings only, so a Parallel only on subtests of a non-parallel test reorders no top-level test.
+        # REQ: TOOL-mutgate-subtest-parallel
+        new = 'package hint\n\nimport "testing"\n\nfunc TestNew(t *testing.T) {\n\tif Up(2) != 3 {\n\t\tt.Fatal(0)\n\t}\n}\n'
+        down = 'func TestDown(t *testing.T) {\n\tif Down(3) != 2 {\n\t\tt.Fatal("down")\n\t}\n}\n'
+        sub = MOVE_TEST.replace(down, (
+            'func TestDown(t *testing.T) {\n\tfor _, n := range []int{3, 4} {\n\t\tt.Run("n", func(t *testing.T) {\n'
+            '\t\t\tt.Parallel()\n\t\t\tif Down(n) != n-1 {\n\t\t\t\tt.Fatal("down")\n\t\t\t}\n\t\t})\n\t}\n}\n'))
+        self.assertNotEqual(sub, MOVE_TEST)
+        every, only = (["TestDown", "TestNew", "TestUp"], ["TestDown", "TestUp"]), (["TestNew"], [])
+        late = lambda test, **kw: self.reach({"hint_test.go": test}, {"hint_test.go": test, "z_test.go": new}, **kw)
+        # (a) only the unrelated new test changes; one named first still moves every test after it.
+        self.assertEqual(late(sub), only)
+        self.assertEqual(self.reach({"hint_test.go": sub}, {"hint_test.go": sub, "a_test.go": new}), every)
+        nested = sub.replace('\t\t\tt.Parallel()\n', '\t\t\tt.Parallel()\n\t\t\tt.Run("m", func(t *testing.T) {\n'
+                             '\t\t\t\tt.Parallel()\n\t\t\t\thelp(t, n)\n\t\t\t})\n') + "\nfunc help(t *testing.T, n int) { t.Helper() }\n"
+        self.assertEqual(late(nested), only)
+        for name, test in (
+                # (b) the parent test, or any top-level test, calls Parallel.
+                ("top level", sub.replace('\t}\n}\n', '\t}\n\tt.Parallel()\n}\n')),
+                ("top level, before its subtests", sub.replace('\tfor _, n', '\tt.Parallel()\n\tfor _, n')),
+                # (c) a helper, a method value, a string (reflect), another name, or a literal not passed to t.Run.
+                ("helper", sub.replace('\t\t\tt.Parallel()\n', '\t\t\tpar(t)\n') + "\nfunc par(t *testing.T) { t.Parallel() }\n"),
+                ("method value", sub.replace('\t\t\tt.Parallel()\n', '\t\t\tp := t.Parallel\n\t\t\tp()\n')),
+                ("not first", sub.replace('\t\t\tt.Parallel()\n', '\t\t\t_ = n\n\t\t\tt.Parallel()\n')),
+                ("reflect", sub.replace('\t\t\tt.Parallel()\n', '\t\t\t_ = "Parallel"\n')),
+                ("other name", sub.replace('func(t *testing.T) {\n\t\t\tt.Parallel()', 'func(s *testing.T) {\n\t\t\ts.Parallel()')),
+                ("wrapped", sub.replace('t.Run("n", func(t *testing.T) {', 't.Run("n", wrap(func(t *testing.T) {').replace('\t\t})\n', '\t\t}))\n')
+                 + "\nfunc wrap(f func(*testing.T)) func(*testing.T) { return f }\n"),
+                ("third argument", sub.replace('t.Run("n", func', 'run(t, "n", func').replace('\t\t})\n', '\t\t}, 0)\n')
+                 + "\nfunc run(t *testing.T, n string, f func(*testing.T), _ int) { t.Run(n, f) }\n"),
+                ("t rebound", sub.replace('\tfor _, n', '\tt = other\n\tfor _, n') + "\nvar other *testing.T\n"),
+                ("t a range var", sub.replace('\tfor _, n', '\tfor _, t := range []*testing.T{t} {\n\t\t_ = t\n\t}\n\tfor _, n')),
+                ("t of a helper literal", sub.replace('\tfor _, n', '\tcheck := func(t *testing.T) { t.Run("c", func(t *testing.T) {\n\t\tt.Parallel()\n\t}) }\n\tcheck(t)\n\tfor _, n')),
+                ("testing bound otherwise", sub.replace('\t"testing"\n', '\ttesting "example.invalid/broker/fake"\n\tstd "testing"\n')
+                 .replace("func TestUp(t *testing.T)", "func TestUp(t *std.T)").replace("func TestDown(t *testing.T)", "func TestDown(t *std.T)")),
+                # (d) a TestMain that may change what or how often m.Run runs.
+                ("TestMain flag", sub.replace('\t"testing"\n', '\t"flag"\n\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tflag.Set("test.shuffle", "on")\n\tos.Exit(m.Run())\n}\n'),
+                ("TestMain twice", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tm.Run()\n\tos.Exit(m.Run())\n}\n'),
+                ("TestMain helper", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tsetup()\n\tos.Exit(m.Run())\n}\n\nfunc setup() {}\n'),
+                ("TestMain passes m", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tos.Exit(run(m))\n}\n\nfunc run(m *testing.M) int { return m.Run() }\n'),
+                ("TestMain os.Args", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tos.Args = append(os.Args, "-test.shuffle=on")\n\tos.Exit(m.Run())\n}\n'),
+                ("TestMain aliased flag", sub.replace('\t"testing"\n', '\tf "flag"\n\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tf.Set("test.shuffle", "on")\n\tos.Exit(m.Run())\n}\n'),
+                # One m.Run() run twice: a loop, a jump back, a literal called twice (L3 and Potency on #6677).
+                ("TestMain loop", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tc := 0\n\tfor i := 0; i < 2; i++ {\n\t\tc = m.Run()\n\t}\n\tos.Exit(c)\n}\n'),
+                ("TestMain goto", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\tn := 0\nagain:\n\tc := m.Run()\n\tif n++; n < 2 {\n\t\tgoto again\n\t}\n\tos.Exit(c)\n}\n'),
+                ("TestMain label", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\nagain:\n\tos.Exit(m.Run())\n}\n'),
+                ("TestMain literal", sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n')
+                 + '\nfunc TestMain(m *testing.M) {\n\trun := func() int { return m.Run() }\n\trun()\n\tos.Exit(run())\n}\n'),
+                # (e) a parallel subtest's literal names a package var: its siblings may interleave on it.
+                ("package var", sub.replace('if Down(n) != n-1', 'if hits++; Down(n) != n-1') + "\nvar hits int\n")):
+            with self.subTest(name):
+                # TestMain is in the run list, so with Parallel read every test is a change, its own too: None.
+                self.assertEqual(late(test), (None, None) if name.startswith("TestMain") else every)
+        # (e) a var of a non-test file of the package counts the same.
+        self.assertEqual(late(sub.replace('if Down(n) != n-1', 'if hits++; Down(n) != n-1'), src=TWO_SRC + "\nvar hits int\n"), every)
+        # (c) Parallel in a non-test file, or a package imported, as before.
+        self.assertEqual(late(sub, src=TWO_SRC.replace("package hint\n", 'package hint\n\nimport "testing"\n')
+                              + "\nfunc par(t *testing.T) { t.Parallel() }\n"), every)
+        # A linkname anywhere in the package may reach testing's Parallel by another name.
+        linked = TWO_SRC.replace("package hint\n", 'package hint\n\nimport (\n\t"testing"\n\t_ "unsafe"\n)\n') + (
+            "\n//go:linkname par testing.(*T).Parallel\nfunc par(t *testing.T)\n")
+        self.assertEqual(late(sub, src=linked), every)
+        self.assertEqual(late(MOVE_TEST, src=linked), every)
+        # (d) a TestMain that only runs m.Run once, standard library calls around it, keeps the narrowing.
+        plain = sub.replace('\t"testing"\n', '\t"os"\n\t"testing"\n\t"time"\n') + (
+            '\nfunc TestMain(m *testing.M) {\n\tif z, err := time.LoadLocation("UTC"); err == nil {\n\t\ttime.Local = z\n'
+            '\t}\n\tos.Exit(m.Run())\n}\n')
+        self.assertEqual(late(plain), only)
+
+    def test_a_testmain_or_init_that_may_reorder_widens_every_package(self):
+        # #6682, from #6677: with or without Parallel, a TestMain, init or package var that may change the
+        # test flags or rerun the binary, or a goroutine that may run a subtest, moves every test.
+        # REQ: TOOL-mutgate-testmain-order
+        new = 'package hint\n\nimport "testing"\n\nfunc TestNew(t *testing.T) {\n\tif Up(2) != 3 {\n\t\tt.Fatal(0)\n\t}\n}\n'
+        every, only = (["TestDown", "TestNew", "TestUp"], ["TestDown", "TestUp"]), (["TestNew"], [])
+        imp = lambda *paths: MOVE_TEST.replace('\t"testing"\n', "".join(f'\t{p}\n' for p in paths) + '\t"testing"\n')
+
+        def late(test, src=TWO_SRC, **kw):
+            err = io.StringIO()
+            with mock.patch.object(mutgate, "SAID", set()), contextlib.redirect_stderr(err):
+                got = self.reach({"hint_test.go": test}, {"hint_test.go": test, "z_test.go": new}, src=src, **kw)
+            return got, err.getvalue()
+        for name, test, src in (
+                # (1) no Parallel at all: a TestMain that loops, jumps back or reruns (L3 probe on #6677).
+                ("TestMain loop", imp('"os"') + '\nfunc TestMain(m *testing.M) {\n\tc := 0\n\tfor i := 0; i < 2; i++ {\n'
+                 '\t\tc = m.Run()\n\t}\n\tos.Exit(c)\n}\n', TWO_SRC),
+                ("TestMain twice", imp('"os"') + '\nfunc TestMain(m *testing.M) {\n\tm.Run()\n\tos.Exit(m.Run())\n}\n', TWO_SRC),
+                ("TestMain helper", imp('"os"') + '\nfunc TestMain(m *testing.M) {\n\tsetup()\n\tos.Exit(m.Run())\n}\n\nfunc setup() {}\n', TWO_SRC),
+                # (2) a re-exec with -test.shuffle (Security r2 on #6677).
+                ("TestMain syscall.Exec", imp('"os"', '"syscall"') + '\nfunc TestMain(m *testing.M) {\n\tif os.Getenv("X") == "" {\n'
+                 '\t\tos.Setenv("X", "1")\n\t\tsyscall.Exec("/proc/self/exe", []string{"x", "-test.shuffle=on"}, os.Environ())\n'
+                 '\t}\n\tos.Exit(m.Run())\n}\n', TWO_SRC),
+                # Inline, so only the os/exec import can fail it (L3 on #6686).
+                ("TestMain os/exec", imp('"os"', '"os/exec"') + '\nfunc TestMain(m *testing.M) {\n\tif os.Getenv("X") == "" {\n'
+                 '\t\texec.Command("/proc/self/exe").Run()\n\t}\n\tos.Exit(m.Run())\n}\n', TWO_SRC)):
+            with self.subTest(name):
+                got, err = late(test, src)
+                self.assertEqual(got, (None, None))  # TestMain is in the run list: every test, its own too
+                self.assertRegex(err, r"broker/hint/'s run list changes, so every test is a change \(broker/hint/hint_test\.go:\d+: TestMain\)")
+        for name, test, src, where in (
+                # (1) an init that sets test.shuffle or test.count: in a test file, a non-test file, by a helper.
+                ("init flag", imp('"flag"') + '\nfunc init() {\n\tflag.Set("test.shuffle", "on")\n}\n', TWO_SRC, "hint_test.go:\\d+: init"),
+                ("init aliased flag", imp('f "flag"') + '\nfunc init() {\n\tf.Set("test.count", "2")\n}\n', TWO_SRC, "hint_test.go:\\d+: init"),
+                ("init os.Args", imp('"os"') + '\nfunc init() {\n\tos.Args = append(os.Args, "-test.count=2")\n}\n', TWO_SRC, "hint_test.go:\\d+: init"),
+                ("init shuffle string", imp('"os"') + '\nfunc init() {\n\tos.Setenv("X", "-test.shuffle=on")\n}\n', TWO_SRC, "hint_test.go:\\d+: init"),
+                ("init helper", MOVE_TEST + '\nfunc init() {\n\tsetup()\n}\n', TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n')
+                 + '\nfunc setup() { mark() }\n\nfunc mark() { flag.Set("test.shuffle", "on") }\n', "hint_test.go:\\d+: init"),
+                ("init method", MOVE_TEST + '\nfunc init() {\n\tvar s S\n\ts.setup()\n}\n', TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n')
+                 + '\n// S is a setter.\ntype S int\n\nfunc (S) setup() { flag.Set("test.shuffle", "on") }\n', "hint_test.go:\\d+: init"),
+                ("init in a non-test file", MOVE_TEST, TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n')
+                 + '\nfunc init() {\n\tflag.Set("test.shuffle", "on")\n}\n', "hint.go:\\d+: init"),
+                ("package var", imp('"flag"') + '\nvar _ = flag.Set("test.shuffle", "on")\n', TWO_SRC, "hint_test.go:\\d+: package var"),
+                ("init os/exec", imp('"os/exec"') + '\nfunc init() {\n\texec.Command("true").Run()\n}\n', TWO_SRC, "hint_test.go:\\d+: init"),
+                ("package var helper", MOVE_TEST + '\nvar _ = setup()\n', TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n')
+                 + '\nfunc setup() error { return flag.Set("test.shuffle", "on") }\n', "hint_test.go:\\d+: package var"),
+                # (1) a subtest a goroutine runs may outlive its parent: Run, a T passed on, a Run method value.
+                ("go t.Run", MOVE_TEST.replace('\tif Down(3)', '\tgo t.Run("d", func(t *testing.T) {})\n\tif Down(3)'), TWO_SRC,
+                 "hint_test.go:\\d+: go statement"),
+                ("go literal", MOVE_TEST.replace('\tif Down(3)', '\tgo func() {\n\t\tt.Run("d", func(t *testing.T) {})\n\t}()\n\tif Down(3)'),
+                 TWO_SRC, "hint_test.go:\\d+: go statement"),
+                ("go helper", MOVE_TEST.replace('\tif Down(3)', '\tgo sub(t)\n\tif Down(3)')
+                 + '\nfunc sub(t *testing.T) { t.Run("d", func(t *testing.T) {}) }\n', TWO_SRC, "hint_test.go:\\d+: go statement"),
+                ("grouped T", MOVE_TEST + '\nfunc helper(a, b *testing.T) { go a.Run("d", func(t *testing.T) {}) }\n', TWO_SRC,
+                 "hint_test.go:\\d+: go statement"),
+                ("Run method value", MOVE_TEST.replace('\tif Down(3)', '\trun := t.Run\n\trun("d", func(t *testing.T) {})\n\tif Down(3)'),
+                 TWO_SRC, "hint_test.go:\\d+: Run method value")):
+            with self.subTest(name):
+                got, err = late(test, src)
+                self.assertEqual(got, every)
+                self.assertRegex(err, rf"broker/hint/'s run list changes, so every test is a change \(broker/hint/{where}")
+        # An imported package's init counts the same.
+        lib = 'package lib\n\nimport "flag"\n\nfunc init() {\n\tflag.Set("test.shuffle", "on")\n}\n'
+        src = TWO_SRC.replace("package hint\n", 'package hint\n\nimport _ "example.invalid/broker/lib"\n')
+        got, err = late(MOVE_TEST, src, extra={"lib/lib.go": lib})
+        self.assertEqual(got, every)
+        self.assertIn("broker/lib/lib.go:5: init", err)
+        # An init or var calling an imported module package's function that does, one hop or more, or its
+        # method; and a package not read (Security and L3 on #6686).
+        flags = 'package lib\n\nimport "flag"\n\n// On shuffles.\nfunc On() { set() }\n\nfunc set() { flag.Set("test.shuffle", "on") }\n\n' \
+                '// Plain does nothing.\nfunc Plain() {}\n\n// S is a setter.\ntype S int\n\n// M shuffles.\nfunc (S) M() { On() }\n'
+        uses = lambda body: imp('"example.invalid/broker/lib"') + body
+        for name, test, src, where in (
+                ("init", uses('\nfunc init() {\n\tlib.On()\n}\n'), TWO_SRC, "hint_test.go:\\d+: init"),
+                ("var literal", uses('\nvar _ = func() int {\n\tlib.On()\n\treturn 0\n}()\n'), TWO_SRC, "hint_test.go:\\d+: package var"),
+                ("method", uses('\nfunc init() {\n\tvar s lib.S\n\ts.M()\n}\n'), TWO_SRC, "hint_test.go:\\d+: init"),
+                ("non-test file", MOVE_TEST, TWO_SRC.replace("package hint\n", 'package hint\n\nimport "example.invalid/broker/lib"\n')
+                 + '\nfunc init() {\n\tlib.On()\n}\n', "hint.go:\\d+: init")):
+            with self.subTest("module package " + name):
+                got, err = late(test, src, extra={"lib/lib.go": flags})
+                self.assertEqual(got, every)
+                self.assertRegex(err, rf"\(broker/hint/{where}")
+        # A dot import names them bare (L3 on #6686), and dot-imported flag or os names Set or Args bare.
+        dot = lambda body, path='"example.invalid/broker/lib"': imp('. ' + path, '"os"') + body
+        for name, test in (
+                ("init", dot('\nfunc init() {\n\tOn()\n}\n\nvar _ = os.Exit\n')),
+                ("var literal", dot('\nvar _ = func() int {\n\tOn()\n\treturn 0\n}()\n\nvar _ = os.Exit\n')),
+                ("TestMain", dot('\nfunc TestMain(m *testing.M) {\n\tOn()\n\tos.Exit(m.Run())\n}\n')),
+                ("method", dot('\nfunc init() {\n\tvar s S\n\ts.M()\n}\n\nvar _ = os.Exit\n')),
+                ("flag", dot('\nfunc init() {\n\tSet("test.count", "2")\n}\n\nvar _ = os.Exit\n', '"flag"'))):
+            with self.subTest("dot import " + name):
+                got, err = late(test, extra={"lib/lib.go": flags})
+                self.assertEqual(got, (None, None) if name == "TestMain" else every)
+                self.assertRegex(err, r"\(broker/hint/hint_test\.go:\d+: (init|package var|TestMain)")
+        self.assertEqual(late(dot('\nfunc init() {\n\tPlain()\n}\n\nvar _ = os.Exit\n'), extra={"lib/lib.go": flags})[0], every)
+        self.assertEqual(late(imp('. "strings"', '"os"') + '\nvar _ = Repeat\n\nvar _ = os.Exit\n'), (only, ""))
+        # An import named otherwise than its last element, a dot-imported os/exec, and a module package
+        # with a name but no readable marks (Security on #6686).
+        golib = flags.replace("package lib\n", "package golib\n")
+        unread = 'package lib\n\nimport (\n\t"fmt"; "flag"\n)\n\nfunc On() { flag.Set(fmt.Sprint("test.count"), "2") }\n'
+        for name, test, extra in (
+                ("module package go-lib", imp('"example.invalid/broker/go-lib"') + '\nfunc init() {\n\tgolib.On()\n}\n', {"go-lib/lib.go": golib}),
+                ("lib/v2", imp('"github.com/x/lib/v2"') + '\nfunc init() {\n\tlib.On()\n}\n', {}),
+                ("go-lib", imp('"github.com/x/go-lib"') + '\nfunc init() {\n\tgolib.On()\n}\n', {}),
+                ("dot os/exec", imp('. "os/exec"') + '\nfunc init() {\n\tCommand("true").Run()\n}\n', {}),
+                ("module package not read", uses('\nfunc init() {\n\tlib.On()\n}\n'), {"lib/lib.go": unread})):
+            with self.subTest(name):
+                got, err = late(test, extra=extra)
+                self.assertEqual(got, every)
+                self.assertRegex(err, r"\(broker/hint/hint_test\.go:\d+: init\)")
+        self.assertEqual(late(uses('\nfunc init() {\n\tlib.Plain()\n}\n'), extra={"lib/lib.go": flags}), (only, ""))
+        unread = 'package lib\n\nimport (\n\t"fmt"; "os"\n)\n\nvar _, _ = fmt.Sprint, os.Exit\n'
+        blank = TWO_SRC.replace("package hint\n", 'package hint\n\nimport _ "example.invalid/broker/lib"\n')
+        got, err = late(MOVE_TEST, blank, extra={"lib/lib.go": unread})
+        self.assertEqual(got, every)
+        self.assertIn("(broker/lib/ not read)", err)
+        # What runs once and changes no flag keeps the narrowing, and says nothing: a plain TestMain, an
+        # init or var naming only other things (a selector of an import named like a marked method too),
+        # a goroutine that only logs on t.
+        for name, test, src in (
+                ("plain TestMain", imp('"os"') + '\nfunc TestMain(m *testing.M) {\n\tos.Exit(m.Run())\n}\n', TWO_SRC),
+                ("plain init", MOVE_TEST + '\nvar n int\n\nfunc init() {\n\tn = Up(1)\n}\n', TWO_SRC),
+                ("selector", imp('"errors"') + '\nvar errUp = errors.New("up")\n', TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n')
+                 + '\n// S is a setter.\ntype S int\n\nfunc (S) New() { flag.Set("test.shuffle", "on") }\n'),
+                ("go logs", MOVE_TEST.replace('\tif Down(3)', '\tdone := make(chan int)\n\tgo func() {\n\t\tt.Log("d")\n'
+                                              '\t\tclose(done)\n\t}()\n\t<-done\n\tif Down(3)'), TWO_SRC)):
+            with self.subTest(name):
+                self.assertEqual(late(test, src), (only, ""))
+        # A flag definition and a package var that holds marked code without calling it keep the narrowing
+        # (#6687): defining a flag changes no -test.* value, and an initializer with no call runs nothing.
+        # REQ: TOOL-mutgate-order-marks-precision
+        setter = TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n') \
+            + '\nfunc mark() { flag.Set("test.count", "2") }\n'
+        for name, test, src in (
+                ("flag.Bool var", imp('"flag"') + '\nvar update = flag.Bool("update", false, "rewrite")\n', TWO_SRC),
+                ("aliased flag.StringVar init", imp('f "flag"') + '\nvar dir string\n\nfunc init() {\n'
+                 '\tf.StringVar(&dir, "dir", "", "where")\n}\n', TWO_SRC),
+                ("function value var", MOVE_TEST + '\nvar hook = mark\n', setter),
+                ("function value of a module package", imp('"example.invalid/broker/lib"') + '\nvar reader = lib.On\n', TWO_SRC),
+                ("func literal var", imp('"flag"') + '\nvar hook = func() error { return flag.Set("test.count", "2") }\n', TWO_SRC),
+                ("map of func literals", imp('"flag"') + '\nvar ops = map[string]func() error{\n'
+                 '\t"a": func() error { return flag.Set("test.count", "2") },\n}\n', TWO_SRC),
+                ("slice of function values", MOVE_TEST + '\nvar hooks = []func(){mark, func() { mark() }}\n', setter),
+                ("var holding CommandLine", imp('"flag"') + '\nvar fs = flag.CommandLine\n', TWO_SRC)):
+            with self.subTest("narrow " + name):
+                self.assertEqual(late(test, src, extra={"lib/lib.go": flags}), (only, ""))
+        # What sets a flag, or calls what does, still widens: a call not of the defining kind, a call of
+        # the held value from an init or another var, an immediately called literal, a conversion.
+        for name, test, src, where in (
+                ("flag.Set var", imp('"flag"') + '\nvar _ = flag.Set("test.count", "2")\n', TWO_SRC, "package var"),
+                ("flag.Lookup in a definition", imp('"flag"') + '\nvar v = flag.Bool("v", false, flag.Lookup("test.v").Usage)\n',
+                 TWO_SRC, "package var"),
+                ("flag.Var", imp('"flag"') + '\nvar d dir\n\nfunc init() {\n\tflag.Var(&d, "dir", "where")\n}\n\n'
+                 '// dir is a flag.Value.\ntype dir string\n\nfunc (d *dir) String() string { return "" }\n\n'
+                 'func (d *dir) Set(s string) error { return nil }\n', TWO_SRC, "init"),
+                ("init calls the held value", MOVE_TEST + '\nvar hook = mark\n\nfunc init() {\n\thook()\n}\n', setter, "init via"),
+                ("var calls the held value", MOVE_TEST + '\nvar hook = mark\n\nvar h = hook\n\nvar _ = run(h)\n\n'
+                 'func run(f func()) int {\n\tf()\n\treturn 0\n}\n', setter, "package var via"),
+                ("init calls a module package's value", imp('"example.invalid/broker/lib"') + '\nvar reader = lib.On\n\n'
+                 'func init() {\n\treader()\n}\n', TWO_SRC, "init via"),
+                ("called literal", imp('"flag"') + '\nvar _ = func() error { return flag.Set("test.count", "2") }()\n', TWO_SRC,
+                 "package var"),
+                ("conversion", MOVE_TEST + '\nvar hook = fn(mark)\n\n// fn is a func type.\ntype fn func()\n', setter, "package var via"),
+                ("shuffle in an uncalled literal", imp('"os"') + '\nvar hook = func() { os.Setenv("X", "-test.shuffle=on") }\n',
+                 TWO_SRC, "package var")):
+            with self.subTest("widen " + name):
+                got, err = late(test, src, extra={"lib/lib.go": flags})
+                self.assertEqual(got, every)
+                self.assertRegex(err, rf"\(broker/hint/hint_test\.go:\d+: {where}")
+        # Out of gofmt's layout, a composite literal's brace may read as a literal's body: it widens.
+        rough = setter + '\nvar _ = map[int]func() int {two(): two}\n\nfunc two() int {\n\tmark()\n\treturn 2\n}\n'
+        got, err = late(MOVE_TEST, rough)
+        self.assertEqual(got, every)
+        self.assertRegex(err, r"\(broker/hint/hint\.go:\d+: package var via")
+        self.assertEqual(late(MOVE_TEST, rough.replace("int {two", "int{two"))[0], every)  # gofmt's: a call
+        # A Parallel read as no subtest's names its own place.
+        par = MOVE_TEST.replace('t.Fatal("down")\n\t}', 't.Fatal("down")\n\t}\n\tt.Parallel()')
+        self.assertRegex(late(par)[1], r"every test is a change \(broker/hint/hint_test\.go:\d+: Parallel not a subtest's first statement\)")
+
+    def test_a_package_outside_the_module_stays_all_marked_when_asked_twice(self):
+        # Security on #6686 (#6687 item 5): the memo's placeholder is None, so a lookup that returned
+        # early reads as everything marked the second time too, never as nothing marked.
+        # REQ: TOOL-mutgate-order-marks-precision
+        with mock.patch.object(mutgate, "OUTSIDE", {}):
+            for _ in range(2):
+                self.assertIsNone(mutgate._outside_marks("example.invalid/other", "example.invalid/broker", "HEAD"))
+                self.assertIsNone(mutgate._outside_marks("example.invalid/broker/x", "", "HEAD"))
+
     def test_a_declaration_of_a_cgo_file_never_moves(self):
         # #6385, from #6376: a cgo file's code binds its own preamble, so nothing moves out of one.
         # REQ: TOOL-mutgate-moved-lines-fu
@@ -3653,7 +3931,9 @@ class DataFiles(unittest.TestCase):
                         self.assertEqual(mutgate.touched(added, tests), {owner} - {None})
                         if owner:
                             self.assertTrue(mutgate.tests_changed(tests, owner))
-                            self.assertIsNone(mutgate.head_tests(tests, owner))  # every test
+                            # Every test, but a file nothing names in a code-less directory (unnamed, #6697).
+                            self.assertEqual(mutgate.head_tests(tests, owner),
+                                             [] if path == "broker/hint/tmpl/a.html" else None)
                             self.assertEqual(mutgate.diff_targets(added, owner), {})
                             self.assertEqual(mutgate.claimed(data_diff(path, kind), packages=[owner]), [owner])
             # A quoted name is read from its header too.
@@ -3710,22 +3990,61 @@ class DataFiles(unittest.TestCase):
                 self.assertEqual(got, {"hint"} if counts else set())
 
     def test_a_glob_counts_anywhere(self):
-        # #6390: a glob held as data ("*" in a table, a DNS wildcard) can reach any listing call
-        # through a variable, and no list of listing functions is complete (ParseGlob, Readdirnames),
-        # so a glob of wildcards alone counts anywhere, as every other glob does (#6328 and #6336
-        # counted it only beside a listing function the gate knew by name).
+        # #6390: a glob held as data can reach any listing call through a variable, and no list of
+        # listing functions is complete (ParseGlob, Readdirnames), so a glob holding part of a name
+        # counts anywhere (#6328 and #6336 counted it only beside a listing function the gate knew by name).
         # REQ: MUT-deleted-test-own-lines-fu
         self.assertNames((
-                ("a table's star", 'var table = map[rune]string{0x2217: "*"}', True),
-                ("a DNS wildcard", 'var _ = listHas(v, "email") || listHas(v, "*")', True),
-                ("an Accept header", 'var h = map[string]string{"Accept": "*/*"}', True),
-                ("a star in a variable", 'func f() { p := "*"; fs.Glob(F, p) }', True),
-                ("a star beside a template glob", 'var s = "*"\nvar _ = template.Must(template.ParseGlob(s))', True),
+                ("a star beside a name", 'var s = "ASSUMPTIONS*"', True),
+                ("a star before a dot", 'var s = "*.md"', True),
+                ("a star in a variable", 'func f() { p := "*.md"; fs.Glob(F, p) }', True),
                 ("a star embedded", '//go:embed *\nvar docs embed.FS', True),
-                ("a star only in a comment", '// "*"\nvar s = "x"', False),
+                ("stars embedded", '//go:embed */*\nvar docs embed.FS', True),
+                ("a star only in a comment", '// "*.md"\nvar s = "x"', False),
                 ("a glob of another name", 'var s = "*.html"', False)))
-        self.assertNames((('var q = "????"', 'var q = "????"', True), ('var q = "???"', 'var q = "???"', False)),
-                         "broker/hint/a.md")
+        self.assertNames((('var q = "??.md"', 'var q = "??.md"', True), ('var q = "?.md"', 'var q = "?.md"', False)),
+                         "broker/hint/ab.md")
+
+    def test_a_literal_of_wildcards_alone_names_no_markdown_file(self):
+        # #6584: a literal of `*`, `?` and `/` alone matches every name, so a table's "*" (#6514's
+        # confusables, #6485's skeleton fold) or a DNS wildcard made each ASSUMPTIONS.md edit claim
+        # every test of its package. It names none; a //go:embed pattern of wildcards still does.
+        # REQ: MUT-deleted-test-own-lines-fu
+        self.assertNames((
+                ("a table's star", 'var table = map[rune]string{0x2217: "*"}', False),
+                ("a DNS wildcard", 'var _ = listHas(v, "email") || listHas(v, "*")', False),
+                ("an Accept header", 'var h = map[string]string{"Accept": "*/*"}', False),
+                ("a raw star", "var s = `**`", False),
+                ("a star in a variable", 'func f() { p := "*"; fs.Glob(F, p) }', False),
+                ("a star beside a template glob", 'var s = "*"\nvar _ = template.Must(template.ParseGlob(s))', False),
+                ("a star and a name", 'var _, _ = "*", "ASSUMPTIONS.md"', True),
+                ("a star with a dot", 'var s = "*.*"', True),
+                ("a star with a bracket", 'var s = "[A-Z]*"', True),
+                ("a star embedded", '//go:embed *\nvar docs embed.FS', True)))
+        self.assertNames((('var q = "????"', 'var q = "????"', False), ('var q = "/????"', 'var q = "/????"', False),
+                          ('var q = "?.md"', 'var q = "?.md"', True)), "broker/hint/a.md")
+        self.assertNames((('var q = "*[*"', 'var q = "*[*"', True),), "broker/hint/a[1].md")  # a bracket is no wildcard here
+        # Another data file a "*" lists stays in every tree, so embedded_by still reads the star.
+        star = {**EMBED_PKG, "v/glob_test.go": 'package v\n\nvar _ = "*"\n'}
+        with tempfile.TemporaryDirectory() as d, self.tree(d, star):
+            self.assertIsNone(mutgate.embedded_by("v", "models.pins"))
+
+    def test_a_listing_by_a_star_reads_no_hidden_markdown_file(self):
+        # #6584: a test that lists its package with a bare "*" and needs ASSUMPTIONS.md fails in the
+        # gate's tree, closed: the file is hidden there, as for a listing by "." (#6373).
+        # REQ: MUT-deleted-test-own-lines-fu
+        test = ('package hint\n\nimport (\n\t"path/filepath"\n\t"testing"\n)\n\n'
+                'func TestDoc(t *testing.T) {\n\tm, _ := filepath.Glob("*")\n\tfor _, f := range m {\n'
+                '\t\tif f == "ASSUMPTIONS"+".md" {\n\t\t\treturn\n\t\t}\n\t}\n\tt.Fatal(m)\n}\n')
+        files = {"go.mod": "module example.com/b\n\ngo 1.21\n", "hint/hint.go": "package hint\n",
+                 "hint/hint_test.go": test, "hint/ASSUMPTIONS.md": "x"}
+        with tempfile.TemporaryDirectory() as d, self.tree(d, files), self.made(d):
+            broker = pathlib.Path(d) / "broker"
+            run = lambda: subprocess.run(["go", "test", "-count=1", "./hint"], cwd=broker, capture_output=True,
+                                         env={**os.environ, "GOFLAGS": "-mod=mod", "GOTOOLCHAIN": "local"})
+            self.assertEqual(run().returncode, 0)
+            self.assertEqual(mutgate.hide_docs(broker), ["broker/hint/ASSUMPTIONS.md"])
+            self.assertNotEqual(run().returncode, 0)
 
     def test_only_a_name_keeps_a_markdown_file(self):
         # #6373: a listing, a child process, cgo, a raw system call or a path built at run time
@@ -4209,6 +4528,238 @@ class EmbedReach(unittest.TestCase):
         self.assertNotIn("TestHeatBlobBoxAndConfidence", got or ["x"])
         self.assertLess(len(got), 20)
 
+
+
+READ_PKG = {
+    "r/r.go": "package r\n\nfunc other() int { return 1 }\n",
+    "r/cases.txt": "1 2\n",
+    "r/read_test.go": 'package r\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestRead(t *testing.T) {\n'
+                      '\tb, err := os.ReadFile("cases.txt")\n\tif err != nil {\n\t\tt.Fatal("cases.txt: ", err)\n\t}\n\t_ = b\n}\n',
+    "r/other_test.go": 'package r\n\nimport "testing"\n\nfunc TestOther(t *testing.T) { _ = other() }\n',
+}
+
+
+def read_test(body, imports='"os"'):
+    """A test file of package r whose TestRead's body is body."""
+    return f'package r\n\nimport (\n\t{imports}\n\t"testing"\n)\n\nfunc TestRead(t *testing.T) {{\n\t{body}\n}}\n'
+
+
+class ReadReach(unittest.TestCase):
+    """MUT-read-reach (#6657): a changed file a package's tests read changes only the tests that reach
+    the recognised read calls naming it (os.ReadFile, os.Open, filepath.Glob, fs.ReadFile of os.DirFS,
+    each of literals or a filepath.Join of literals), through package code too; any other namer, a
+    path built at run time, or a reach every test may run, is every test."""
+
+    def reach(self, files, path="broker/r/cases.txt", pkg="r"):
+        with tempfile.TemporaryDirectory() as d, DataFiles.tree(None, d, files), \
+                mock.patch.dict(os.environ, {"GOFLAGS": ""}):
+            mutgate.read_index.cache_clear()
+            try:
+                added, tests = mutgate.added_lines(data_diff(path))
+                self.assertIn(pkg, mutgate.touched(added, tests))
+                return mutgate.head_tests(tests, pkg)
+            finally:
+                mutgate.read_index.cache_clear()
+
+    def test_a_read_file_changes_only_its_readers(self):
+        # REQ: MUT-read-reach
+        # The issue's acceptance: one reading test function is the only changed test.
+        self.assertEqual(self.reach(READ_PKG), ["TestRead"])
+        td = {**READ_PKG, "r/testdata/x.txt": ""}
+        for name, body, imports, path in (
+                ("os.Open", 'f, _ := os.Open("cases.txt")\n\t_ = f', '"os"', "broker/r/cases.txt"),
+                ("a Join of literals", 'b, _ := os.ReadFile(filepath.Join("testdata", "x.txt"))\n\t_ = b',
+                 '"os"\n\t"path/filepath"', "broker/r/testdata/x.txt"),
+                ("a matching Glob", 'm, _ := filepath.Glob("testdata/*.txt")\n\t_ = m', '"path/filepath"', "broker/r/testdata/x.txt"),
+                ("fs.ReadFile of os.DirFS", 'b, _ := fs.ReadFile(os.DirFS("testdata"), "x.txt")\n\t_ = b',
+                 '"io/fs"\n\t"os"', "broker/r/testdata/x.txt")):
+            with self.subTest(name):
+                self.assertEqual(self.reach({**td, "r/read_test.go": read_test(body, imports)}, path), ["TestRead"])
+        # A Glob or read of another file is no read of this one: the Glob's own test is not changed.
+        glob = {**READ_PKG, "r/glob_test.go": 'package r\n\nimport (\n\t"path/filepath"\n\t"testing"\n)\n\n'
+                'func TestGlob(t *testing.T) { _, _ = filepath.Glob("*.go") }\n\n'
+                'func TestBak(t *testing.T) { _, _ = filepath.Glob("cases.txt.bak") }\n'}
+        self.assertEqual(self.reach(glob), ["TestRead"])
+        # Through package code: the tests reaching the reading function count.
+        pkgread = {**READ_PKG, "r/r.go": 'package r\n\nimport "os"\n\nfunc other() int { return 1 }\n\n'
+                   'func load() []byte {\n\tb, _ := os.ReadFile("cases.txt")\n\treturn b\n}\n',
+                   "r/read_test.go": read_test("_ = load()", '"fmt"')}
+        self.assertEqual(self.reach(pkgread), ["TestRead"])
+        # A test reading what a reader left in a package var is changed too.
+        stash = {**READ_PKG, "r/read_test.go": read_test('cases, _ = os.ReadFile("cases.txt")') + "\nvar cases []byte\n",
+                 "r/use_test.go": 'package r\n\nimport "testing"\n\nfunc TestUse(t *testing.T) { _ = cases }\n'}
+        self.assertEqual(self.reach(stash), ["TestRead", "TestUse"])
+        # Another package reading the file by its path narrows to its own reader.
+        other = {**READ_PKG, "w/w.go": "package w\n",
+                 "w/w_test.go": read_test('b, _ := os.ReadFile("../r/cases.txt")\n\t_ = b').replace("package r", "package w"),
+                 "w/x_test.go": 'package w\n\nimport "testing"\n\nfunc TestX(t *testing.T) {}\n'}
+        self.assertEqual(self.reach(other, pkg="w"), ["TestRead"])
+
+    def test_any_other_read_is_every_test(self):
+        # REQ: MUT-read-reach
+        for name, files in (
+                ("package-level code", {"r/init_test.go": 'package r\n\nimport "os"\n\nvar cases, _ = os.ReadFile("cases.txt")\n'}),
+                ("an init", {"r/init_test.go": 'package r\n\nimport "os"\n\nfunc init() { _, _ = os.ReadFile("cases.txt") }\n'}),
+                ("TestMain", {"r/main_test.go": 'package r\n\nimport (\n\t"os"\n\t"testing"\n)\n\n'
+                              'func TestMain(m *testing.M) { _, _ = os.ReadFile("cases.txt"); os.Exit(m.Run()) }\n'}),
+                ("a variable path", {"r/read_test.go": read_test('p := "cases.txt"\n\t_, _ = os.ReadFile(p)')}),
+                ("a const path", {"r/read_test.go": read_test('_, _ = os.ReadFile(casesFile)') + 'const casesFile = "cases.txt"\n'}),
+                ("a Join over a variable", {"r/read_test.go": read_test('d := "."\n\t_, _ = os.ReadFile(filepath.Join(d, "cases.txt"))',
+                                                                         '"os"\n\t"path/filepath"')}),
+                ("a table of paths", {"r/read_test.go": read_test('for _, p := range []string{"cases.txt"} {\n\t\t_, _ = os.ReadFile(p)\n\t}')}),
+                ("an unrecognised read", {"r/read_test.go": read_test('_, _ = os.OpenFile("cases.txt", os.O_RDONLY, 0)')}),
+                ("ioutil", {"r/read_test.go": read_test('_, _ = ioutil.ReadFile("cases.txt")', '"io/ioutil"')}),
+                ("a child process", {"r/read_test.go": read_test('_, _ = exec.Command("cat", "cases.txt").Output()', '"os/exec"')}),
+                ("os bound to another import", {"r/read_test.go": read_test('_, _ = os.ReadFile("cases.txt")', 'os "example.invalid/fakeos"')}),
+                ("a directory open", {"r/testdata/x.txt": "", "r/read_test.go": read_test('_, _ = os.ReadDir("testdata")\n\t_, _ = os.ReadFile("testdata/x.txt")')}),
+                ("an embed too", {"r/e.go": 'package r\n\nimport _ "embed"\n\n//go:embed cases.txt\nvar c string\n'}),
+                ("no reader at all", {"r/read_test.go": read_test('_, _ = os.ReadFile("cases.txt.bak")')}),
+                ("a reader in an unbuilt file", {"r/r.go": 'package r\n\nfunc other() int { return 1 }\n',
+                                                 "r/x_other.go": '//go:build vision_onnx\n\npackage r\n\nimport "os"\n\n'
+                                                 'func load() { _, _ = os.ReadFile("cases.txt") }\n',
+                                                 "r/read_test.go": read_test("load()", '"fmt"')}),
+                ("no inotify to watch the run", {}),
+                ("a linked file", {})):
+            with self.subTest(name):
+                files = {**READ_PKG, **files}
+                if name == "no inotify to watch the run":
+                    with mock.patch.object(mutgate, "_inotify", lambda: None):
+                        self.assertIsNone(self.reach(files))
+                    continue
+                if name == "a linked file":
+                    with tempfile.TemporaryDirectory() as d, DataFiles.tree(None, d, files):
+                        (pathlib.Path(d) / "broker/r/link.go").symlink_to(pathlib.Path(d) / "broker/r/r.go")
+                        self.assertIsNone(mutgate.head_tests({"broker/r/cases.txt": None}, "r"))
+                    continue
+                path = "broker/r/testdata/x.txt" if name == "a directory open" else "broker/r/cases.txt"
+                self.assertIsNone(self.reach(files, path))
+
+    def test_an_unnamed_file_changes_no_test(self):
+        # REQ: MUT-unnamed-data
+        # #6697: broker/drone/sitl/build.sh sits under the drone package, and only a comment and a report
+        # message of a sitl-tagged test mention it. No literal names it, so no read call reaches it: no
+        # changed test, and the whole suite runs with it watched (record_for), so a run-time read fails.
+        sitl = ('//go:build sitl\n\n// Built by sitl/build.sh.\npackage r\n\nimport "testing"\n\n'
+                'func TestSim(t *testing.T) { t.Fatal("build SITL with broker/r/sitl/build.sh") }\n')
+        files, path = {**READ_PKG, "r/sitl/build.sh": "x\n", "r/sim_sitl_test.go": sitl, "r/notes.txt": "x\n",
+                       "r/testdata/x.txt": "x\n", "r/testdata/sub/y.txt": "x\n"}, "broker/r/sitl/build.sh"
+        self.assertEqual(self.reach(files, path), [])
+        with tempfile.TemporaryDirectory() as d, DataFiles.tree(None, d, files):
+            self.assertEqual(mutgate.data_owner(path), "r")
+            self.assertEqual(mutgate.narrowing("r", path), ("read", {}))
+            runs = []
+
+            def cover(pkg, names, tmp, code=None, watched=(), skip=None):
+                runs.append((names, list(watched), skip))
+                return {}, 1.0, None
+            with mock.patch.object(mutgate, "timed_cover", cover), \
+                    mock.patch.object(mutgate, "merge_base", lambda b, h: "b" * 40), \
+                    mock.patch.object(mutgate, "base_covered", lambda *a: ({}, None)):
+                self.assertIsNone(mutgate.record_for("r", {path: None}, {"r": []}, "", "HEAD~1", d)[2])
+            self.assertEqual(runs, [([], [], None), (None, [], None), (None, [path], [])])
+            # Absent on either side (added or deleted: a listing sees that), a link, or in the package's
+            # own directory or testdata/ (#5779): every test.
+            with mock.patch.object(mutgate, "base_text", lambda mb, p: None):
+                self.assertFalse(mutgate.unnamed("r", path, "b" * 40))
+            with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
+                self.assertTrue(mutgate.unnamed("r", path, "b" * 40))
+            # Each exists at the head and the base and nothing names it, so only its own guard refuses it.
+            for other in ("broker/r/notes.txt", "broker/r/testdata/x.txt", "broker/r/testdata/sub/y.txt"):
+                with self.subTest(other):
+                    self.assertTrue((pathlib.Path(d) / other).is_file())
+                    self.assertEqual(mutgate.read_by("r", other), {})
+                    self.assertFalse(mutgate.unnamed("r", other))
+                    with mock.patch.object(mutgate, "base_text", lambda mb, p: "x\n"):
+                        self.assertFalse(mutgate.unnamed("r", other, "b" * 40))
+            f = pathlib.Path(d) / path
+            f.unlink()
+            self.assertFalse(mutgate.unnamed("r", path))
+            self.assertIsNone(mutgate.head_tests({path: None}, "r"))
+            f.symlink_to(pathlib.Path(d) / "broker/r/r.go")
+            self.assertFalse(mutgate.unnamed("r", path))
+        # Any literal that may name it keeps every test: a read of another file, a variable, a directory.
+        for name, body, imports in (("another file's read", '_, _ = os.ReadFile("sitl/build.sh.bak")', '"os"'),
+                                    ("a variable", 'p := "sitl/build.sh"\n\t_ = p', '"os"'),
+                                    ("its directory", '_, _ = os.ReadDir("sitl")', '"os"')):
+            with self.subTest(name):
+                self.assertIsNone(self.reach({**files, "r/read_test.go": read_test(body, imports)}, path))
+
+    def test_an_unnamed_file_added_or_deleted_is_every_test(self):
+        # REQ: MUT-unnamed-data
+        # Security on #6812: the base side holds the added-file guard. A file added at the head is
+        # absent at the merge base, so base_changed_tests (given mb) reads it as every test, and so does
+        # bases_for; an edit of a file on both sides stays no test.
+        files = {**READ_PKG, "r/sitl/keep.sh": "x\n"}
+        for kind in ("change", "add", "delete"):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.dict(os.environ, {"GOFLAGS": ""}):
+                d = pathlib.Path(d).resolve()
+                path = "broker/r/sitl/build.sh"
+                with DataFiles.tree(None, d, files if kind == "add" else {**files, "r/sitl/build.sh": "x\n"}):
+                    def git(*a):
+                        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                               "-c", "commit.gpgsign=false", *a], cwd=d, check=True,
+                                              capture_output=True, text=True)
+                    git("init", "-q")
+                    git("add", "-A")
+                    git("commit", "-qm", "base")
+                    f = d / path
+                    if kind == "delete":
+                        f.unlink()
+                    else:
+                        f.write_text("y\n")
+                    git("add", "-A")
+                    git("commit", "-qm", "head")
+                    diff = git("diff", "-U0", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "HEAD~1").stdout
+                    tests = mutgate.added_lines(diff)[1]
+                    with mock.patch.object(mutgate, "ROOT", d):
+                        mutgate.read_index.cache_clear()
+                        try:
+                            self.assertEqual(tests, {path: None})
+                            got = mutgate.bases_for(diff, "HEAD~1", "HEAD", tests, ["r"])
+                            self.assertEqual(got, {"r": [] if kind == "change" else None})
+                            if kind == "add":
+                                # The head alone reads no change; only the base's absence widens it.
+                                self.assertEqual(mutgate.head_tests(tests, "r"), [])
+                                self.assertIsNone(mutgate.base_changed_tests(
+                                    mutgate.base_test_lines(diff, mutgate.moved(diff, "HEAD~1", "HEAD")[0]),
+                                    "r", git("rev-parse", "HEAD~1").stdout.strip(), tests))
+                            if kind != "change":
+                                self.assertIsNone(mutgate.changed_tests(tests, "r", got))
+                        finally:
+                            mutgate.read_index.cache_clear()
+
+    def test_the_other_tests_run_watched(self):
+        # REQ: MUT-read-reach
+        # The trace's other half: every test outside the narrowed ones runs with the file watched,
+        # so a read by a path no recognised call holds (a listing, a child process) fails the run.
+        lister = ('package r\n\nimport (\n\t"os"\n\t"strings"\n\t"testing"\n)\n\nfunc TestList(t *testing.T) {\n'
+                  '\tes, _ := os.ReadDir(".")\n\tfor _, e := range es {\n\t\tif strings.HasSuffix(e.Name(), ".txt") {\n'
+                  '\t\t\t_, _ = os.ReadFile(e.Name())\n\t\t}\n\t}\n}\n')
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"GOFLAGS": "", "GOWORK": "off"}):
+            d = pathlib.Path(d).resolve()
+            tree, tmp = d / "tree", d / "tmp"
+            tmp.mkdir()
+            with DataFiles.tree(None, tree, {**READ_PKG, "go.mod": GO_MOD}):
+                watched = ["broker/r/cases.txt"]
+                self.assertIsNone(mutgate.timed_cover("r", None, tmp, watched=watched, skip=["TestRead"])[2])
+                self.assertIn("a test read broker/r/cases.txt at run time",
+                              mutgate.timed_cover("r", None, tmp, watched=watched)[2])
+                (tree / "broker/r/list_test.go").write_text(lister)
+                problem = mutgate.timed_cover("r", None, tmp, watched=watched, skip=["TestRead"])[2]
+                self.assertIn("a test other than TestRead read broker/r/cases.txt at run time", problem)
+                (tree / "broker/r/list_test.go").unlink()
+                # record_for: the narrowed tests, the whole suite, then every other test watched.
+                runs = []
+
+                def cover(pkg, names, tmp, code=None, watched=(), skip=None):
+                    runs.append((names, list(watched), skip))
+                    return {}, 1.0, None
+                with mock.patch.object(mutgate, "timed_cover", cover), \
+                        mock.patch.object(mutgate, "merge_base", lambda b, h: "b" * 40), \
+                        mock.patch.object(mutgate, "base_covered", lambda *a: ({}, None)):
+                    self.assertIsNone(mutgate.record_for("r", {"broker/r/cases.txt": None}, {"r": []}, "", "HEAD~1", tmp)[2])
+                    self.assertEqual(runs, [(["TestRead"], [], None), (None, [], None), (None, watched, ["TestRead"])])
 
 class Plan(unittest.TestCase):
     def test_a_plan_past_the_matrix_limit_names_a_remedy(self):
@@ -5227,6 +5778,115 @@ class RecordDeps(unittest.TestCase):
         self.assertIn("rests on orderProbe in broker/kernel/edge.go, which is no file now", problems[0])
 
 
+class RecordDepsLint(unittest.TestCase):
+    """MUT-record-deps-audit (#6499, L3 on #6498): an entry whose reason cites, as code, another top-level declaration
+    of its own package names it in deps, so an edit to that declaration stales the proof."""
+    # REQ: MUT-record-deps-audit
+
+    SRC, DEP = RecordDeps.SRC, RecordDeps.DEP
+    setUp, waive, records, entry = RecordDeps.setUp, RecordDeps.waive, RecordDeps.records, RecordDeps.entry
+
+    def write(self, reason, deps=None):
+        """A record of one entry for a.go:8 with this reason (and deps), as waive writes it."""
+        self.assertEqual(self.waive().returncode, 0)
+        e = {**self.entry(), "reason": reason, **({"deps": deps} if deps else {})}
+        self.record.write_text(f"# x\n{json.dumps(e)}\n")
+
+    def dep(self, name):
+        return {"file": "broker/netguard/b.go", "func": name,
+                "decl": {"g": Record.digest("func g() int {\nreturn 1\n}"),
+                         "probe": Record.digest("var (\nfirst = 1\nprobe = g()\n)")}[name]}
+
+    def test_an_entry_citing_another_function_without_deps_fails_and_with_its_dep_passes(self):
+        # Acceptance (#6499): a reason naming another function, no deps, fails; the same entry with that dep passes.
+        self.write("the two branches return the same value, as g() always returns 1")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("a.go f 'if x > 1 {' cites g, declared outside its own declaration in broker/netguard/b.go, "
+                      "with no dep naming it", r.stderr)
+        self.assertIn("`mutgate.py waive --dep broker/netguard/b.go:g`", r.stderr)
+        self.write("the two branches return the same value, as g() always returns 1", [self.dep("g")])
+        r = self.records()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # A second cited name needs its own dep.
+        self.write("as g() returns 1 and `probe` is g's value", [self.dep("g")])
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cites probe,", r.stderr)
+        self.assertNotIn("cites g,", r.stderr)
+
+    def test_waive_refuses_a_cited_name_without_its_dep(self):
+        r = self.waive(reason="the two branches return the same value, as g() always returns 1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cites g, declared outside its own declaration in broker/netguard/b.go", r.stderr)
+        self.assertFalse(self.record.exists())
+        r = self.waive("broker/netguard/b.go:g", reason="the two branches return the same value, as g() always returns 1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_prose_members_files_and_the_own_declaration_are_not_citations(self):
+        (self.pkg / "c.go").write_text("package netguard\n\ntype T struct{ probe int }\n\nfunc (T) unrelated() {}\n"
+                                       "\nfunc readAll() {}\n")
+        for reason in ("as g always returns 1 and probe is set once",  # plain lowercase prose words
+                       "t.probe and x.g() are members, not package names; kernel.readAll is another package's",
+                       "the guard at g.go:4 and `g.go` return first",  # file names, in a code span too
+                       "f's `if x > 1` twin returns first, so f() is unchanged"):  # its own declaration
+            with self.subTest(reason):
+                self.write(reason)
+                r = self.records()
+                self.assertEqual(r.returncode, 0, r.stderr)
+        for reason, name, file in (("`probe` holds it", "probe", "b.go"), ("readAll() reads it", "readAll", "c.go"),
+                                   ("T.unrelated does nothing", "T.unrelated", "c.go"),
+                                   ("a T{} has no state", "T", "c.go"), ("as `x := g` shows", "g", "b.go"),
+                                   ("readAll, camel-shaped, is code", "readAll", "c.go")):
+            with self.subTest(reason):
+                self.write(reason)
+                r = self.records()
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"cites {name}, declared outside its own declaration in broker/netguard/{file}", r.stderr)
+
+    def test_a_helper_in_the_entry_s_own_file_is_cited(self):
+        # #6498's shape: chrony.go's proof cites parseTracking, declared in chrony.go itself.
+        (self.pkg / "a.go").write_text(self.SRC + "\nfunc h() int {\n\treturn 1\n}\n")
+        self.write("both branches agree, as h() always returns 1")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cites h, declared outside its own declaration in broker/netguard/a.go", r.stderr)
+        self.record.unlink()
+        r = self.waive("broker/netguard/a.go:h", reason="both branches agree, as h() always returns 1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.records().returncode, 0)
+
+    def test_a_package_file_the_lister_cannot_read_fails_the_record(self):
+        # Fail closed (Security on #6561): no entry names z.go, yet the lint lists every file of the package.
+        self.write("g() returns 1", [self.dep("g")])
+        self.assertEqual(self.records().returncode, 0)
+        (self.pkg / "z.go").write_text("package netguard\n\nfunc {\n")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cannot list the declarations of broker/netguard/", r.stderr)
+        (self.pkg / "z.go").unlink()
+        (self.pkg / "z.go").symlink_to(self.pkg / "b.go")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("symbolic link", r.stderr)
+
+    def test_a_dep_in_any_file_declaring_the_name_satisfies_it(self):
+        # Build-tagged twins: g in b.go and in c.go; a dep on either names it (the other file's edit is its own risk).
+        (self.pkg / "c.go").write_text("//go:build never\n\npackage netguard\n\nfunc g() int {\n\treturn 1\n}\n")
+        self.write("g() returns 1", [self.dep("g")])
+        r = self.records()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.write("g() returns 1", [{**self.dep("g"), "file": "broker/netguard/c.go"}])
+        r = self.records()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.write("g() returns 1")
+        r = self.records()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("cites g, declared outside its own declaration in broker/netguard/b.go, broker/netguard/c.go",
+                      r.stderr)
+
+
 class MutantScope(unittest.TestCase):
     """MUT-waiver-mutant-scope (#5792, Security on #5774): a waiver waives the one mutant it proves, never
     every mutant of its kind on its line."""
@@ -6235,7 +6895,8 @@ class Workflow(unittest.TestCase):
 
     def test_mutgate_runs_only_on_touched_tier_a_packages(self):
         on = self.text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertEqual(on.strip(), "pull_request:")
+        # CI-mutgate-after-ci (#6569): called from ci.yml's pull-request-only `mutgate` job (tests/test_workflows.py).
+        self.assertEqual(on.strip(), "workflow_call:")
         claimed = job(self.text, "claimed")
         self.assertIn('python3 -I tools/mutgate.py claimed --git "$BASE" --json', claimed)
         # The base is the merge commit's first parent, checked in both jobs, never the event's base sha.

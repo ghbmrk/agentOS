@@ -154,8 +154,8 @@ LANE_GATE_LINES = [
     "  pull_request_target:",
     "    types: [opened, synchronize, reopened, edited]",
     "concurrency:",
-    "  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
-    "  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 }}",
+    "  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'head' || format('run-{0}', github.run_id) }}",
+    "  cancel-in-progress: ${{ (startsWith(github.event_name, 'pull_request') || github.event_name == 'push' && github.ref == 'refs/heads/main') && github.run_attempt == 1 }}",
     "permissions:",
     "  contents: read",
     "jobs:",
@@ -209,6 +209,9 @@ PREMERGE_LINES = [
     '        type: number',
     'permissions:',
     '  contents: read',
+    'env:',
+    '  GOTOOLCHAIN: local',
+    '  GOWORK: "off"',
     'concurrency:',
     "  group: premerge-${{ github.event.pull_request.number || ((contains(github.event.comment.body, 'Verdict:') || contains(github.event.changes.body.from, 'Verdict:')) && github.event.issue.number) || github.event.workflow_run.pull_requests[0].number || inputs.pr || github.run_id }}",
     '  cancel-in-progress: false',
@@ -217,7 +220,7 @@ PREMERGE_LINES = [
     '    name: premerge-gate',
     "    if: (github.event_name == 'pull_request_target' && github.event.action != 'closed') || (github.event.issue.pull_request && (contains(github.event.comment.body, 'Verdict:') || contains(github.event.changes.body.from, 'Verdict:'))) || github.event.workflow_run.pull_requests[0] || github.event_name == 'workflow_dispatch'",
     '    runs-on: ubuntu-24.04',
-    '    timeout-minutes: 5',
+    '    timeout-minutes: 8 # the records read (PREMERGE-records-merge) takes up to 90 s a side',
     '    environment: premerge # deployment branches: main only; holds PREMERGE_APP_KEY',
     '    outputs:',
     '      merge-head: ${{ steps.gate.outputs.merge-head }}',
@@ -235,6 +238,10 @@ PREMERGE_LINES = [
     '        with:',
     '          fetch-depth: 0 # the merge base with the PR head',
     '          persist-credentials: false',
+    '      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0',
+    '        with:',
+    '          go-version: "1.26.11" # = broker/go.mod\'s toolchain line',
+    '          cache: false',
     '      - name: premerge App token',
     '        id: app',
     "        if: vars.PREMERGE_APP_CLIENT_ID != ''",
@@ -463,28 +470,29 @@ INTAKE_LINES = [
     "    types: [opened, edited, labeled, unlabeled]",
     "permissions:",
     "  contents: read",
-    "concurrency:",
-    "  group: intake-${{ github.event.issue.number }}",
-    "  cancel-in-progress: false",
     "jobs:",
     "  intake:",
     "    if: >-",
     "      contains(fromJSON('[\"OWNER\", \"MEMBER\", \"COLLABORATOR\"]'), github.event.issue.author_association)",
     "      && (contains(github.event.issue.labels.*.name, 'work-item') || github.event.label.name == 'work-item')",
+    "    concurrency:",
+    "      group: intake",
+    "      cancel-in-progress: false",
     "    runs-on: ubuntu-24.04",
     "    timeout-minutes: 5",
     "    permissions:",
     "      contents: read",
-    "      issues: write # the intake comment on this issue",
+    "      issues: write # the intake comments",
+    "      actions: read # the newest successful intake run, where the sweep's window starts",
     "    steps:",
     "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2",
     "        with:",
     "          persist-credentials: false",
-    "      - name: Comment on the issue while it cannot render (tools/board.py intake)",
+    "      - name: Comment on each work item while it cannot render (tools/board.py intake --sweep)",
     "        env:",
     "          GITHUB_TOKEN: ${{ github.token }}",
     "          ISSUE: ${{ github.event.issue.number }}",
-    '        run: python3 -I tools/board.py intake --repo "$GITHUB_REPOSITORY" --issue "$ISSUE"',
+    '        run: python3 -I tools/board.py intake --repo "$GITHUB_REPOSITORY" --issue "$ISSUE" --sweep',
 ]
 
 
@@ -637,7 +645,7 @@ def workflow_runners(text):
     starts = top.get("jobs", [])
     if len(starts) != 1 or lines[starts[0]].rstrip(SP) != "jobs:":
         return {}, problems + ["needs one block `jobs:`"]
-    jobs, job, key = {}, None, None
+    jobs, job, key, called = {}, None, None, set()
     for l in lines[starts[0] + 1:]:
         indent = len(l) - len(l.lstrip(SP))
         body = re.split(r" +#", l.strip(SP), maxsplit=1)[0]
@@ -665,6 +673,10 @@ def workflow_runners(text):
             key = m.group(1)
             if key == "runs-on":
                 jobs[job].append(m.group(2) or "")
+            elif key == "uses" and LOCAL_CALL.fullmatch(m.group(2) or "") and job not in called:
+                # CI-mutgate-after-ci (#6569): a workflow file in this directory, whose own jobs this reader
+                # checks as it checks every file here; any other reusable workflow's runs-on it cannot see.
+                called.add(job)
             elif key == "uses":
                 problems.append("%s: calls a reusable workflow, whose runs-on this cannot see" % job)
         elif indent > 4 and job and key:
@@ -675,9 +687,15 @@ def workflow_runners(text):
     if not jobs:
         problems.append("no jobs")
     for job, runs in jobs.items():
-        if runs != [RUNNER]:
+        if job in called:
+            if runs:
+                problems.append("%s: calls a workflow and names a runner" % job)
+        elif runs != [RUNNER]:
             problems.append("%s: runs-on %r, must be exactly [%r]" % (job, runs, RUNNER))
     return jobs, problems
+
+
+LOCAL_CALL = re.compile(r"\./\.github/workflows/[a-z0-9-]+\.yml")
 
 
 IMAGE_STEP = (
@@ -735,12 +753,16 @@ def cache_key_problems(text):
 SUPERSEDE_LINES = [
     "concurrency:",
     "  group: ${{ github.workflow }}-${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 && "
-    "format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
-    "  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 }}",
+    "format('pr-{0}', github.event.pull_request.number) || "
+    "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'head' || format('run-{0}', github.run_id) }}",
+    "  cancel-in-progress: ${{ (startsWith(github.event_name, 'pull_request') || github.event_name == 'push' && github.ref == 'refs/heads/main') && github.run_attempt == 1 }}",
 ]
 SUPERSEDE = ["trusted-base.yml", "lane-gate.yml", "word-budget.yml", "formal.yml", "keycheck.yml",
              "ci.yml", "assurance.yml", "vulncheck.yml", "image.yml", "infer-real.yml", "vision-real.yml",
-             "testkit.yml", "enforcer-image.yml", "camnode-image.yml", "drone-sitl.yml", "mutgate.yml"]
+             "testkit.yml", "enforcer-image.yml", "camnode-image.yml", "drone-sitl.yml"]
+# CI-mutgate-after-ci (#6569): a workflow that only ci.yml calls runs inside ci's run, under ci's group; a block of
+# its own would share ci's `github.workflow` name and wait on the run that called it, so it carries none.
+CALLED_BY_CI = {"mutgate.yml"}
 # premerge.yml queues its runs on purpose (its record handling) and never cancels one.
 KEEPS_EVERY_RUN = {"premerge.yml"}
 
@@ -910,6 +932,42 @@ def head_guard_problems(text):
     return []
 
 
+# CI-mutgate-after-ci (#6569): mutgate.yml is called only from ci.yml's `mutgate` job, which needs every other ci job,
+# so a head whose ci fails takes no mutgate runner; it runs on a pull request only, as mutgate.yml's own trigger did.
+CALL_LINES = [
+    "  mutgate:",
+    "    needs: [%s]",
+    "    if: ${{ github.event_name == 'pull_request' }}",
+    "    permissions:",
+    "      contents: read",
+    "      pull-requests: read",
+    "    uses: ./.github/workflows/mutgate.yml",
+]
+
+
+def ci_call_problems(ci, called):
+    """Return why mutgate.yml can run before every other ci job passed, or off a pull request; empty when it cannot."""
+    events, problems = workflow_triggers(called)
+    if problems:
+        return problems
+    if events != ["workflow_call"]:
+        return ["mutgate.yml has a trigger besides workflow_call: %r" % events]
+    if re.search(r"^[\"']?concurrency[\"']?\s*:", called, re.M):
+        return ["mutgate.yml sets a concurrency group, which waits on the ci run that called it"]
+    if "\njobs:\n" not in ci:
+        return ["no `jobs:` line in ci.yml"]
+    code = [l for l in ci.split("\njobs:\n", 1)[1].split("\n") if l.strip(SP) and not l.lstrip(SP).startswith("#")]
+    starts = [i for i, l in enumerate(code) if re.match(r"  \S", l)] + [len(code)]
+    ids = [code[i].strip(SP).rstrip(":") for i in starts[:-1]]
+    if ids.count("mutgate") != 1:
+        return ["ci.yml has %d `mutgate` jobs" % ids.count("mutgate")]
+    k = ids.index("mutgate")
+    want = [l % ", ".join(i for i in ids if i != "mutgate") if "%s" in l else l for l in CALL_LINES]
+    if code[starts[k]:starts[k + 1]] != want:
+        return ["ci's mutgate job is not the pinned pull-request call after every other ci job"]
+    return []
+
+
 # CI-SOAK-cap (#1649): the most runners each soak.yml matrix may hold at once.
 SOAK_CAPS = {"fuzz": 3, "soak": 1}
 
@@ -927,6 +985,98 @@ def soak_cap_problems(text):
         if len(caps) != 1 or not re.fullmatch(r"[1-9]\d*", caps[0]) or int(caps[0]) > cap:
             problems.append("%s: max-parallel %r, must be one integer of at most %d" % (job, caps, cap))
     return problems
+
+
+def job_body(text, job):
+    """The lines of `job` in a workflow, up to the next job."""
+    return re.split(r"\n  (?=\S)", text.split("\n  %s:\n" % job, 1)[1], maxsplit=1)[0]
+
+
+# CI-soak-green (#6571): what ci's broker-race installs only for its read audit, not for the tests.
+RACE_AUDIT_ONLY = {"bpftrace"}
+
+
+def soak_env_problems(ci, soak):
+    """Why soak.yml's soak job meets a different test environment than ci's broker-race: a tool
+    broker-race installs that it lacks, a different subordinate-id step, or a different go test
+    timeout. Empty when none."""
+    race, job = job_body(ci, "broker-race"), job_body(soak, "soak")
+    installs = lambda body: set(re.findall(r"apt-get (?:\$APT_OPTS )?install -yq ([\w.-]+)", body))
+    problems = ["soak lacks %s" % p for p in sorted(installs(race) - installs(job) - RACE_AUDIT_ONLY)]
+    sub = "      - name: Subordinate ids for the canary sandbox\n"
+    if sub not in race or sub not in job:
+        problems.append("no subordinate-id step in both")
+    else:
+        step = lambda body: re.split(r"\n      - ", body.split(sub, 1)[1], maxsplit=1)[0].replace(
+            "        if: steps.scope.outputs.race != 'skip'\n", "")
+        if step(race) != step(job):
+            problems.append("subordinate-id steps differ")
+    timeouts = lambda body: re.findall(r"go test [^\n]*?-timeout (\S+)", body)
+    if not timeouts(job) or set(timeouts(job)) != set(timeouts(race)):
+        problems.append("go test timeouts %r, ci's %r" % (timeouts(job), timeouts(race)))
+    # CI-soak-green-fu (#6728): CI makes a test fail, not skip, on a missing tool only where its
+    # AGENTOS_REQUIRE_* key is set, so both test steps set the same keys.
+    names = ("Tests (race detector)", "Soak (full runs, shuffled, until time is up)")
+    tests = [body.split("      - name: %s\n" % n, 1) for body, n in zip((race, job), names)]
+    if any(len(t) < 2 for t in tests):
+        problems.append("no test step named %r in broker-race and %r in soak" % names)
+    else:
+        race_keys, soak_keys = (set(re.findall(r"\b(AGENTOS_REQUIRE_\w+)\s*[:=]", re.split(r"\n      - ", t[1], maxsplit=1)[0]))
+                                for t in tests)
+        problems += ["soak lacks %s" % k for k in sorted(race_keys - soak_keys)]
+        problems += ["broker-race lacks %s" % k for k in sorted(soak_keys - race_keys)]
+    return problems
+
+
+def soak_target_problems(soak, broker):
+    """Soak fuzz matrix entries whose package or Fuzz function is not in broker/; empty when none."""
+    problems = []
+    for pkg, target in re.findall(r"\{ pkg: ([\w/]+), target: (\w+) \}", job_body(soak, "fuzz")):
+        d = broker / pkg
+        src = "".join(f.read_text() for f in d.glob("*_test.go")) if d.is_dir() else ""
+        if not re.search(r"(?m)^func %s\(\w+ \*testing\.F\)" % target, src):
+            problems.append("%s %s" % (pkg, target))
+    return problems
+
+
+# CI-soak-green-fu (#6728): each broker Fuzz function that no soak.yml matrix entry runs, and why.
+# ci's `go test` runs every one's seed corpus; only the matrix fuzzes for hours.
+_SLOT = "reads bytes from outside the trusted base; waits for a soak slot (one 3 h target at a time, #6854)"
+_OLD = "old core, frozen and being deleted (D-139)"
+_MODEL = "a model check of the package's own state over generated operations, not a parser of outside bytes"
+SOAK_UNFUZZED = {
+    "call FuzzCut": _SLOT,
+    "camwire FuzzBundle": _SLOT, "camwire FuzzFrame": _SLOT, "camwire FuzzManifest": _SLOT,
+    "clerk/camera FuzzStatusFrame": _SLOT, "clerk/devslot FuzzWire": _SLOT,
+    "clerk/homekit FuzzAccessoriesJSON": _SLOT, "clerk/homekit FuzzResponse": _SLOT,
+    "clerk/homekit FuzzSessionFrame": _SLOT, "clerk/homekit FuzzSessionRoundTrip": _SLOT,
+    "clerk/homekit FuzzTLV8": _SLOT, "clerk/inbox FuzzPostURL": _SLOT,
+    "clerk/inbox/imapsmtp FuzzPreauth": _SLOT, "clerk/inbox/imapsmtp FuzzServerFraming": _SLOT,
+    "clerk/inbox/imapsmtp FuzzTheFilter": _SLOT, "clerk/seal FuzzParse": _SLOT,
+    "clerk/withings FuzzReassemble": _SLOT, "cmd/agentos-camdecode/camdecode FuzzH264Feed": _SLOT,
+    "cmd/agentos-camdecode/camdecode FuzzThermalFrame": _SLOT, "edgelink FuzzReadFrame": _SLOT,
+    "enforcer/channel FuzzParse": _SLOT, "enforcer/mdns FuzzParse": _SLOT, "enforcer/radio FuzzUp": _SLOT,
+    "enforcer/radio/ble FuzzDecode": _SLOT, "netguard FuzzCheck": _SLOT, "netguard FuzzSourcesRead": _SLOT,
+    "speech FuzzClient": _SLOT, "vision FuzzVisionReply": _SLOT,
+    "grants FuzzApprovals": _OLD, "vault FuzzSlots": _OLD,
+    "localsrv FuzzSessions": _MODEL, "netguard FuzzGatewayPolicy": _MODEL, "test/keydiff FuzzKeyDiff": _MODEL,
+}
+
+
+def soak_coverage_problems(soak, broker, unfuzzed):
+    """Broker Fuzz functions in neither the soak fuzz matrix nor `unfuzzed`, and `unfuzzed`
+    entries that the matrix runs or that name no Fuzz function; empty when none."""
+    found = set()
+    for f in broker.rglob("*_test.go"):
+        rel = f.parent.relative_to(broker)
+        if rel.parts[:1] in (("vendor",), ("third_party",)):
+            continue
+        found |= {"%s %s" % (rel.as_posix(), t) for t in
+                  re.findall(r"(?m)^func (Fuzz\w*)\(\w+ \*testing\.F\)", f.read_text())}
+    matrix = {"%s %s" % m for m in re.findall(r"\{ pkg: ([\w/-]+), target: (\w+) \}", job_body(soak, "fuzz"))}
+    return (["not fuzzed and not listed: %s" % t for t in sorted(found - matrix - set(unfuzzed))]
+            + ["listed but in the matrix: %s" % t for t in sorted(matrix & set(unfuzzed))]
+            + ["listed but no such Fuzz function: %s" % t for t in sorted(set(unfuzzed) - found)])
 
 
 def step_script(text, job, step):
@@ -951,6 +1101,60 @@ def gate_runs(cancelled, result, packages):
     return eval(expr, {"__builtins__": {}}, {"cancelled": cancelled, "result": result, "packages": packages})
 
 
+# CI-apt-timeout (#6581): a stalled mirror held image's stage job in `apt-get update` to its 90-minute
+# timeout. Every apt-get call passes $APT_OPTS, which the workflow sets to these bounds.
+APT_OPTS = "-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+APT_CALL = re.compile(r"\bapt-get\b")
+APT_BOUNDED = re.compile(r"\bapt-get \$APT_OPTS ")
+APT_OTHER = re.compile(r"\b(?:apt|aptitude)\s+(?:-\S+\s+)*(?:update|install|upgrade|full-upgrade|dist-upgrade)\b")
+
+
+def apt_problems(text):
+    """Return each apt call in a workflow that can wait on a mirror without the APT_OPTS bounds; empty when none can.
+    A call is bounded when it reads `apt-get $APT_OPTS ` and the step's env (step, then job, then
+    workflow, as Actions resolves it) sets APT_OPTS to exactly APT_OPTS."""
+    import yaml
+    doc = yaml.safe_load(text) or {}
+    top = doc.get("env") or {}
+    out = []
+    for job, spec in (doc.get("jobs") or {}).items():
+        for n, step in enumerate(spec.get("steps") or []):
+            run = step.get("run") or ""
+            code = [l for l in run.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+            calls = [l for l in code if APT_CALL.search(l) or APT_OTHER.search(l)]
+            if not calls:
+                continue
+            where = "%s step %d (%s)" % (job, n, step.get("name") or "unnamed")
+            env = {**top, **(spec.get("env") or {}), **(step.get("env") or {})}
+            if env.get("APT_OPTS") != APT_OPTS:
+                out.append("%s: APT_OPTS is %r, not the bounds" % (where, env.get("APT_OPTS")))
+            for l in calls:
+                if APT_OTHER.search(l) or len(APT_CALL.findall(l)) != len(APT_BOUNDED.findall(l)):
+                    out.append("%s: unbounded apt call: %s" % (where, l.strip()))
+    return out
+
+
+# image.yml's jobs that read build's release artifacts and run past a failed build (#1984). When build
+# was skipped or cancelled, no artifact exists, so their first step stops with that cause (#6581).
+BUILD_GUARD_JOBS = ("reproduce", "image-vulncheck")
+BUILD_GUARD_IF = "${{ needs.build.result == 'skipped' || needs.build.result == 'cancelled' }}"
+
+
+def build_guard_problems(text):
+    """Return each image.yml artifact consumer whose first step is not the build-result guard; empty when none."""
+    import yaml
+    jobs = (yaml.safe_load(text) or {}).get("jobs") or {}
+    out = []
+    for job in BUILD_GUARD_JOBS:
+        steps = (jobs.get(job) or {}).get("steps") or [{}]
+        first = steps[0]
+        run = first.get("run") or ""
+        if first.get("if") != BUILD_GUARD_IF or (first.get("env") or {}).get("RESULT") != "${{ needs.build.result }}" \
+                or not run.rstrip().endswith("exit 1") or "::error::" not in run:
+            out.append("%s does not stop first on a skipped or cancelled build" % job)
+    return out
+
+
 class WorkflowTest(unittest.TestCase):
     def test_a_pr_push_cancels_the_older_heads_runs(self):
         # CI-cancel-superseded (#5345): every PR-triggered workflow but premerge cancels a
@@ -963,6 +1167,41 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(supersede_problems(f.name, f.read_text()), [])
         self.assertIn("  cancel-in-progress: false", (WORKFLOWS / "premerge.yml").read_text())
 
+    def test_mutgate_runs_only_after_every_ci_job(self):
+        # CI-mutgate-after-ci (#6569): ci.yml calls mutgate.yml from one job that needs every other ci job, on a pull
+        # request only, and nothing else calls it or triggers it; each weakening of that fails the check.
+        ci, called = (WORKFLOWS / "ci.yml").read_text(), (WORKFLOWS / "mutgate.yml").read_text()
+        self.assertEqual(ci_call_problems(ci, called), [])
+        for f in self.files():
+            if f.name != "ci.yml":
+                self.assertFalse(re.search(r"uses:.*workflows/mutgate\.yml", f.read_text()), f.name)
+        self.assertEqual(CALLED_BY_CI, {"mutgate.yml"})
+        needs = next(l for l in ci.split("\n") if l.startswith("    needs: [unit-tests, checks"))
+        ci_edits = {
+            "a ci job dropped from needs": (needs, needs.replace("hostcheck, ", "").replace(", hostcheck", "")),
+            "runs past a failed job": ("    if: ${{ github.event_name == 'pull_request' }}\n    permissions:\n      contents: read\n      pull-requests",
+                                       "    if: ${{ always() && github.event_name == 'pull_request' }}\n    permissions:\n      contents: read\n      pull-requests"),
+            "on every event": ("    if: ${{ github.event_name == 'pull_request' }}\n    permissions:\n      contents: read\n      pull-requests",
+                               "    permissions:\n      contents: read\n      pull-requests"),
+            "a new ci job it does not wait for": ("\n  mutgate:\n", "\n  late:\n    runs-on: ubuntu-24.04\n  mutgate:\n"),
+            "a second caller": ("\n  mutgate:\n", "\n  mutgate:\n    uses: ./.github/workflows/mutgate.yml\n  mutgate:\n"),
+            "no caller": ("    uses: ./.github/workflows/mutgate.yml", "    runs-on: ubuntu-24.04"),
+        }
+        for edit, (old, new) in ci_edits.items():
+            with self.subTest(edit):
+                self.assertIn(old, ci)
+                self.assertTrue(ci_call_problems(ci.replace(old, new, 1), called), edit)
+        on = "on:\n  workflow_call:\n"
+        called_edits = {
+            "also on pull requests": (on, "on:\n  workflow_call:\n  pull_request:\n"),
+            "on pull requests only": (on, "on:\n  pull_request:\n"),
+            "a concurrency group": (on, on + "concurrency:\n  group: x\n"),
+        }
+        for edit, (old, new) in called_edits.items():
+            with self.subTest(edit):
+                self.assertIn(old, called)
+                self.assertTrue(ci_call_problems(ci, called.replace(old, new, 1)), edit)
+
     def test_supersede_check_catches_each_edit(self):
         # CI-cancel-superseded (#5345): a rerun that cancels, a cancelled main push, one group
         # for every PR, a dropped block and a new PR workflow without one all fail.
@@ -971,6 +1210,13 @@ class WorkflowTest(unittest.TestCase):
             "rerun cancels": (cancel, "  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') }}"),
             "always cancels": (cancel, "  cancel-in-progress: true"),
             "push group by sha": (group, group.replace("format('run-{0}', github.run_id)", "github.sha")),
+            # CI-main-supersede: a main rerun back in the main group could cancel the tip's run, a main
+            # group without the ref test could take another branch's push, and one shared by every
+            # event could cancel a schedule or dispatch run.
+            "main rerun in the main group": (group, group.replace("'refs/heads/main' && github.run_attempt == 1 && ", "'refs/heads/main' && ")),
+            "main group any branch": (group, group.replace("github.event_name == 'push' && github.ref == 'refs/heads/main' && ", "github.event_name == 'push' && ")),
+            "main never cancels": (cancel, "  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.run_attempt == 1 }}"),
+            "every event cancels": (cancel, "  cancel-in-progress: ${{ github.run_attempt == 1 }}"),
             # #5348: a rerun back in the PR's group could replace the current head's pending run.
             "rerun in the PR group": (group, group.replace("github.run_attempt == 1 && ", "")),
             "one group": (group, "  group: ${{ github.workflow }}"),
@@ -1002,7 +1248,7 @@ class WorkflowTest(unittest.TestCase):
                 self.assertTrue(supersede_problems("x.yml", plain.replace("jobs:", block + "jobs:")))
         pinned = plain.replace("jobs:", "\n".join(SUPERSEDE_LINES) + "\njobs:")
         self.assertEqual(supersede_problems("x.yml", pinned), ["a PR workflow missing from SUPERSEDE"])
-        self.assertEqual(supersede_problems("mutgate.yml", pinned), [])
+        self.assertEqual(supersede_problems("formal.yml", pinned), [])
         # A PR workflow: `jobs: ` with a trailing space still exposes its jobs, and
         # a jobs line the check cannot find fails (#5348).
         testkit = (WORKFLOWS / "testkit.yml").read_text()
@@ -1019,6 +1265,47 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(supersede_problems("premerge.yml", premerge.replace(
             "\njobs:\n", "\njobs:\n  x:\n    concurrency:\n      group: x\n      cancel-in-progress: true\n", 1)))
 
+    def test_every_apt_call_is_bounded(self):
+        for f in sorted(WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=f.name):
+                self.assertEqual(apt_problems(f.read_text()), [])
+
+    def test_apt_check_catches_each_edit(self):
+        text = (WORKFLOWS / "image.yml").read_text()
+        self.assertIn("sudo apt-get $APT_OPTS update -q\n", text)
+        self.assertIn('  APT_OPTS: "%s"\n' % APT_OPTS, text)
+        mutants = {
+            "bare update": text.replace("sudo apt-get $APT_OPTS update -q\n", "sudo apt-get update -q\n", 1),
+            "bare install": text.replace("sudo apt-get $APT_OPTS install", "sudo apt-get install", 1),
+            "apt, not apt-get": text.replace("sudo apt-get $APT_OPTS update -q\n", "sudo apt update -q\n", 1),
+            "second call on a line": text.replace("sudo apt-get $APT_OPTS update -q\n",
+                                                  "sudo apt-get $APT_OPTS update -q && sudo apt-get install -yq jq\n", 1),
+            "no workflow env": text.replace('  APT_OPTS: "%s"\n' % APT_OPTS, ""),
+            "no retries": text.replace('APT_OPTS: "-o Acquire::Retries=3 ', 'APT_OPTS: "'),
+            "job env clears it": text.replace("\n    env:\n      DISK_NEED_GB:", "\n    env:\n      APT_OPTS: ''\n      DISK_NEED_GB:", 1),
+            "step env clears it": text.replace("      - name: Install staging tools\n",
+                                               "      - name: Install staging tools\n        env:\n          APT_OPTS: ''\n", 1),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(mutant, text)
+                self.assertNotEqual(apt_problems(mutant), [])
+
+    def test_build_consumers_stop_first_on_a_missing_build(self):
+        text = (WORKFLOWS / "image.yml").read_text()
+        self.assertEqual(build_guard_problems(text), [])
+        guard = "        if: %s\n" % BUILD_GUARD_IF
+        self.assertEqual(text.count(guard), len(BUILD_GUARD_JOBS))
+        mutants = {
+            "guard skipped on cancel": text.replace(guard, "        if: ${{ needs.build.result == 'skipped' }}\n", 1),
+            "guard passes": text.replace("the cause is in the stage or build job\" >&2\n          exit 1\n",
+                                         "the cause is in the stage or build job\" >&2\n", 1),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(mutant, text)
+                self.assertNotEqual(build_guard_problems(mutant), [])
+
     def test_triggers_read_as_github_reads_them(self):
         # CI-rerun-guard-rest-fu (#5377): YAML 1.1 reads a plain `on` as true, so a workflow may
         # quote the key; a PR trigger under `on:`, `"on":` or `'on':` needs the pinned block, and a
@@ -1030,8 +1317,8 @@ class WorkflowTest(unittest.TestCase):
                              "\n  push:\n    branches: [main]\n  \"pull_request_review\": {types: [submitted]}\n"]:
                 plain = "name: x\n" + key + ":" + triggers + "permissions:\n  contents: read\njobs:\n"
                 with self.subTest(key=key, triggers=triggers):
-                    self.assertTrue(supersede_problems("mutgate.yml", plain))
-                    self.assertEqual(supersede_problems("mutgate.yml", plain.replace("jobs:", block + "jobs:")), [])
+                    self.assertTrue(supersede_problems("formal.yml", plain))
+                    self.assertEqual(supersede_problems("formal.yml", plain.replace("jobs:", block + "jobs:")), [])
             with self.subTest(key=key, triggers="push"):
                 push = "name: x\n" + key + ":\n  push:\n    paths: [pull_request]\njobs:\n"
                 self.assertEqual(workflow_triggers(push), (["push"], []))
@@ -1071,13 +1358,13 @@ class WorkflowTest(unittest.TestCase):
         # L3 on #5408: a document indented by one space throughout is still one GitHub reads.
         indented = "".join(" " + line for line in plain.splitlines(True))
         self.assertTrue(workflow_triggers(indented)[1])
-        self.assertTrue(supersede_problems("mutgate.yml", indented))
+        self.assertTrue(supersede_problems("formal.yml", indented))
         for name, (old, new) in unread.items():
             with self.subTest(name):
                 self.assertIn(old, plain)
                 text = plain.replace(old, new, 1)
                 self.assertTrue(workflow_triggers(text)[1], name)
-                self.assertTrue(supersede_problems("mutgate.yml", text.replace("jobs:", block + "jobs:")), name)
+                self.assertTrue(supersede_problems("formal.yml", text.replace("jobs:", block + "jobs:")), name)
                 self.assertTrue(supersede_problems("x.yml", text.replace("pull_request", "push")), name)
 
     def test_a_stale_mutgate_run_stops_at_its_first_job(self):
@@ -1175,7 +1462,7 @@ class WorkflowTest(unittest.TestCase):
         plain = "name: x\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n"
         block = "\n".join(SUPERSEDE_LINES) + "\n"
         group, cancel = SUPERSEDE_LINES[1], SUPERSEDE_LINES[2]
-        self.assertEqual(supersede_problems("mutgate.yml", plain.replace("jobs:", block + "jobs:")), [])
+        self.assertEqual(supersede_problems("formal.yml", plain.replace("jobs:", block + "jobs:")), [])
         for edit, new in {
             "second cancel-in-progress": block + "  cancel-in-progress: true\n",
             "second group": block + "  group: shared\n",
@@ -1184,11 +1471,11 @@ class WorkflowTest(unittest.TestCase):
             "missing key": block.replace(cancel + "\n", ""),
         }.items():
             with self.subTest(edit):
-                self.assertTrue(supersede_problems("mutgate.yml", plain.replace("jobs:", new + "jobs:")), edit)
+                self.assertTrue(supersede_problems("formal.yml", plain.replace("jobs:", new + "jobs:")), edit)
         for edit, new in {"reordered": "concurrency:\n" + cancel + "\n" + group + "\n",
                           "comment and blank line inside": "concurrency:\n  # c\n\n" + group + "\n" + cancel + "\n"}.items():
             with self.subTest(edit):
-                self.assertEqual(supersede_problems("mutgate.yml", plain.replace("jobs:", new + "jobs:")), [], edit)
+                self.assertEqual(supersede_problems("formal.yml", plain.replace("jobs:", new + "jobs:")), [], edit)
 
     def test_unread_yaml_names_the_supported_subset(self):
         # Lens R1 on #5408: flow style, an anchor or a tab-indented block fails with the subset the
@@ -1211,8 +1498,8 @@ class WorkflowTest(unittest.TestCase):
             text = plain.replace("jobs:", block + "jobs:").replace(*new) if isinstance(new, tuple) \
                 else plain.replace("jobs:", new + "jobs:")
             with self.subTest(edit):
-                self.assertIn(SUBSET, supersede_problems("mutgate.yml", text), edit)
-        changed = supersede_problems("mutgate.yml", plain.replace("jobs:", block.replace(cancel, "  cancel-in-progress: true") + "jobs:"))
+                self.assertIn(SUBSET, supersede_problems("formal.yml", text), edit)
+        changed = supersede_problems("formal.yml", plain.replace("jobs:", block.replace(cancel, "  cancel-in-progress: true") + "jobs:"))
         self.assertEqual(len(changed), 1)
         self.assertNotIn(SUBSET, changed)
         self.assertIn("cancel-in-progress is 'true', pinned", changed[0])
@@ -1281,6 +1568,9 @@ class WorkflowTest(unittest.TestCase):
             "keys at six": (head, "\n  checks:\n      runs-on: self-hosted\n"),
             "keys at three": (head, "\n  checks:\n   runs-on: self-hosted\n"),
             "reusable workflow": (head, "\n  checks:\n    uses: other/repo/.github/workflows/x.yml@v1\n"),
+            "local call elsewhere": (head, "\n  checks:\n    uses: ./x/.github/workflows/x.yml\n"),
+            "local call and runs-on": (job, job + "    uses: ./.github/workflows/mutgate.yml\n"),
+            "local call twice": (head, "\n  checks:\n    uses: ./.github/workflows/a.yml\n    uses: ./.github/workflows/b.yml\n"),
             "tab": (job, "    runs-on:\tubuntu-24.04\n"),
             "no-break space after the value": (job, "    runs-on: ubuntu-24.04\u00a0\n"),
             "ideographic space after the value": (job, "    runs-on: ubuntu-24.04\u3000\n"),
@@ -1391,6 +1681,20 @@ class WorkflowTest(unittest.TestCase):
         self.assertRegex(on, r"(?m)^\s+workflow_dispatch:")
         self.assertNotRegex(on, r"(?m)^\s+push:")
 
+    def test_trace_commits_only_onto_the_commit_it_read(self):
+        # #6889: generate read 930e692 but commit checked out a newer main (ed7936a) and proposed the
+        # old file as that tree's TRACE.md. The commit job skips when main moved and re-runs on main.
+        commit = (WORKFLOWS / "trace.yml").read_text().split("\n  commit:\n", 1)[1]
+        run = commit.split("run: |\n", 1)[1]
+        guard = 'if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then'
+        self.assertIn(guard, run)
+        skip = run.split(guard, 1)[1].split("\n          fi\n", 1)[0]
+        self.assertIn("gh workflow run trace.yml --ref main", skip)
+        self.assertIn("exit 0", skip)
+        # The guard runs before the file is copied in, committed or pushed.
+        self.assertLess(run.index(guard), run.index('cp "$RUNNER_TEMP/trace/TRACE.md" TRACE.md'))
+        self.assertLess(run.index(guard), run.index("git push"))
+
     def test_no_per_push_metrics_refresh(self):
         # The strict up-to-date rule it served was dropped on 2026-10-15; the daily PR merges as is.
         self.assertFalse((WORKFLOWS / "metrics-refresh.yml").exists())
@@ -1470,6 +1774,9 @@ class WorkflowTest(unittest.TestCase):
         transition = text.split("\n  transition:\n", 1)[1].split("\n  render:\n", 1)[0]
         # It writes, so only collaborator-opened work items reach it, as in intake.yml (#6060).
         self.assertIn("\n      && contains(fromJSON('[\"OWNER\", \"MEMBER\", \"COLLABORATOR\"]'), github.event.issue.author_association)\n", transition)
+        # CI-issue-runs-coalesce: only an event touching state:merged takes a runner; the relation
+        # fails no other edge (tests/test_board.py TransitionTest), so a burst's other events skip.
+        self.assertIn("\n      && (github.event.label.name == 'state:merged' || contains(github.event.issue.labels.*.name, 'state:merged'))\n", transition)
         # The one write is the issue comment naming the problem (#5989).
         self.assertEqual(re.findall(r"(?m)^      ([a-z-]+): write\b", transition), ["issues"])
         self.assertIn('python3 -I tools/board.py transition --repo "$GITHUB_REPOSITORY" --issue "$ISSUE" --label "$LABEL" --action "$ACTION" --comment', transition)
@@ -1583,7 +1890,7 @@ class WorkflowTest(unittest.TestCase):
         # BOARD-INTAKE-wf (#2668, INTAKE-3): each widening or issue-text path fails the pin.
         text = (WORKFLOWS / "intake.yml").read_text()
         run = INTAKE_LINES[-1][len("        run: "):]
-        step = "      - name: Comment on the issue while it cannot render (tools/board.py intake)\n"
+        step = "      - name: Comment on each work item while it cannot render (tools/board.py intake --sweep)\n"
         edits = {
             "comment trigger": ("on:\n  issues:", "on:\n  issue_comment:\n  issues:"),
             "closed type": ("labeled, unlabeled]", "labeled, unlabeled, closed]"),
@@ -1591,8 +1898,9 @@ class WorkflowTest(unittest.TestCase):
             "outsider": ("\"COLLABORATOR\"]", "\"COLLABORATOR\", \"NONE\"]"),
             "any label": ("contains(github.event.issue.labels.*.name, 'work-item')", "true"),
             "pull-requests write": ("      issues: write", "      issues: write\n      pull-requests: write"),
+            "actions write": ("      actions: read", "      actions: write"),
             "contents write": ("      contents: read\n      issues", "      contents: write\n      issues"),
-            "write-all": ("permissions:\n  contents: read\n#", "permissions: write-all\n#"),
+            "write-all": ("permissions:\n  contents: read\njobs:", "permissions: write-all\njobs:"),
             "title in env": ("          ISSUE: ${{ github.event.issue.number }}",
                              "          ISSUE: ${{ github.event.issue.title }}"),
             "body in run": (run, run + ' --note "${{ github.event.issue.body }}"'),
@@ -1603,7 +1911,9 @@ class WorkflowTest(unittest.TestCase):
             "not isolated": ("python3 -I tools", "python3 tools"),
             "no concurrency": ("  cancel-in-progress: false", "  cancel-in-progress: true"),
             "self-hosted": ("runs-on: ubuntu-24.04", "runs-on: self-hosted"),
-            "carriage return in comment": ("# One run at a time", "# One\r    if: false\r# run at a time"),
+            "carriage return in comment": ("# CI-issue-runs-coalesce: one sweep", "# CI-issue-runs-coalesce:\r    if: false\r# one sweep"),
+            "per-issue group": ("      group: intake\n", "      group: intake-${{ github.event.issue.number }}\n"),
+            "no sweep": (" --sweep\n", "\n"),
         }
         for name, (old, new) in edits.items():
             with self.subTest(name):
@@ -1723,7 +2033,7 @@ class WorkflowTest(unittest.TestCase):
         # ASSUMPTIONS.md D13). The mutants job sets them up with broker-race's own step, first.
         want = "Subordinate ids for the canary sandbox"
         race = dict(job_steps((WORKFLOWS / "ci.yml").read_text(), "broker-race"))
-        guard = "        if: steps.scope.outputs.records != 'true'\n"
+        guard = "        if: steps.scope.outputs.race != 'skip'\n"
         self.assertIn(guard, race[want])
         # #4961: `plan` runs a test-only diff's changed tests for their coverage, so it needs it too.
         for job, first in (("mutants", "Gremlins and statement deletions on the package (#4573)"), ("plan", "Shards for each package (#4961)")):
@@ -1731,7 +2041,7 @@ class WorkflowTest(unittest.TestCase):
             names = [n for n, _ in mut]
             self.assertIn(want, names)
             self.assertLess(names.index(want), names.index(first))
-            # broker-race's copy also skips on a records-only change (CI-par-4); the rest is the same.
+            # broker-race's copy also skips on a records-only or race-blind change (CI-par-4, CI-race-scope); the rest is the same.
             self.assertEqual(dict(mut)[want], race[want].replace(guard, "", 1))
 
     def test_mutgate_runs_the_tpm_tests_as_broker_race_does(self):
@@ -1741,7 +2051,7 @@ class WorkflowTest(unittest.TestCase):
         # and a missing swtpm fails the run, as in broker-race, instead of skipping.
         want = "Software TPM for the trusted-host slot (P2-4b)"
         race = dict(job_steps((WORKFLOWS / "ci.yml").read_text(), "broker-race"))
-        guard = "        if: steps.scope.outputs.records != 'true'\n"
+        guard = "        if: steps.scope.outputs.race != 'skip'\n"
         self.assertIn(guard, race[want])
         text = (WORKFLOWS / "mutgate.yml").read_text()
         for job, first in (("mutants", "Gremlins and statement deletions on the package (#4573)"), ("plan", "Shards for each package (#4961)")):
@@ -1778,6 +2088,92 @@ class WorkflowTest(unittest.TestCase):
         for missing in ("\n  fuzz:\n", "\n  soak:\n"):
             with self.subTest(missing=missing):
                 self.assertNotEqual(soak_cap_problems(text.replace(missing, "\n  renamed:\n", 1)), [])
+
+    def test_soak_meets_the_environment_ci_race_tests_need(self):
+        # CI-soak-green (#6571): every soak run from 2026-11-17 to 11-25 failed every full run,
+        # because broker-race had gained tool steps (dnsmasq, subordinate ids) that the soak job
+        # lacked, and CI makes a missing tool fail the test. A step dropped from either side fails here.
+        ci, soak = ((WORKFLOWS / n).read_text() for n in ("ci.yml", "soak.yml"))
+        self.assertEqual(soak_env_problems(ci, soak), [])
+        for bad in (soak.replace("apt-get $APT_OPTS install -yq dnsmasq-base", "true", 1),
+                    soak.replace("      - name: Subordinate ids for the canary sandbox\n", "      - name: ids\n", 1),
+                    soak.replace("--add-subuids 100000-165535", "--add-subuids 1-2", 1),
+                    soak.replace("-count=1 -timeout 25m ./...", "-count=1 ./...", 1)):
+            self.assertNotEqual(soak_env_problems(ci, bad), [])
+        newtool = ci.replace("run: sudo apt-get $APT_OPTS install -yq dnsmasq-base", "run: sudo apt-get $APT_OPTS install -yq newtool", 1)
+        self.assertEqual(soak_env_problems(newtool, soak), ["soak lacks newtool"])
+        # CI-soak-green-fu (#6728, Potency 1 on #6725): a REQUIRE key on one test step and not the other.
+        env = '\n          AGENTOS_REQUIRE_SWTPM: "1"\n'
+        self.assertEqual(soak_env_problems(ci.replace(env, env + '          AGENTOS_REQUIRE_SYSTEMD: "1"\n', 1), soak),
+                         ["soak lacks AGENTOS_REQUIRE_SYSTEMD"])
+        self.assertEqual(soak_env_problems(ci, soak.replace(env, env + '          AGENTOS_REQUIRE_BWRAP: "1"\n', 1)),
+                         ["broker-race lacks AGENTOS_REQUIRE_BWRAP"])
+        self.assertEqual(soak_env_problems(ci, soak.replace(env, "\n", 1)), ["soak lacks AGENTOS_REQUIRE_SWTPM"])
+        inline = "        run: AGENTOS_REQUIRE_IPV6=1 python3 -I ../tools/race_reads.py run"
+        self.assertEqual(soak_env_problems(ci.replace("        run: python3 -I ../tools/race_reads.py run", inline, 1), soak),
+                         ["soak lacks AGENTOS_REQUIRE_IPV6"])
+        self.assertNotEqual(soak_env_problems(ci, soak.replace("      - name: Soak (full runs", "      - name: Run (full runs", 1)), [])
+
+    def test_soak_failures_become_annotations(self):
+        # CI-soak-green (#190): run 54's race failures were readable only from its artifact and step
+        # summary, neither reachable through api.github.com. The soak step also prints each failing
+        # test or package as an `::error::` line; this runs those lines from soak.yml on sample input.
+        lines = (WORKFLOWS / "soak.yml").read_text().splitlines()
+        start = next(i for i, l in enumerate(lines) if "# Also as annotations" in l)
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == '[ "$fails" -eq 0 ]')
+        cmd = "\n".join(l.strip() for l in lines[start:end]).replace("${{ matrix.name }}", "race")
+
+        def annotate(text):
+            with tempfile.TemporaryDirectory() as out:
+                pathlib.Path(out, "failures.txt").write_text(text)
+                return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", cmd], env={"out": out, "PATH": os.environ["PATH"]},
+                                      capture_output=True, text=True, check=True).stdout.splitlines()
+
+        pre = "::error title=soak race::"
+        # L3 of #6747: a test failing in every run must not fill the 10 slots with one line per run, nor
+        # nameless lines (bare FAIL, DATA RACE) push out a test or package that failed once.
+        flaky = "".join(f"run {r}: WARNING: DATA RACE\nrun {r}: --- FAIL: TestFlaky ({r}.25s)\nrun {r}: FAIL\n"
+                        f"run {r}: FAIL\tagentos/a\t3.{r}s\nrun {r}: -test.shuffle 1{r}\n" for r in range(1, 12))
+        got = annotate(flaky + "run 3: --- FAIL: TestOther (0.00s)\nrun 3: FAIL\tagentos/b\t0.1s\n"
+                       "run 3: --- FAIL: TestOther (0.01s)\nrun 4: panic: 100% bad\r\n")
+        self.assertEqual(got, [pre + "--- FAIL: TestFlaky (failed runs: 11)", pre + "FAIL\tagentos/a (failed runs: 11)",
+                               pre + "--- FAIL: TestOther (failed runs: 1)", pre + "FAIL\tagentos/b (failed runs: 1)",
+                               pre + "panic: 100%25 bad%0D (failed runs: 1)"])
+        many = annotate("".join(f"run 1: --- FAIL: TestN{i:02d} (0.00s)\n" for i in range(20)) + "run 2: --- FAIL: TestN19 (0.00s)\n")
+        self.assertEqual(len(many), 10)
+        self.assertEqual(many[0], pre + "--- FAIL: TestN19 (failed runs: 2)")
+        self.assertEqual(annotate("run 1: FAIL\tagentos/c [build failed]\n"), [pre + "FAIL\tagentos/c [build failed] (failed runs: 1)"])
+        self.assertEqual(annotate(""), [])
+        self.assertEqual(annotate("run 1: -test.shuffle 5\nrun 1: WARNING: DATA RACE\nrun 1: FAIL\n"), [])
+
+    def test_soak_fuzz_targets_exist(self):
+        # CI-soak-green (#6571): `mail FuzzParse` outlived broker/mail and failed in 0 s on every run.
+        broker = WORKFLOWS.parent.parent / "broker"
+        soak = (WORKFLOWS / "soak.yml").read_text()
+        self.assertEqual(soak_target_problems(soak, broker), [])
+        bad = soak.replace("          - { pkg: owner,", "          - { pkg: mail, target: FuzzParse }\n          - { pkg: owner,", 1)
+        self.assertEqual(soak_target_problems(bad, broker), ["mail FuzzParse"])
+        bad = soak.replace("target: FuzzParseReply }", "target: FuzzGone }", 1)
+        self.assertEqual(soak_target_problems(bad, broker), ["owner FuzzGone"])
+
+    def test_soak_fuzzes_or_lists_every_fuzz_target(self):
+        # CI-soak-green-fu (#6728, Potency 3 on #6725): 33 broker Fuzz functions, the imapsmtp mail
+        # parsers among them, were in no matrix entry and nothing said so. Each is now fuzzed or listed.
+        broker = WORKFLOWS.parent.parent / "broker"
+        soak = (WORKFLOWS / "soak.yml").read_text()
+        self.assertEqual(soak_coverage_problems(soak, broker, SOAK_UNFUZZED), [])
+        self.assertTrue(all(SOAK_UNFUZZED.values()))
+        entry = "          - { pkg: clerk/inbox/imapsmtp, target: FuzzIMAPReplies }\n"
+        self.assertIn(entry, soak)
+        self.assertEqual(soak_coverage_problems(soak.replace(entry, "", 1), broker, SOAK_UNFUZZED),
+                         ["not fuzzed and not listed: clerk/inbox/imapsmtp FuzzIMAPReplies"])
+        self.assertEqual(soak_coverage_problems(soak, broker, {**SOAK_UNFUZZED, "owner FuzzParseReply": "x"}),
+                         ["listed but in the matrix: owner FuzzParseReply"])
+        self.assertEqual(soak_coverage_problems(soak, broker, {**SOAK_UNFUZZED, "mail FuzzParse": "x"}),
+                         ["listed but no such Fuzz function: mail FuzzParse"])
+        unlisted = dict(SOAK_UNFUZZED)
+        del unlisted["clerk/homekit FuzzTLV8"]
+        self.assertEqual(soak_coverage_problems(soak, broker, unlisted), ["not fuzzed and not listed: clerk/homekit FuzzTLV8"])
 
     def test_steps_finds_steps(self):
         sample = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          x: 1\n      - run: echo\n"
@@ -2357,6 +2753,13 @@ def wf_(name, id=1, status="completed", conclusion="success", path=None, event="
 
 
 class MergeRunTest(unittest.TestCase):
+    def test_a_merge_by_hand_reruns_the_gate_first(self):
+        # PREMERGE-records-merge-fu (#6718): a manual merge hours after the last gate run would merge on that older
+        # records read, so OPERATING section 7 has it dispatch the gate, whose workflow_dispatch input is the PR.
+        ops = (WORKFLOWS.parent.parent / "docs" / "OPERATING.md").read_text().split("\n## 7.", 1)[1]
+        self.assertIn("gh workflow run premerge.yml -f pr=N", ops)
+        self.assertIn("      pr:\n", (WORKFLOWS / "premerge.yml").read_text().split("workflow_dispatch:", 1)[1])
+
     SHA = "b" * 40
     # This run's own jobs (suite 99) are left out whatever their state; an older premerge run's are green.
     GREEN = [run_("checks"), run_("count"), run_("formal", conclusion="skipped"), run_("premerge-gate", suite=7),
