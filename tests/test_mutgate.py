@@ -7272,6 +7272,9 @@ class LintHeld(unittest.TestCase):
     def test_the_wipe_lints_kill_the_deletions_whose_records_retired(self):
         # REQ: MUT-lint-held
         # The acceptance of #6346 on broker itself: each wipe whose record entry this row dropped.
+        # The verdict, not the time budget, is under test (LintHeldFollowUp pins the budget): a loaded CI
+        # runner spent the 30 s run budget and failed this with "no lint verdict" (#7018).
+        from unittest import mock
         sites = [("clerk/run", "gmailsignin.go", "sl, err := clerk.NewAESSealer(k)", "clear(k)"),
                  ("clerk/handoff", "codeseed.go", "plain, err := g.Open(nil, rest[:g.NonceSize()]", "defer clear(plain)"),
                  ("clerk/camera", "store.go", "plain, err := g.Open(nil, make([]byte, g.NonceSize()), ct", "defer clear(plain)")]
@@ -7281,7 +7284,7 @@ class LintHeld(unittest.TestCase):
             at = next(n for n, l in enumerate(lines) if call in l) + 1
             self.assertEqual(lines[at].strip(), wipe, (pkg, fname))
             lines[at] = ""
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(mutgate, LINT_SETUP_SECONDS=1800, LINT_RUN_SECONDS=600):
                 got = mutgate.lint_kills(pkg, [(i, fname, "\n".join(lines).encode())], pathlib.Path(tmp))
             want[i] = ("TestEverySealingKeyIsWipedRightAfterItsSealer" if i == 0
                        else "TestEveryOpenedPlaintextIsWipedOnEveryPath")
