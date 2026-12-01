@@ -190,22 +190,20 @@ func dataExtents(f *os.File, size int64, fn func(off, n int64) error) error {
 	const seekData, seekHole = 3, 4
 	for off := int64(0); off < size; {
 		start, err := f.Seek(off, seekData)
-		if errors.Is(err, syscall.ENXIO) {
-			return nil // only a hole remains
+		if errors.Is(err, syscall.ENXIO) || (err == nil && start >= size) {
+			return nil // only a hole remains before size (the file may have grown)
 		}
 		if errors.Is(err, syscall.EINVAL) {
 			return fn(off, size-off) // no SEEK_DATA support: all data
 		}
+		end := start
+		if err == nil {
+			end, err = f.Seek(start, seekHole)
+		}
 		if err != nil {
 			return err
 		}
-		end, err := f.Seek(start, seekHole)
-		if err != nil {
-			return err
-		}
-		if end > size {
-			end = size
-		}
+		end = min(end, size)
 		if err := fn(start, end-start); err != nil {
 			return err
 		}
@@ -234,7 +232,7 @@ func guestXattrs(p string) string {
 
 func listXattrs(p string) []string {
 	sz, err := syscall.Listxattr(p, nil)
-	if err != nil || sz == 0 {
+	if err != nil {
 		return nil
 	}
 	buf := make([]byte, sz)
@@ -801,7 +799,7 @@ func (c *copier) copyAt(sdir int, sname string, ddir int, dname, rel string) (bo
 		return true, setMeta(fd, &st, self, true)
 	case syscall.S_IFREG:
 		key := [2]uint64{uint64(st.Dev), st.Ino}
-		if prev, ok := c.links[key]; ok && st.Nlink > 1 {
+		if prev, ok := c.links[key]; ok {
 			return false, c.link(prev, ddir, dname) // same inode: owner, mode, xattrs shared
 		}
 		f, err := copyFile(self, ddir, dname, st.Size)
