@@ -136,6 +136,7 @@ func TestKeeperSetupSpeaksTakeFactors(t *testing.T) {
 			t.Fatal("sent a card text the keeper's request cannot hold")
 		}
 	}
+	localui8Kills(t) // MUT-kill-localui-8 (#6772): subtests, so mutgate's targets stay theirs
 }
 
 // keeperRig is a setup page whose card step is CardBox's, with a fake

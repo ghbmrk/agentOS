@@ -24,9 +24,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghbmrk/agentos/broker/enforcer/alert"
 	"github.com/ghbmrk/agentos/broker/enforcer/ap"
 	"github.com/ghbmrk/agentos/broker/enforcer/ap/push"
 	"github.com/ghbmrk/agentos/broker/enforcer/policy"
+	"github.com/ghbmrk/agentos/broker/enforcer/wire"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -189,7 +191,7 @@ func TestEnrolmentHandOverTimesOut(t *testing.T) {
 	if w.Code == http.StatusOK || x.d.book.Owner() == a.Public() || x.d.ap.Replaced() {
 		t.Fatalf("enrolled with an access point that never answered: %d %s", w.Code, w.Body)
 	}
-	if !strings.Contains(w.Body.String(), "did not take the new networks within") {
+	if !strings.Contains(w.Body.String(), handOverStep) {
 		t.Fatalf("not the deadline's refusal: %s", w.Body)
 	}
 	owner := x.apKeys().Owner
@@ -587,6 +589,10 @@ func TestTickPushesOnlyOnChange(t *testing.T) {
 // bareAP is an apNet over the given watchers alone, logging to log.
 func bareAP(log *[]string, mu *sync.Mutex, ws ...watcher) *apNet {
 	d := &Enforcer{dp: deps{Logf: func(s string) { mu.Lock(); *log = append(*log, s); mu.Unlock() }}}
+	var err error
+	if d.alerts, err = alert.New(alert.Config{Send: func(wire.Alert) error { return errNoCore }, Light: &fakeLight{}, Journal: &memJournal{}}); err != nil {
+		panic(err)
+	}
 	n := &apNet{d: d, every: time.Hour, wait: time.Second}
 	n.cond = sync.NewCond(&n.mu)
 	for i, w := range ws {
@@ -594,6 +600,13 @@ func bareAP(log *[]string, mu *sync.Mutex, ws ...watcher) *apNet {
 	}
 	return n
 }
+
+// memJournal is an alert journal held in memory.
+type memJournal struct{ b []byte }
+
+func (j *memJournal) Load() ([]byte, error) { return j.b, nil }
+func (j *memJournal) Append(b []byte) error { j.b = append(j.b, b...); return nil }
+func (j *memJournal) Truncate(n int) error  { j.b = j.b[:n]; return nil }
 
 // NET-3 (#4569): each report is kept for the page and logged when it
 // changes; a push a nudge cut short is neither.
@@ -618,6 +631,10 @@ func TestReportLogsChanges(t *testing.T) {
 		"access point ap0: stalled, 16 session opens waiting: " + push.ErrStalled.Error(), "access point ap0: pushed"}
 	if !slices.Equal(log, want) {
 		t.Fatalf("log:\n%q\nwant\n%q", log, want)
+	}
+	// The stall alone texted the owner (#6017).
+	if got := n.d.alerts.Log(); len(got) != 1 || got[0].Kind != alert.APStalled {
+		t.Fatalf("alerts %+v, want one APStalled", got)
 	}
 }
 

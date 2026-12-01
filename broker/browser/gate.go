@@ -869,16 +869,21 @@ func singleRegular(fi os.FileInfo) bool {
 
 // scanFile withholds and removes an output file (screenshot or download) whose
 // bytes carry a vault value or a detector match. Images and binary formats are
-// scanned as bytes only (K6).
+// scanned as bytes only (K6). A reply that names no file is withheld and
+// removes nothing: joined with "", the path would be the workspace itself
+// (#6168).
 func (g *Gate) scanFile(res Result, what string) Result {
-	p := filepath.Join(g.ws, res.Path)
-	withhold := func(why string) Result {
-		_ = os.Remove(p)
+	withheld := func(why string) Result {
 		return Result{Error: "withheld", Detail: what + " " + why, URL: res.URL, Title: res.Title,
 			RefusedNavigations: res.RefusedNavigations}
 	}
 	if res.Path == "" {
-		return withhold("missing")
+		return withheld("missing")
+	}
+	p := filepath.Join(g.ws, res.Path)
+	withhold := func(why string) Result {
+		_ = os.Remove(p)
+		return withheld(why)
 	}
 	if res.Bytes > MaxDownloadScan {
 		return withhold("too large to scan")
