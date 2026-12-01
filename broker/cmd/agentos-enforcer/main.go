@@ -10,14 +10,17 @@
 //	agentos-enforcer -state DIR -provision CASEFILE -ap-setup SETUPFILE   first boot only
 //	agentos-enforcer -state DIR -channel-pub          print the channel key
 //	agentos-enforcer -state DIR -ap-pub               print the access points' login key
+//	agentos-enforcer -state DIR -pair-pub             print the pairing key devices' secrets are sealed to
 //	agentos-enforcer -state DIR -config FILE          run
 //
 // The case code and the setup network's password (the sticker's) are read
 // from files, never an argument or the environment. The access points
 // are wired (apnet.go, ENF-l-b2 part a), as are the resolver, the pair
-// relay, Wake-on-LAN and the byte caps (ENF-l-b1); ENF-l-b2 parts b and c
-// wire the radios and device secrets, and until then every radio command
-// is refused (noRadio). Its assumptions are in ASSUMPTIONS.md.
+// relay, Wake-on-LAN and the byte caps (ENF-l-b1), and the radio stacks,
+// device secrets and the bulb (radios.go, light.go, ENF-l-b2 part b);
+// ENF-l-b2 part c wires the asserted actions and locks. The binary is also
+// each Go radio stack's process (radios.go). Its assumptions are in
+// ASSUMPTIONS.md.
 package main
 
 import (
@@ -34,17 +37,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/ghbmrk/agentos/broker/enforcer/alert"
 	dnsrun "github.com/ghbmrk/agentos/broker/enforcer/dns/run"
 	"github.com/ghbmrk/agentos/broker/enforcer/mdns"
 	"github.com/ghbmrk/agentos/broker/enforcer/nft/load"
 	"github.com/ghbmrk/agentos/broker/enforcer/offload"
+	"github.com/ghbmrk/agentos/broker/enforcer/radio/ble"
+	"github.com/ghbmrk/agentos/broker/enforcer/radio/confine"
+	"github.com/ghbmrk/agentos/broker/enforcer/radio/thread"
 	"github.com/ghbmrk/agentos/broker/enforcer/traffic"
-	"github.com/ghbmrk/agentos/broker/enforcer/wire"
 	"github.com/ghbmrk/agentos/broker/enforcer/wol"
 )
 
@@ -59,10 +62,32 @@ func init() {
 }
 
 func main() {
+	// A confined start of a radio stack confines itself here and execs
+	// the stack; it never returns (radio ENF-k-5).
+	confine.Trampoline()
+	if stack := stackMain(os.Args[1:]); stack != nil {
+		if err := stack(); err != nil {
+			fmt.Fprintln(os.Stderr, os.Args[1]+":", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "agentos-enforcer:", err)
 		os.Exit(1)
 	}
+}
+
+// stackMain is the Go radio stack args start, run after Trampoline
+// confined it (radios.go); nil for the daemon itself.
+func stackMain(args []string) func() error {
+	switch {
+	case len(args) > 0 && args[0] == bleArg:
+		return func() error { return ble.Main(args[1:]) }
+	case len(args) == 1 && args[0] == thread.AdapterArg:
+		return thread.Adapter
+	}
+	return nil
 }
 
 // getuid is os.Getuid; a test replaces it to see run refuse root.
@@ -76,6 +101,7 @@ func run(args []string) error {
 	pub := fs.Bool("channel-pub", false, "print the enforcer's channel public key (base64) for the core to pin, then exit")
 	apSetup := fs.String("ap-setup", "", "with -provision: the setup network's Wi-Fi password, the sticker's, in this file")
 	apPub := fs.Bool("ap-pub", false, "print the enforcer's SSH public key for the access points' authorized_keys, then exit")
+	pairPub := fs.Bool("pair-pub", false, "print the enforcer's pairing key (base64), which safety-list devices' secrets are sealed to, then exit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -97,6 +123,19 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Println(authorizedKey(s))
+		return nil
+	case *pairPub:
+		// Read only: the daemon makes the key at its first start, as its
+		// own user, so this command never writes a file another user owns.
+		store := fileStore{path: filepath.Join(*state, filePairKey)}
+		if b, err := store.Load(); err != nil || b == nil {
+			return errors.Join(errors.New("no pairing key yet: start the enforcer once first"), err)
+		}
+		k, err := pairingKey(store, nil)
+		if err != nil {
+			return err
+		}
+		fmt.Println(base64.StdEncoding.EncodeToString(k.Recipient().Bytes()))
 		return nil
 	case *pub:
 		k, err := channelKey(fileStore{path: filepath.Join(*state, fileChannelKey)}, nil)
@@ -126,6 +165,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	host, err := newRadioHost(cfg.Radios, func(s string) { logger.Print(s) })
+	if err != nil {
+		return err
+	}
 	d, err := open(cfg, *state, deps{
 		DNS:     resolvers,
 		MDNS:    mdns.Serve,
@@ -136,8 +179,8 @@ func run(args []string) error {
 		Elapsed: bootTime,
 		Fire:    load.Loader{Bin: cfg.Nft},
 		AP:      newPusher(cfg.Layout.APMgmt),
-		Light:   newLogLight(logger),
-		Radio:   noRadio{},
+		Light:   newLight(logger, host, cfg.Radios.Bulb),
+		Radio:   host,
 		Logf:    func(s string) { logger.Print(s) },
 		Listen:  true,
 	})
@@ -145,6 +188,11 @@ func run(args []string) error {
 		return err
 	}
 	defer d.Close()
+	st, err := startStacks(cfg.Radios, host, func(s string) { logger.Print(s) }, confineStart)
+	if err != nil {
+		return err
+	}
+	defer st.close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	// A channel listener that stops for anything but a temporary error
@@ -183,41 +231,6 @@ func run(args []string) error {
 		}
 		d.Tick(ctx)
 	}
-}
-
-// noRadio is the radio host until ENF-l-b2 part b wires slice k's: every command
-// and state read is refused, so the channel answers Failed.
-type noRadio struct{}
-
-func (noRadio) Do(string, wire.Verb, uint8) error { return errors.New("no radio host (ENF-l-b)") }
-func (noRadio) State(string) ([]byte, error)      { return nil, errors.New("no radio host (ENF-l-b)") }
-
-// logLight is the bulb until its driver lands (#4305): a change of
-// colour goes to the enforcer's log. The alerts re-show the light on every
-// change and each minute (Refresh); only a change is a line, so the log
-// keeps the channel's record readable.
-type logLight struct {
-	l  *log.Logger
-	st *lightState
-}
-
-type lightState struct {
-	mu    sync.Mutex
-	shown bool
-	last  alert.Colour
-}
-
-func newLogLight(l *log.Logger) logLight { return logLight{l: l, st: &lightState{}} }
-
-func (l logLight) Show(c alert.Colour) error {
-	l.st.mu.Lock()
-	defer l.st.mu.Unlock()
-	if l.st.shown && l.st.last == c {
-		return nil
-	}
-	l.st.shown, l.st.last = true, c
-	l.l.Printf("light: %d", c)
-	return nil
 }
 
 // provisionFiles is first boot: the case code from caseFile and the setup

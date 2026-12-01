@@ -21,12 +21,14 @@ import (
 
 	"github.com/ghbmrk/agentos/broker/enforcer/alert"
 	"github.com/ghbmrk/agentos/broker/enforcer/channel"
+	"github.com/ghbmrk/agentos/broker/enforcer/devsecret"
 	"github.com/ghbmrk/agentos/broker/enforcer/dns"
 	dnsrun "github.com/ghbmrk/agentos/broker/enforcer/dns/run"
 	"github.com/ghbmrk/agentos/broker/enforcer/enrol"
 	"github.com/ghbmrk/agentos/broker/enforcer/heads"
 	"github.com/ghbmrk/agentos/broker/enforcer/mdns"
 	"github.com/ghbmrk/agentos/broker/enforcer/page"
+	"github.com/ghbmrk/agentos/broker/enforcer/pairseal"
 	"github.com/ghbmrk/agentos/broker/enforcer/policy"
 	"github.com/ghbmrk/agentos/broker/enforcer/wire"
 	"github.com/ghbmrk/agentos/broker/enforcer/wol"
@@ -157,6 +159,12 @@ type Enforcer struct {
 	net       network // network.go: resolver, relays, byte caps
 	ap        *apNet  // apnet.go: the Wi-Fi access points
 
+	// pairKey is the key safety-list devices' secrets are sealed to;
+	// secrets is their store, opened for the passkey in force (nil before
+	// enrolment) and held under pageMu (radios.go, ENF-l-b2 part b).
+	pairKey *pairseal.Key
+	secrets *devsecret.Store
+
 	coreSeen atomic.Int64 // Elapsed at the core's last authenticated line, +1; 0 never
 	// revokeUnsaved: the owner's revocation of the core's key is in force
 	// for this run but its save failed, so the page offers it again.
@@ -229,6 +237,9 @@ func open(cfg Config, dir string, dp deps) (*Enforcer, error) {
 	}
 	if d.cert, err = pageCert(d.store(fileCert), cfg.Name, dp.Now()); err != nil {
 		return nil, fmt.Errorf("page certificate: %w", err)
+	}
+	if d.pairKey, err = pairingKey(d.store(filePairKey), dp.Rand); err != nil {
+		return nil, fmt.Errorf("pairing key: %w", err)
 	}
 	if d.coreCA, err = (d.store(fileCoreCA)).Load(); err != nil {
 		return nil, err
@@ -374,6 +385,10 @@ func (d *Enforcer) Tick(ctx context.Context) {
 	}
 	d.mu.Lock()
 	_, err := d.engine.Tick(now.UnixMilli())
+	if err == nil {
+		// A change that landed may drop a device: its secret goes with it.
+		err = d.pruneSecrets()
+	}
 	d.mu.Unlock()
 	if err != nil {
 		d.dp.Logf("policy: " + err.Error())
@@ -442,6 +457,10 @@ func (d *Enforcer) rebuildPage() error {
 	cert := d.cert
 	d.certMu.Unlock()
 	owner := d.book.Owner()
+	secrets, err := d.openSecrets(owner)
+	if err != nil {
+		return err
+	}
 	pc := page.Config{
 		Name: d.cfg.Name, Owner: owner, Enrol: d.book, CA: cert.Root, CoreCA: d.coreCA,
 		Addrs: d.cfg.Page, Allow: d.cfg.PageAllow, Policy: pagePolicy{d}, Lock: &d.mu,
@@ -451,6 +470,9 @@ func (d *Enforcer) rebuildPage() error {
 	}
 	if len(d.ap.points) > 0 {
 		pc.AccessPoints = pageAPs{d.ap}
+	}
+	if secrets != nil {
+		pc.Secrets = secrets
 	}
 	if d.ch != nil {
 		pc.Channel, pc.Core = d.cut, pageCore{d}
@@ -462,7 +484,7 @@ func (d *Enforcer) rebuildPage() error {
 	d.pageMu.Lock()
 	defer d.pageMu.Unlock()
 	old := d.pageLns
-	d.page, d.pageOwner, d.pageLns = s, owner, nil
+	d.page, d.pageOwner, d.pageLns, d.secrets = s, owner, nil, secrets
 	for _, ln := range old {
 		ln.Close()
 	}
@@ -482,6 +504,46 @@ func (d *Enforcer) rebuildPage() error {
 		}()
 	}
 	return nil
+}
+
+// openSecrets opens the device-secret store for owner, the passkey in
+// force; nil before enrolment, when no change can be signed. Each secret
+// is released only to its device's stack's user (RadioConfig.process).
+// Its Policy is the engine itself: every Store call is made under mu, as
+// the page's are (page.Config.Lock).
+func (d *Enforcer) openSecrets(owner key.PublicKey) (*devsecret.Store, error) {
+	if owner.Alg() != key.AlgES256 {
+		return nil, nil
+	}
+	box, err := newSecretBox(d.pairKey)
+	if err != nil {
+		return nil, err
+	}
+	st, err := devsecret.Open(devsecret.Config{Owner: owner, Key: d.pairKey, Policy: d.engine, Box: box,
+		Disk: d.store(fileSecrets), Process: d.cfg.Radios.process})
+	if err != nil {
+		return nil, fmt.Errorf("device secrets: %w", err)
+	}
+	return st, nil
+}
+
+// pruneSecrets erases the secrets of devices no longer on the safety list
+// and of cancelled changes (devsecret.Store.Prune). The caller holds mu.
+func (d *Enforcer) pruneSecrets() error {
+	d.pageMu.Lock()
+	st := d.secrets
+	d.pageMu.Unlock()
+	if st == nil {
+		return nil
+	}
+	return st.Prune()
+}
+
+// Secrets is the device-secret store in force, for the lifecycle test.
+func (d *Enforcer) Secrets() *devsecret.Store {
+	d.pageMu.Lock()
+	defer d.pageMu.Unlock()
+	return d.secrets
 }
 
 // Page is the page in force, for the lifecycle test.

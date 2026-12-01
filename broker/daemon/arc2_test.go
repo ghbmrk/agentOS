@@ -368,6 +368,7 @@ var enforcerMainRule = struct {
 }{
 	[]string{"kernel/key", "enforcer/alert", "enforcer/channel", "enforcer/dns", "enforcer/dns/run", "enforcer/enrol", "enforcer/heads",
 		"enforcer/mdns", "enforcer/nft", "enforcer/nft/load", "enforcer/offload", "enforcer/page", "enforcer/policy", "enforcer/traffic",
+		"enforcer/devsecret", "enforcer/pairseal", "enforcer/radio", "enforcer/radio/ble", "enforcer/radio/confine", "enforcer/radio/thread",
 		"enforcer/wire", "enforcer/wol", "golang.org/x/sys/unix"},
 	[]string{"net/http", "net/rpc", "net/smtp", "os/exec", "plugin", "unsafe", "C"},
 }

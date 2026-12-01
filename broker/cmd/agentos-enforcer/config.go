@@ -57,6 +57,10 @@ type Config struct {
 	// and each one's admin address and pinned SSH host key. None leaves
 	// enrolment refusing, since nothing would replace the setup network.
 	AP APConfig `json:"ap"`
+	// Radios is the radio stacks and the devices each serves, and the
+	// bulb (radios.go, ENF-l-b2 part b). None starts no stack, and every
+	// radio command fails closed.
+	Radios RadioConfig `json:"radios"`
 
 	zone *time.Location
 }
@@ -150,6 +154,9 @@ func (c *Config) check() error {
 	}
 	if err := c.AP.check(c.Layout); err != nil {
 		return fail("ap: " + err.Error())
+	}
+	if err := c.Radios.check(); err != nil {
+		return fail("radios: " + err.Error())
 	}
 	return nil
 }
