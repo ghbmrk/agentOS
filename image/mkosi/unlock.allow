@@ -369,7 +369,6 @@ stop kmod-static-nodes.service RequiredBy from system.slice
 stop ldconfig.service RequiredBy from system.slice
 stop modprobe@configfs.service RequiredBy from system-modprobe.slice
 stop modprobe@dm_mod.service RequiredBy from system-modprobe.slice
-stop modprobe@drm.service RequiredBy from system-modprobe.slice
 stop modprobe@efi_pstore.service RequiredBy from system-modprobe.slice
 stop modprobe@fuse.service RequiredBy from system-modprobe.slice
 stop modprobe@loop.service RequiredBy from system-modprobe.slice
@@ -479,5 +478,4 @@ stop systemd-update-done.service RequiredBy from system.slice
 stop systemd-user-sessions.service RequiredBy from sysinit.target
 stop systemd-user-sessions.service RequiredBy from system.slice
 stop tmp.mount RequiredBy from system.slice
-stop user.slice RequiredBy from -.slice
 stop usr.mount RequiredBy from -.slice
