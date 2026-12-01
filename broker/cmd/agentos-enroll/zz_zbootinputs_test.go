@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ghbmrk/agentos/broker/bootrefusal"
 	"github.com/ghbmrk/agentos/broker/tpmseal"
 	"github.com/ghbmrk/agentos/broker/tpmseal/swtpm"
 )
@@ -54,17 +55,18 @@ func TestBootInputDefaults(t *testing.T) {
 }
 
 // Setup's hand-off answers why enrollment would refuse the boot before it
-// takes the card's factors, and writes none (#6908): "secureboot" for
-// Secure Boot off, "startup" for a start-up that is not the image's. The
-// page shows each its fixed sentence.
+// takes the card's factors, and writes none (#6908): bootrefusal's word
+// for Secure Boot off, and its word for a start-up that is not the image's.
+// The setup page maps each word to its bootrefusal sentence in
+// broker/localui (sub B's lane), which this test does not reach.
 func TestTakeFactorsRefusesABootEnrollmentWould(t *testing.T) {
 	for _, c := range []struct {
 		log  []byte
 		word string
 	}{
-		{swtpm.BootLog(cmdlineA, "initrd-A", 0), "secureboot"},
-		{swtpm.BootLog(cmdlineA+" init=/bin/sh", "initrd-A", 1), "startup"},
-		{[]byte("not a log"), "startup"},
+		{swtpm.BootLog(cmdlineA, "initrd-A", 0), bootrefusal.WordSecureBootOff},
+		{swtpm.BootLog(cmdlineA+" init=/bin/sh", "initrd-A", 1), bootrefusal.WordStartupNotOurs},
+		{[]byte("not a log"), bootrefusal.WordStartupNotOurs},
 	} {
 		b := newSetupBox(t)
 		noErr(t, os.WriteFile(b.c.eventLog, c.log, 0o600))

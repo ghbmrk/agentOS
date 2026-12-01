@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/ghbmrk/agentos/broker/bootrefusal"
 	"github.com/ghbmrk/agentos/broker/tpmseal"
 	"github.com/ghbmrk/agentos/broker/tpmseal/swtpm"
 )
@@ -34,7 +35,7 @@ func TestKeepTrustedRefusesAnEditedCommandLine(t *testing.T) {
 		if kept, err := r.c.confirmKeep(tk, r.code(), true); err != nil || kept {
 			t.Fatalf("%s: keep trusted gave %v, %v", line, kept, err)
 		}
-		if !r.noted(noteStartupNotOurs) || r.noted(noteKeepTrustedFailed) || r.noted("init=") {
+		if !r.noted(bootrefusal.StartupNotOurs) || r.noted(noteKeepTrustedFailed) || r.noted("init=") {
 			t.Fatalf("%s: notes %q", line, r.notes)
 		}
 		edited()
@@ -85,7 +86,7 @@ func TestSecureBootOffIsNamedToTheOwner(t *testing.T) {
 	if kept, err := r.c.confirmKeep(tk, r.code(), true); err != nil || kept {
 		t.Fatalf("keep trusted gave %v, %v", kept, err)
 	}
-	if !r.noted(noteSecureBootOff) || r.noted(noteStartupNotOurs) || r.noted(noteKeepTrustedFailed) {
+	if !r.noted(bootrefusal.SecureBootOff) || r.noted(bootrefusal.StartupNotOurs) || r.noted(noteKeepTrustedFailed) {
 		t.Fatalf("notes %q", r.notes)
 	}
 

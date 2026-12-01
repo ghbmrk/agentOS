@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ghbmrk/agentos/broker/bootrefusal"
 	"github.com/ghbmrk/agentos/broker/checker"
 	"github.com/ghbmrk/agentos/broker/durable"
 	"github.com/ghbmrk/agentos/broker/egress"
@@ -103,8 +104,8 @@ var (
 	errHostNotSaved = uerr(http.StatusInternalServerError, "could not make this PC trusted; nothing was changed")
 	// A boot tpmseal.SignBoot refuses (#6908): fixed reasons (CH-12), never
 	// the log's text, which the drive's writer may have chosen.
-	errSecureBootOff  = uerr(http.StatusConflict, noteSecureBootOff)
-	errStartupNotOurs = uerr(http.StatusConflict, noteStartupNotOurs)
+	errSecureBootOff  = uerr(http.StatusConflict, bootrefusal.SecureBootOff)
+	errStartupNotOurs = uerr(http.StatusConflict, bootrefusal.StartupNotOurs)
 	// errHostNotDurable: a directory sync failed before the slot change
 	// was decided, so the PC is not trusted (#1558). It comes from either
 	// the vault's sync before the TPM takes the lockout authorization (PIN
@@ -148,14 +149,6 @@ const noteAnchorElsewhere = "This PC has no security chip I can use, so I can't 
 // the rollback check; the detail goes to the log only (UX-45-3).
 const noteTPMSilent = "This PC's security chip didn't respond, so I stayed locked. Restart the PC. If it happens again, move the drive to another PC and unlock there with your passphrase and a code."
 
-// noteKeepTrustedFailed is the owner's notice when "Keep this PC
-// trusted" could not approve the new boot path; the detail goes to the
-// log only (CH-12).
-const (
-	noteSecureBootOff  = "This PC started with Secure Boot off, so I won't trust it to start without your card. Turn Secure Boot back on in its firmware settings, restart, and trust it again."
-	noteStartupNotOurs = "This PC's start-up isn't the one I installed, so I won't trust it to start without your card. If you didn't change it, someone else may have: keep unlocking with your card, and restore my drive from the recovery stick."
-)
-
 // bootRefusal is the owner's fixed reason for a boot SignBoot refused, or
 // nil for any other error.
 func bootRefusal(err error) error {
@@ -168,6 +161,9 @@ func bootRefusal(err error) error {
 	return nil
 }
 
+// noteKeepTrustedFailed is the owner's notice when "Keep this PC
+// trusted" could not approve the new boot path; the detail goes to the
+// log only (CH-12).
 const noteKeepTrustedFailed = "I couldn't keep this PC trusted after its start-up changed. I'm unlocked; to restart without your card, trust this PC again on my Wi-Fi page."
 
 // noteRolledBack is the owner's notice for an old copy of the drive (V6).

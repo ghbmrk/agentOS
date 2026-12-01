@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ghbmrk/agentos/broker/bootrefusal"
 	"github.com/ghbmrk/agentos/broker/clerk/seal"
 	"github.com/ghbmrk/agentos/broker/kernel/secret"
 	"github.com/ghbmrk/agentos/broker/pageca"
@@ -57,8 +58,8 @@ var takeWords = []struct {
 	{errKept, "kept"},
 	// A boot enrollment would refuse (#6908): Secure Boot off, or a start-up
 	// that is not the image's. Before ErrBootPath, which both are.
-	{tpmseal.ErrSecureBootOff, "secureboot"},
-	{tpmseal.ErrBootPath, "startup"},
+	{tpmseal.ErrSecureBootOff, bootrefusal.WordSecureBootOff},
+	{tpmseal.ErrBootPath, bootrefusal.WordStartupNotOurs},
 }
 
 func takeWord(err error) string {
