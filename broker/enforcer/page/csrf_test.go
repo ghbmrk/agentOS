@@ -121,7 +121,7 @@ func attacks(g *rig, other *Server) map[string]func(h http.Handler, method, path
 func TestEveryPostIsGuarded(t *testing.T) {
 	g := fullRig(t)
 	other := fullRig(t)
-	want := []string{"/act", "/approve", "/challenge", "/do", "/enrol/begin", "/enrol/finish", "/enrol/reset"}
+	want := []string{"/act", "/approve", "/challenge", "/do", "/enrol/begin", "/enrol/finish", "/enrol/handover", "/enrol/reset"}
 	got := keys(g.s.posts)
 	slices.Sort(got)
 	if !slices.Equal(got, want) {

@@ -248,6 +248,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Enrol != nil {
 		s.posts["/enrol/begin"] = post{h: s.enrolBegin, enrol: true}
 		s.posts["/enrol/finish"] = post{h: s.enrolFinish, enrol: true}
+		s.posts["/enrol/handover"] = post{h: s.enrolHandover, enrol: true}
 		s.posts["/enrol/reset"] = post{h: s.enrolReset, enrol: true}
 	}
 	return s, nil

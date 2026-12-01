@@ -110,35 +110,46 @@ func (f *fakeAlerts) Raise(k alert.Kind, _ string) (alert.Record, error) {
 }
 
 // accessPoint is slice g's access point as the daemon wires it: the keys
-// and the configuration they render.
+// and the configuration they render. Prepare saves the four networks'
+// passwords; Replace pushes them.
 type accessPoint struct {
-	keys    ap.Keys
-	layout  ap.Layout
-	pushed  []ap.File
-	fail    bool
-	replace int
+	keys     ap.Keys
+	layout   ap.Layout
+	pushed   []ap.File
+	fail     bool
+	replace  int
+	replaced bool
 }
 
-func (a *accessPoint) Replaced() bool { return a.keys.Enrolled() }
+func (a *accessPoint) Replaced() bool { return a.replaced }
 
-func (a *accessPoint) Replace() (Card, error) {
-	if a.fail {
-		return Card{}, errors.New("access point unreachable")
-	}
-	a.replace++
+func (a *accessPoint) Prepare() (Card, error) {
 	if !a.keys.Enrolled() {
 		k := a.keys
 		if err := k.Enrol(); err != nil {
 			return Card{}, err
 		}
-		files, err := ap.Config(policy.Document{}, a.layout, k)
-		if err != nil {
-			return Card{}, err
-		}
-		a.keys, a.pushed = k, files
+		a.keys = k
 	}
 	c, _ := a.keys.NetworkCard(a.layout, policy.NetOwner)
 	return Card{SSID: c.SSID, Shown: c.Shown, QR: c.QR}, nil
+}
+
+func (a *accessPoint) Replace() (Card, error) {
+	if a.fail {
+		return Card{}, errors.New("access point unreachable")
+	}
+	card, err := a.Prepare()
+	if err != nil || a.replaced {
+		return card, err
+	}
+	a.replace++
+	files, err := ap.Config(policy.Document{}, a.layout, a.keys)
+	if err != nil {
+		return Card{}, err
+	}
+	a.pushed, a.replaced = files, true
+	return card, nil
 }
 
 // opens reports whether pw opens any network the access point broadcasts.
@@ -206,14 +217,24 @@ func (g *rig) reopen() {
 	g.b, g.e = b, e
 }
 
-// enrol runs Begin and Finish for a with code.
+// enrol runs Begin and Finish for a with code, and, when Finish asks the
+// owner to join the Owner network first, the hand-over and Finish again
+// with the same tap, as the page does.
 func (g *rig) enrol(a *authenticator, code string) (Result, error) {
 	g.t.Helper()
 	id, msg, err := g.b.Begin(code, a.Public())
 	if err != nil {
 		return Result{}, err
 	}
-	return g.b.Finish(id, a.sign(msg))
+	sig := a.sign(msg)
+	res, err := g.b.Finish(id, sig)
+	if !errors.Is(err, ErrJoinOwner) {
+		return res, err
+	}
+	if err := g.b.Handover(id); err != nil {
+		return Result{}, err
+	}
+	return g.b.Finish(id, sig)
 }
 
 // home is a policy with one device on it.
@@ -803,43 +824,38 @@ func TestRecoveryTextBeforeSave(t *testing.T) {
 	}
 }
 
-// TestStoreFailureKeepsCard (HW-10, NET-4; #4388 item 2): if the book's
-// save fails after the access point replaced the setup network, the
-// answer still carries the Owner network's card, nothing is enrolled, and
-// the case code enrols again from the Owner network, showing the same
-// card. Catches an owner cut off from every network by a failed write.
-func TestStoreFailureKeepsCard(t *testing.T) {
+// TestStoreFailureEnrolsNothing (HW-10, NET-4; #4388 item 2, #6338): if
+// the book's save fails at the enrolment, which comes after the hand-over,
+// nothing is enrolled and the answer carries no card and no word to join
+// a network: the owner reached the page on the Owner network, holding the
+// card the join step showed. The case code then enrols, showing that same
+// card. Catches an enrolment on a failed write, and a retry that sends the
+// owner to join a network they are already on (#4929 R-UX4).
+func TestStoreFailureEnrolsNothing(t *testing.T) {
 	g := newRig(t)
-	setup := g.ap.keys.Setup
 	a := newAuthenticator(t)
 	g.bs.failAt = g.bs.n + 1
 	res, err := g.enrol(a, caseCode)
-	if !errors.Is(err, errStopped) {
-		t.Fatalf("store failure: %v", err)
+	if !errors.Is(err, errStopped) || res != (Result{}) {
+		t.Fatalf("store failure: %+v %v", res, err)
 	}
-	if g.ap.opens(setup) {
-		t.Fatal("fixture: the setup network is still up")
-	}
-	if res.Card.SSID != "Home" || res.Card.QR == "" || res.Recovery != "" {
-		t.Errorf("card not kept: %+v", res)
+	if g.ap.opens(g.ap.keys.Setup) || !g.ap.Replaced() {
+		t.Fatal("fixture: the hand-over did not run")
 	}
 	if g.b.Phase() != Factory || g.b.Owner().Valid() || len(g.alerts.raised) != 0 {
 		t.Fatalf("enrolled on a failed save: phase %s alerts %v", g.b.Phase(), g.alerts.raised)
 	}
-	// A retry that fails again comes from the Owner network, so it carries
-	// no card and no instruction to join it (#4929 R-UX4).
-	g.bs.failAt = g.bs.n + 1
-	if failed, err := g.enrol(a, caseCode); !errors.Is(err, errStopped) || failed != (Result{}) {
-		t.Fatalf("failed retry: %+v %v", failed, err)
-	}
-	if g.b.Phase() != Factory {
-		t.Fatalf("enrolled on a failed retry: %s", g.b.Phase())
-	}
-	again, err := g.enrol(a, caseCode)
+	g.reopen() // a restart between the two changes nothing
+	id, msg, err := g.b.Begin(caseCode, a.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Card != res.Card || len(again.Recovery) != CodeLen || g.b.Owner() != a.Public() {
+	again, err := g.b.Finish(id, a.sign(msg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, _ := g.ap.Prepare()
+	if again.Card != card || len(again.Recovery) != CodeLen || g.b.Owner() != a.Public() {
 		t.Errorf("retry: %+v, owner %v", again, g.b.Owner())
 	}
 }
@@ -1022,25 +1038,6 @@ type teeAlerts struct {
 func (t *teeAlerts) Raise(k alert.Kind, d string) (alert.Record, error) {
 	t.fake.Raise(k, d)
 	return t.real.Raise(k, d)
-}
-
-// TestRetryCardSurvivesRestart (HW-10, ENF-c-7; ENF-c-f3 item 3): whether
-// a failed enrolment is a retry from the Owner network comes from the
-// access point, not from the book's memory, so a restart between two
-// failed enrolments does not show the card and "join it" again. Catches a
-// retry card that comes back after every restart.
-func TestRetryCardSurvivesRestart(t *testing.T) {
-	g := newRig(t)
-	a := newAuthenticator(t)
-	g.bs.failAt = g.bs.n + 1
-	if res, err := g.enrol(a, caseCode); !errors.Is(err, errStopped) || res.Card.SSID != "Home" {
-		t.Fatalf("first failure: %+v %v", res, err)
-	}
-	g.reopen() // the restart: the book forgets what it did
-	g.bs.failAt = g.bs.n + 1
-	if res, err := g.enrol(a, caseCode); !errors.Is(err, errStopped) || res != (Result{}) {
-		t.Fatalf("failure after a restart carries the card again: %+v %v", res, err)
-	}
 }
 
 // TestRotateRecoveryCode (NET-4; ENF-c-f3 item 2): after a recovery whose

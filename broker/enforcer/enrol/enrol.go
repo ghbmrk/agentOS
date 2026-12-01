@@ -2,7 +2,10 @@
 // recovery, NET-2 Hardening, HW-10, D-178; briefs/ENF.md slice c): the
 // setup secret printed inside the case, the first passkey, the recovery
 // code, a replacement passkey after the 10-minute wait, factory reset, and
-// the handover that replaces the setup network with the Owner network.
+// the hand-over that replaces the setup network with the Owner network,
+// in two steps: the Owner network's card first, while the phone is still
+// on the setup network, then the hand-over and the enrolment from the
+// Owner network.
 //
 // It keeps only verifiers of the two codes, never the codes. The case code
 // enrols a passkey only when the enforcer has none: at first boot, or after
@@ -91,6 +94,18 @@ var (
 	ErrNotProvisioned = errors.New("enrol: no case code was provisioned")
 	ErrKept           = errors.New("enrol: the policy is already this passkey's")
 	ErrConfig         = errors.New("enrol: bad config")
+	// ErrJoinOwner is the first step of a first enrolment: nothing is
+	// enrolled yet, and the answer carries the Owner network's card for the
+	// owner to save before the hand-over drops the setup network.
+	ErrJoinOwner = errors.New("enrol: save the Owner Wi-Fi, switch to it, then finish enrolling")
+	// ErrSwitching answers a Finish or a Handover sent while a hand-over
+	// is still pushing: nothing is enrolled and the ticket is kept, since
+	// the phone may still be on a setup network the push is removing.
+	ErrSwitching = errors.New("enrol: the switch to the Owner Wi-Fi is still running; join the Owner Wi-Fi, then finish enrolling")
+	// ErrEnrolled answers the same tap sent again after the enrolment it
+	// finished, whose answer was lost: the passkey is in force, and its
+	// recovery code reached no phone, so the owner makes a new one.
+	ErrEnrolled = errors.New("enrol: this passkey is already enrolled; its recovery code did not reach this phone, so make a new one on the home page")
 )
 
 // Store keeps the book's state across restarts: the enforcer's sealed
@@ -106,14 +121,17 @@ type Card struct {
 	SSID, Shown, QR string
 }
 
-// Network is the access point's side of enrolment (slice g): Replace
-// replaces the setup network with the Owner, Household and Guests networks
-// and pushes the access point's new configuration, so the sticker's
-// password opens nothing, and returns the Owner network's card. Called
-// again once replaced, it changes nothing and returns the same card.
-// Replaced reports whether the setup network is already gone, read from
-// the access point's own state, so it survives a restart of the book.
+// Network is the access point's side of enrolment (slice g). Prepare
+// makes and saves the Owner, Household and Guests networks' passwords,
+// pushes nothing, and returns the Owner network's card; called again it
+// returns the same card. Replace replaces the setup network with those
+// networks and pushes the access point's new configuration, so the
+// sticker's password opens nothing, and returns the same card. Called
+// again once replaced, it changes nothing. Replaced reports whether the
+// setup network is already gone, read from the access point's own state,
+// so it survives a restart of the book.
 type Network interface {
+	Prepare() (Card, error)
 	Replace() (Card, error)
 	Replaced() bool
 }
@@ -211,14 +229,21 @@ type Book struct {
 	// guessing at one never locks the owner out of the other.
 	caseFails, recFails []int64
 	tix                 map[string]*ticket
+	// handing is true while a Handover's push runs, outside mu.
+	handing bool
 }
 
 // ticket is one Begin waiting for its Finish. It is good only for the
-// state that issued it: every save drops all tickets.
+// state that issued it: every save drops all tickets. A ticket whose tap
+// Finish checked at the join step is proved: it is kept for the hand-over
+// and the Finish after it. A ticket whose Finish enrolled is spent: kept
+// only so the same tap sent again, its answer lost, hears ErrEnrolled.
 type ticket struct {
 	pk      key.PublicKey
 	msg     []byte
 	expires int64
+	proved  bool
+	spent   bool
 }
 
 // Normal is a code as the book compares it: letters upper-cased, spaces and
@@ -479,25 +504,29 @@ func (b *Book) Begin(code string, pk key.PublicKey) (id string, msg []byte, err 
 
 // Result is what an enrolment shows the owner once: the new recovery code,
 // and either the Owner network's card (a passkey now in force) or when the
-// replacement applies (a recovery). A Finish that failed after it replaced
-// the setup network still returns the card, with no recovery code, so the
-// owner can join it and enrol again; a retry that fails again returns no
-// card, since the owner reached the page on that network and already has it.
+// replacement applies (a recovery). The join step (ErrJoinOwner) carries
+// the card alone.
 type Result struct {
 	Recovery string
 	Card     Card
 	Due      time.Time // zero unless a recovery is waiting
-	// SetupReplaced is true when this enrolment replaced the setup network:
+	// SetupReplaced is true when this enrolment replaces the setup network:
 	// the first one. After a factory reset the Owner network was already up.
 	SetupReplaced bool
 }
 
 // Finish takes the new passkey's tap over its ticket's message. Each
-// ticket works once. With no passkey in force, the access point drops the
-// setup network first (Network.Replace), and only then does the passkey
-// enrol, so a sticker never outlives an enrolment; a failed handover
-// enrols nothing. With one in force, the replacement waits Wait, and the
-// owner is texted and the page shows it.
+// ticket works once, but for the join step. With no passkey in force the
+// passkey enrols only once the setup network is gone, so a sticker never
+// outlives an enrolment, and only the owner's phone, on the Owner network,
+// hears the answer. While the setup network is up, Finish instead saves
+// the Owner network's password (Network.Prepare) and answers with its card
+// and ErrJoinOwner, enrolling nothing; the ticket is kept, proved, for
+// Handover and for the same tap sent again after it; while Handover's
+// push runs, that tap hears ErrSwitching and the ticket is kept. Sent again
+// after it enrolled, the same tap hears ErrEnrolled. With a passkey in
+// force, the replacement waits Wait, and the owner is texted and the page
+// shows it.
 func (b *Book) Finish(id string, sig []byte) (Result, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -509,16 +538,36 @@ func (b *Book) Finish(id string, sig []byte) (Result, error) {
 	if !t.pk.Verify(t.msg, sig) {
 		return Result{}, ErrProof
 	}
+	if t.spent {
+		// Every save drops every ticket, so a spent one exists only while
+		// its key is the passkey in force.
+		b.tix[id] = t
+		return Result{}, ErrEnrolled
+	}
+	st := b.st
+	if st.Phase != Enrolled && !b.cfg.Network.Replaced() {
+		if b.handing {
+			// The push is running and the setup network may still carry
+			// this request: answer nothing that enrols (ENF-c-7).
+			b.tix[id] = t
+			return Result{}, ErrSwitching
+		}
+		card, err := b.cfg.Network.Prepare()
+		if err != nil {
+			return Result{}, fmt.Errorf("enrol: the Owner Wi-Fi password was not saved, so nothing was enrolled: %w", err)
+		}
+		t.proved, t.expires = true, b.nowMS()+TicketLife.Milliseconds()
+		b.tix[id] = t
+		return Result{Card: card, SetupReplaced: st.Phase == Factory}, ErrJoinOwner
+	}
 	code, rec, err := b.code()
 	if err != nil {
 		return Result{}, err
 	}
-	st := b.st
 	switch st.Phase {
 	case Factory, Reset:
-		// Asked before Replace: a Finish after the setup network is gone
-		// comes from the Owner network, across restarts too (ENF-c-f3).
-		retry := b.cfg.Network.Replaced()
+		// The setup network is gone, so this is the Owner network or the
+		// admin port, and Replace only returns the card (ENF-c-7).
 		card, err := b.cfg.Network.Replace()
 		if err != nil {
 			return Result{}, fmt.Errorf("enrol: the setup network was not replaced, so nothing was enrolled: %w", err)
@@ -527,14 +576,7 @@ func (b *Book) Finish(id string, sig []byte) (Result, error) {
 		st.Phase, st.Owner, st.Recovery = Enrolled, t.pk.Encode(), &rec
 		if err := b.take(&st); err != nil {
 			if !bytes.Equal(b.st.Owner, st.Owner) {
-				if retry {
-					return Result{}, err // the owner is on the Owner network already
-				}
-				// Nothing enrolled, but the setup network is gone: the
-				// card goes back with the error, so the owner can join the
-				// Owner network and enrol again there (Replace returns the
-				// same card).
-				return res, err
+				return Result{}, err // nothing enrolled; the owner already holds the card
 			}
 			// From here the passkey is in force, saved: the failure leaves
 			// the policy to the Keep the page asks for, so the owner still
@@ -543,6 +585,8 @@ func (b *Book) Finish(id string, sig []byte) (Result, error) {
 		}
 		b.raise(alert.Enrolment)
 		res.Recovery = code
+		// take's save dropped every ticket; this one comes back spent.
+		b.tix[id] = &ticket{pk: t.pk, msg: t.msg, expires: b.nowMS() + TicketLife.Milliseconds(), spent: true}
 		return res, nil
 	case Enrolled:
 		due := b.nowMS() + Wait.Milliseconds()
@@ -557,6 +601,43 @@ func (b *Book) Finish(id string, sig []byte) (Result, error) {
 		return Result{Recovery: code, Due: time.UnixMilli(due)}, nil
 	}
 	return Result{}, ErrPhase
+}
+
+// Handover replaces the setup network (Network.Replace: push and wait for
+// every access point) for a ticket Finish proved at the join step, and
+// renews its life so the owner can switch networks and send the tap again.
+// Only such a ticket starts it, so nobody else on the setup network can
+// drop it before the owner has the card. Its answer may never reach the
+// phone, which the push takes off the setup network: the page needs none.
+// A failed push enrols nothing and keeps the ticket for a retry. The push
+// runs without the book's lock, so a Finish sent meanwhile, perhaps still
+// over the setup network, is answered ErrSwitching at once instead of
+// waiting for the push and then enrolling over a network it removed.
+func (b *Book) Handover(id string) error {
+	b.mu.Lock()
+	t, ok := b.tix[id]
+	if !ok || !t.proved || t.expires <= b.nowMS() {
+		b.mu.Unlock()
+		return ErrGone
+	}
+	if b.handing {
+		b.mu.Unlock()
+		return ErrSwitching
+	}
+	b.handing = true
+	b.mu.Unlock()
+	_, err := b.cfg.Network.Replace()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.handing = false
+	if err != nil {
+		return fmt.Errorf("enrol: the setup network was not replaced: %w", err)
+	}
+	// A save while the push ran dropped the ticket, and renewing it then
+	// changes nothing: the owner enrols again with the case code, from the
+	// Owner network.
+	t.expires = b.nowMS() + TicketLife.Milliseconds()
+	return nil
 }
 
 // code makes a recovery code and its verifier.

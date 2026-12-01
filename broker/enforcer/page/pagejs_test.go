@@ -3,6 +3,7 @@ package page
 // REQ: NET-4, NET-2, HW-10
 
 import (
+	"errors"
 	"html/template"
 	"net/http"
 	"net/http/httptest"
@@ -64,7 +65,14 @@ func (g *enrolScreens) enrol(code string) string {
 	if err != nil {
 		g.t.Fatal(err)
 	}
-	res, err := g.book.Finish(id, a.signMsg(msg))
+	sig := a.signMsg(msg)
+	res, err := g.book.Finish(id, sig)
+	if errors.Is(err, enrol.ErrJoinOwner) {
+		if err := g.book.Handover(id); err != nil {
+			g.t.Fatal(err)
+		}
+		res, err = g.book.Finish(id, sig)
+	}
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -106,7 +114,7 @@ func TestPageScript(t *testing.T) {
 	g := newEnrolScreens(t)
 	dir := t.TempDir()
 	factory, page := g.screen(dir, "factory")
-	for _, id := range []string{`id="net-new"`, `id="net-kept"`, `id="net-once"`, `id="rejoin"`, `id="recovery-box"`} {
+	for _, id := range []string{`id="net-join"`, `id="net-new"`, `id="net-kept"`, `id="rejoin"`, `id="finish"`, `id="handover"`, `id="finish-enrol"`, `id="recovery-box"`} {
 		if !strings.Contains(page, id) {
 			t.Errorf("enrolment screen lacks %s", id)
 		}

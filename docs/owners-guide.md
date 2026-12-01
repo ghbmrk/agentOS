@@ -51,9 +51,14 @@ After you type the key once, Windows starts normally again.
 
 Each morning at 8:00 the box texts you one short digest, even on a quiet day, when it says there is nothing else to report. If your phone was off or out of signal, the box keeps trying for the rest of that day and the next. If the box cannot tell whether a digest reached you, it never sends it twice; the next digest says so instead. If the box cannot read its own digest records, it sends you one short line saying so that day, and STATUS shows it until it is fixed. Reply STATUS any time for more.
 
-## If setup ends before you see your Wi-Fi password
+## Your first passkey and the switch to your own Wi-Fi
 
-When you first set up the enforcer, your phone joins the setup Wi-Fi network printed on the sticker. The moment the enforcer takes your passkey, it switches that network off and starts your own networks, so your phone can lose the page before it shows your Owner Wi-Fi password and your recovery code. Your passkey is still set up. Plug a computer, or a phone with an Ethernet adapter, into the enforcer's admin port and open the enforcer's page: its home screen shows every Wi-Fi password. Then choose "Make a new recovery code with your passkey" there, since the first one was never shown to you. <!-- Interim for #6013 UX 1; the two-step enrolment row (#6338) rewords or removes this section. -->
+When you first set up the enforcer, your phone joins the setup Wi-Fi network printed on the sticker. Enrolling your passkey takes two steps, because the setup network goes away in the middle:
+
+1. After the passkey tap, the page shows your Owner Wi-Fi network and its password. Nothing is enrolled yet. Save the network on your phone, then type the password's last four characters, and tap "Switch to this Wi-Fi". The enforcer switches the setup network off and starts your own networks. Your phone may lose the page for a moment.
+2. Join your Owner Wi-Fi, come back to the page, and tap "Finish enrolling". When the page shows your recovery code, your passkey is enrolled. The code is shown once: write it down.
+
+If the page closed in between, open the enforcer's page again, on your Owner Wi-Fi or, if it is not there, the setup Wi-Fi, and read the Status line at its top. If it says "Status: your passkey is enrolled.", open the home page and tap "Make a new recovery code with your passkey", then write the new code down. If it says "Status: no passkey is enrolled.", enrol with the code printed inside the case. If the page says the switch did not finish, the setup Wi-Fi is still on: join it again and switch again.
 
 ## If the enforcer was compromised
 
