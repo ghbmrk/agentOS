@@ -216,11 +216,90 @@ PREMERGE_LINES = [
     "  group: premerge-${{ github.event.pull_request.number || ((contains(github.event.comment.body, 'Verdict:') || contains(github.event.changes.body.from, 'Verdict:')) && github.event.issue.number) || github.event.workflow_run.pull_requests[0].number || inputs.pr || github.run_id }}",
     '  cancel-in-progress: false',
     'jobs:',
-    '  premerge-gate:',
-    '    name: premerge-gate',
+    '  records-plan:',
+    '    name: records-plan',
     "    if: (github.event_name == 'pull_request_target' && github.event.action != 'closed') || (github.event.issue.pull_request && (contains(github.event.comment.body, 'Verdict:') || contains(github.event.changes.body.from, 'Verdict:'))) || github.event.workflow_run.pull_requests[0] || github.event_name == 'workflow_dispatch'",
     '    runs-on: ubuntu-24.04',
+    '    timeout-minutes: 5',
+    '    outputs:',
+    '      read: ${{ steps.plan.outputs.read }}',
+    '      head: ${{ steps.plan.outputs.head }}',
+    '      base: ${{ steps.plan.outputs.base }}',
+    '    permissions:',
+    '      contents: read',
+    '      issues: read',
+    '      pull-requests: read',
+    '    steps:',
+    '      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2',
+    '        with:',
+    '          fetch-depth: 0 # the merge base with the PR head',
+    '          persist-credentials: false',
+    '      - name: Plan the records read (base copy of tools/premerge.py)',
+    '        shell: bash # -eo pipefail: a failed read must stop the step, never read as no records read',
+    '        id: plan',
+    '        env:',
+    '          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr }}',
+    '          REPO: ${{ github.repository }}',
+    '          GH_TOKEN: ${{ github.token }}',
+    '        run: |',
+    '          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "not a PR number: $PR_NUMBER"; exit 1; }',
+    '          gh api "repos/$REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"',
+    '          HEAD_SHA=$(jq -r .head.sha "$RUNNER_TEMP/pr.json")',
+    '          echo "$HEAD_SHA" | grep -Eqx \'[0-9a-f]{40}\'',
+    '          HEAD_REF=$(jq -r .head.ref "$RUNNER_TEMP/pr.json")',
+    '          HEAD_REPO=$(jq -r \'.head.repo.full_name // ""\' "$RUNNER_TEMP/pr.json")',
+    '          [ "$(jq -r .base.ref "$RUNNER_TEMP/pr.json")" = main ] || { echo "base-not-main: no records read"; exit 0; }',
+    '          if [ "$HEAD_REPO" = "$REPO" ] && [ "${HEAD_REF#bot/}" != "$HEAD_REF" ]; then echo "bot PR: no records read"; exit 0; fi',
+    '          git fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head" "+refs/heads/main:refs/remotes/pr/base"',
+    '          git cat-file -e "$HEAD_SHA^{commit}"',
+    '          BASE_SHA=$(git rev-parse --verify refs/remotes/pr/base)',
+    '          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \\',
+    '            --jq \'.[] | {author_association, created_at, updated_at, body}\' | jq -s . > "$RUNNER_TEMP/comments.json"',
+    '          plan=$(python3 -I tools/premerge.py --check "$RUNNER_TEMP/comments.json" "$PR_NUMBER" --records-plan \\',
+    '            --base "$BASE_SHA" "$HEAD_SHA") || true',
+    '          echo "records plan for $HEAD_SHA on $BASE_SHA: $plan"',
+    '          if [ "$plan" = records ]; then',
+    '            printf \'read=yes\\nhead=%s\\nbase=%s\\n\' "$HEAD_SHA" "$BASE_SHA" >> "$GITHUB_OUTPUT"',
+    '          fi',
+    '  records:',
+    '    name: records',
+    '    needs: records-plan',
+    "    if: needs.records-plan.outputs.read == 'yes'",
+    '    runs-on: ubuntu-24.04',
     '    timeout-minutes: 8 # the records read (PREMERGE-records-merge) takes up to 90 s a side',
+    '    outputs:',
+    '      reads: ${{ steps.read.outputs.reads }}',
+    '    permissions: {}',
+    '    steps:',
+    '      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0',
+    '        with:',
+    '          go-version: "1.26.11" # = broker/go.mod\'s toolchain line',
+    '          cache: false',
+    '          token: "" # no token: the toolchain comes from the public download',
+    '      - name: Read the records (base copy of tools/premerge.py and tools/mutgate.py)',
+    '        shell: bash # -eo pipefail: a failed read must stop the step',
+    '        id: read',
+    '        env:',
+    '          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr }}',
+    '          REPO: ${{ github.repository }}',
+    '          HEAD_SHA: ${{ needs.records-plan.outputs.head }}',
+    '          BASE_SHA: ${{ needs.records-plan.outputs.base }}',
+    '        run: |',
+    '          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "not a PR number: $PR_NUMBER"; exit 1; }',
+    '          echo "$HEAD_SHA $BASE_SHA" | grep -Eqx \'[0-9a-f]{40} [0-9a-f]{40}\'',
+    '          git init -q .',
+    '          git fetch -q --no-tags "$GITHUB_SERVER_URL/$REPO" "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head" \\',
+    '            "+refs/heads/main:refs/remotes/pr/base"',
+    '          git cat-file -e "$HEAD_SHA^{commit}"',
+    '          git checkout -q --detach "$BASE_SHA"',
+    '          reads=$(python3 -I tools/premerge.py --records --base "$BASE_SHA" "$HEAD_SHA")',
+    '          printf \'reads=%s\\n\' "$reads" >> "$GITHUB_OUTPUT"',
+    '  premerge-gate:',
+    '    name: premerge-gate',
+    '    needs: [records-plan, records]',
+    "    if: ${{ !cancelled() && ((github.event_name == 'pull_request_target' && github.event.action != 'closed') || (github.event.issue.pull_request && (contains(github.event.comment.body, 'Verdict:') || contains(github.event.changes.body.from, 'Verdict:'))) || github.event.workflow_run.pull_requests[0] || github.event_name == 'workflow_dispatch') }}",
+    '    runs-on: ubuntu-24.04',
+    '    timeout-minutes: 5',
     '    environment: premerge # deployment branches: main only; holds PREMERGE_APP_KEY',
     '    outputs:',
     '      merge-head: ${{ steps.gate.outputs.merge-head }}',
@@ -238,10 +317,6 @@ PREMERGE_LINES = [
     '        with:',
     '          fetch-depth: 0 # the merge base with the PR head',
     '          persist-credentials: false',
-    '      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0',
-    '        with:',
-    '          go-version: "1.26.11" # = broker/go.mod\'s toolchain line',
-    '          cache: false',
     '      - name: premerge App token',
     '        id: app',
     "        if: vars.PREMERGE_APP_CLIENT_ID != ''",
@@ -258,6 +333,8 @@ PREMERGE_LINES = [
     '          REPO: ${{ github.repository }}',
     '          GH_TOKEN: ${{ github.token }}',
     '          STATUS_TOKEN: ${{ steps.app.outputs.token || github.token }}',
+    "          RECORDS: ${{ needs.records.result == 'success' && needs.records.outputs.reads || '{}' }}",
+    '          RECORDS_BASE: ${{ needs.records-plan.outputs.base }}',
     '        run: |',
     '          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "not a PR number: $PR_NUMBER"; exit 1; }',
     '          gh api "repos/$REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"',
@@ -310,8 +387,9 @@ PREMERGE_LINES = [
     '            jq -s . "$RUNNER_TEMP/comments.jsonl" > "$RUNNER_TEMP/comments.json" || exit 1',
     '            onto=$(git merge-base refs/remotes/pr/base "$HEAD_SHA") || exit 1',
     '            bash tools/premerge_runs.sh "$REPO" "$RUNNER_TEMP/pr.json" "$onto" > "$RUNNER_TEMP/runs.json" || exit 1',
+    '            printf \'%s\' "$RECORDS" > "$RUNNER_TEMP/records.json" || exit 1',
     '            exec python3 -I tools/premerge.py --check "$RUNNER_TEMP/comments.json" "$PR_NUMBER" --runs "$RUNNER_TEMP/runs.json" \\',
-    '              --base refs/remotes/pr/base "$HEAD_SHA"',
+    '              --records "$RUNNER_TEMP/records.json" --records-base "${RECORDS_BASE:-none}" --base refs/remotes/pr/base "$HEAD_SHA"',
     '          ) && state=success',
     '          verdict=$out',
     '          out=$(printf \'%s\' "${out:-error}" | tail -n 1 | python3 -I -c \'import sys;s="".join(c for c in sys.stdin.buffer.read().decode(errors="replace") if " " <= c <= "~" or c == "\\u00b7");t=s[:120];i=t.rfind("/") if t.count(" ") < 2 else t.rfind(" ");sys.stdout.buffer.write((t if len(s) <= 120 or s[120] in " /" or i < 0 else t[:i+1].rstrip()).encode())\')',
@@ -2290,7 +2368,7 @@ exit 0
 
 def premerge_script():
     lines = (WORKFLOWS / "premerge.yml").read_text().split("\n")
-    return run_block(lines, lines.index("        run: |") + 1)
+    return run_block(lines, lines.index("        run: |", lines.index("  premerge-gate:")) + 1)
 
 
 def step_argv(lines, run):
@@ -2303,7 +2381,7 @@ def step_argv(lines, run):
 
 def gate_argv():
     lines = (WORKFLOWS / "premerge.yml").read_text().split("\n")
-    return step_argv(lines, lines.index("        run: |"))
+    return step_argv(lines, lines.index("        run: |", lines.index("  premerge-gate:")))
 
 
 def merge_argv():
@@ -2416,7 +2494,8 @@ class PremergeRunTest(unittest.TestCase):
         self.assertEqual(self.run_gate("same", calls=calls), (0, ["success"]))
         q = "api --paginate repos/o/r/actions/runs?%s&per_page=100 --jq .workflow_runs[]"
         self.assertEqual(calls[1:], [q % f"head_sha={a}", q % f"head_sha={b}&event=push", q % f"head_sha={b}&event=schedule"])
-        self.assertRegex(calls[0], r"^-I tools/premerge\.py --check \S+/comments\.json 7 --runs \S+/runs\.json --base refs/remotes/pr/base " + a + "$")
+        self.assertRegex(calls[0], r"^-I tools/premerge\.py --check \S+/comments\.json 7 --runs \S+/runs\.json "
+                         r"--records \S+/records\.json --records-base none --base refs/remotes/pr/base " + a + "$")
 
     @staticmethod
     def open_pr(number, sha, repo):

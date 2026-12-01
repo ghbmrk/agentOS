@@ -6,6 +6,7 @@ records-only step (tests/records_audit.py), which builds no Go.
 """
 import contextlib
 import io
+import json
 import os
 import pathlib
 import re
@@ -402,6 +403,131 @@ class HoldScope(RecordsMerged):
                           ["mutgate: broker/p/MUTANTS-EQUIVALENT: refused by the PR"]))
 
 
+class Secretless(RecordsMerged):
+    """PREMERGE-records-secretless (#7015): the gate takes its records reads from the records job, which holds no token,
+    and never runs mutgate itself; a read the job did not hand it holds as `needs-records error`."""
+
+    def answers(self, answers):
+        def fake(cwd, treeish, tmp, tools=None):
+            side = "own" if tools else "base" if git(self.r, "rev-parse", f"{treeish}^{{tree}}") == \
+                git(self.r, "rev-parse", "main^{tree}") else "merge"
+            return set(answers.get(side, ()))
+        return mock.patch.object(premerge, "_records", fake)
+
+    def gate(self, reads, base="main"):
+        def never(*a, **kw):
+            raise AssertionError("the gate ran a records read itself")
+        with mock.patch.object(premerge, "_records", never):
+            return premerge.records_merged(self.r, "pr", base, premerge.records_given(self.r, reads))
+
+    def test_the_gate_reads_what_the_records_job_read(self):
+        self.write("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 2\n}\n")
+        self.commit("code")
+        for answers, want in (({}, (None, [])),
+                              ({"merge": {PROBLEM}}, ("needs-records broker/p/MUTANTS-EQUIVALENT", [PROBLEM])),
+                              ({"merge": {PROBLEM}, "base": {PROBLEM}}, (None, []))):
+            with self.subTest(answers=answers):
+                with self.answers(answers):
+                    reads = premerge.records_reads(self.r, "pr", "main")
+                    self.assertEqual(premerge.records_merged(self.r, "pr", "main"), want)
+                self.assertEqual(self.gate(reads), want)
+
+    def test_the_prs_own_read_is_keyed_by_its_check(self):
+        self.tool_pr()
+        self.on_main("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 5\n}\n")
+        with self.answers({"own": {PROBLEM}}):
+            reads = premerge.records_reads(self.r, "pr", "main")
+        own = [k for k in reads if " " in k]
+        self.assertEqual(len(own), 1, reads)
+        self.assertIn(git(self.r, "rev-parse", "pr"), own[0])
+        self.assertEqual(self.gate(reads), ("needs-records broker/p/MUTANTS-EQUIVALENT", [PROBLEM]))
+        # the same tree read with base's copy does not answer for the PR's copy
+        self.assertEqual(self.gate({own[0].split(" ")[0]: [], **{k: v for k, v in reads.items() if k not in own}})[0],
+                         "needs-records error")
+
+    def test_a_missing_failed_or_malformed_records_output_holds(self):
+        # The acceptance test: the records job failed or was skipped (the workflow hands `{}`), read another tree, or
+        # handed something that is no list of lines: `needs-records error`.
+        self.write("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 2\n}\n")
+        self.commit("code")
+        with self.answers({}):
+            reads = premerge.records_reads(self.r, "pr", "main")
+        self.on_main("notes.md", "main moves\n")
+        for given in ({}, [], None, "x", {k: "no list" for k in reads}, {k: [1] for k in reads}, reads):
+            with self.subTest(given=given):
+                why, problems = self.gate(given)
+                self.assertEqual(why, "needs-records error")
+                self.assertTrue(all("records job made no read" in p for p in problems), problems)
+
+    def test_a_long_read_is_cut_and_holds(self):
+        self.write("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 2\n}\n")
+        self.commit("code")
+        many = {f"mutgate: broker/p/MUTANTS-EQUIVALENT: problem {i:03} " + "x" * 400 for i in range(150)}
+        with self.answers({"merge": many, "base": many}):
+            reads = premerge.records_reads(self.r, "pr", "main")
+        n, width = premerge.RECORDS_SHOWN
+        self.assertTrue(all(len(v) <= n + 1 and all(len(p) <= width + 60 for p in v) for v in reads.values()))
+        self.assertLess(len(json.dumps(reads)), 128 * 1024)
+        self.assertEqual(self.gate(reads), (None, []))  # main's own red, cut alike, still subtracts
+        with self.answers({"merge": many | {PROBLEM}, "base": many}):
+            reads = premerge.records_reads(self.r, "pr", "main")
+        # the new line sorts past the cut, so only the count line differs from base's: it holds, naming no record
+        self.assertEqual(self.gate(reads)[0], "needs-records error")
+
+
+    def test_the_records_base_is_the_plans_only_when_main_moved_on_from_it(self):
+        planned = git(self.r, "rev-parse", "main")
+        self.on_main("notes.md", "main moves on\n")
+        self.write("notes.md", "the PR\n")
+        pr = self.commit("a PR commit main lacks")
+        for rbase, want in ((planned, planned), (pr, "main"), ("none", "main"), ("-x", "main")):
+            with self.subTest(rbase=rbase):
+                seen = []
+                with contextlib.chdir(self.r), \
+                        mock.patch.object(premerge, "records_merged", lambda c, h, b, r=None: seen.append(b) or (None, [])):
+                    self.assertEqual(CheckRecords.check(self, "--runs", "FILE", "--records", "FILE", "--records-base", rbase,
+                                                        base="main", patch=False)[:2], (0, "same\n"))
+                self.assertEqual(seen, [want])
+
+
+class CheckRecords(unittest.TestCase):
+    """--check's records forms (PREMERGE-records-secretless, #7015)."""
+
+    def check(self, *extra, plan_reads=False, base="HEAD", patch=True):
+        out = io.StringIO()
+        def rm(cwd, head, base, read=None):
+            calls.append((base, read))
+            if read is premerge._plan_read and plan_reads:
+                read("t", None)
+            return ("needs-records error", ["x"]) if read is not None and read is not premerge._plan_read else (None, [])
+        calls = []
+        with mock.patch.object(premerge, "verdict", return_value=("accept", "a" * 40)), \
+                mock.patch.object(premerge, "_named", return_value=None), \
+                mock.patch.object(premerge, "compare", return_value=[]), \
+                mock.patch.object(premerge, "mark_range", return_value=["b.md"]), \
+                mock.patch.object(premerge, "checks_held", return_value=[]), \
+                mock.patch.object(premerge, "records_merged", rm) if patch else contextlib.nullcontext(), \
+                tempfile.NamedTemporaryFile("w", suffix=".json") as f, contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            f.write("[]"), f.flush()
+            args = [a.replace("FILE", f.name) for a in extra]
+            code = premerge.main(["premerge.py", "--check", f.name, "7", *args, "--base", base, "HEAD"])
+        return code, out.getvalue(), calls
+
+    def test_the_plan_asks_for_a_read_only_when_records_merged_reaches_one(self):
+        code, out, calls = self.check("--records-plan", plan_reads=True)
+        self.assertEqual((code, out), (0, "records\n"))
+        self.assertEqual(calls, [("HEAD", premerge._plan_read)])
+        self.assertEqual(self.check("--records-plan")[:2], (1, "none\n"))  # it reads no runs file
+
+    def test_the_gate_form_takes_its_reads_from_the_file(self):
+        code, out, calls = self.check("--runs", "FILE", "--records", "FILE", "--records-base", "none")
+        self.assertEqual((code, out), (1, "needs-records error\n"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "HEAD")  # `none` names no ancestor of base: base
+        self.assertIsNotNone(calls[0][1])
+
+
 class CheckGate(unittest.TestCase):
     def test_check_prints_the_hold_only_where_it_would_print_same(self):
         out = io.StringIO()
@@ -429,12 +555,39 @@ class Workflow(unittest.TestCase):
         self.assertIn('"records"', body)  # it runs `mutgate.py records` on the checkout CI tests
 
 
-    def test_the_gate_job_installs_go_mods_toolchain(self):
+    def job(self, name):
+        wf = (ROOT / ".github/workflows/premerge.yml").read_text()
+        return re.split(r"\n  [a-z-]+:\n", wf.split(f"\n  {name}:\n", 1)[1], maxsplit=1)[0]
+
+    def test_the_records_job_installs_go_mods_toolchain(self):
         wf = (ROOT / ".github/workflows/premerge.yml").read_text()
         want = re.search(r"^toolchain go(\S+)$", (ROOT / "broker/go.mod").read_text(), re.M).group(1)
         self.assertEqual(re.findall(r'go-version: "([^"]+)"', wf), [want])
-        gate = wf.split("\n  premerge-gate:\n", 1)[1].split("\n  merge:\n", 1)[0]
-        self.assertLess(gate.index("actions/setup-go@"), gate.index("id: gate"))
+        records = self.job("records")
+        self.assertLess(records.index("actions/setup-go@"), records.index("--records --base"))
+
+    def test_the_records_job_holds_nothing_and_the_gate_runs_no_records_read(self):
+        # PREMERGE-records-secretless (#7015), the acceptance test: the job that runs mutgate declares no environment,
+        # `permissions: {}`, and names no secret or token; the gate job runs neither mutgate nor a records read.
+        records = self.job("records")
+        self.assertNotRegex(records, r"\n    environment:")
+        self.assertRegex(records, r"\n    permissions: \{\}\n")
+        self.assertNotIn("secrets.", records)
+        self.assertNotRegex(records, r"(?i)github\.token|GH_TOKEN|GITHUB_TOKEN|ACTIONS_|persist-credentials")
+        self.assertEqual(re.findall(r"\n +token: (.*)", records), ['"" # no token: the toolchain comes from the public download'])
+        self.assertNotIn("actions/checkout@", records)  # no stored credential: the fetch is anonymous
+        gate = self.job("premerge-gate")
+        self.assertIn("needs: [records-plan, records]", gate)
+        self.assertNotIn("mutgate", gate)
+        self.assertNotIn("setup-go", gate)
+        self.assertNotIn("--records-plan", gate)
+        check = gate[gate.index("tools/premerge.py --check"):]
+        self.assertIn('--records "$RUNNER_TEMP/records.json"', check.split("\n", 2)[1])
+        self.assertIn("RECORDS: ${{ needs.records.result == 'success' && needs.records.outputs.reads || '{}' }}", gate)
+        # The plan job runs base code only, holds no environment and cannot post a status.
+        plan = self.job("records-plan")
+        self.assertNotRegex(plan, r"\n    environment:|statuses|secrets\.")
+        self.assertIn("--records-plan", plan)
 
 
 if __name__ == "__main__":
