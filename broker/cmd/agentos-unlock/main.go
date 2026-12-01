@@ -100,9 +100,6 @@ type config struct {
 	// absolute path; "" reads none.
 	request string
 	args    []string // the kernel main's, after --
-	// dropTo replaces drop in tests that run as a plain user, who cannot
-	// shed supplementary groups; the command line never sets it.
-	dropTo func(uid, gid int) error
 	// passphrase, when set, opens the store by its passphrase slot instead
 	// of this PC's tpm slot, and the hand-off names that slot, so the
 	// kernel cuts the edge (§12.2, HW-15 "move"). Only tests set it: no
@@ -110,8 +107,19 @@ type config struct {
 	// EDGE-link-core-b-3). A Secret, so a line that formats the config
 	// shows no passphrase (CLK-1, #4833).
 	passphrase secret.Secret[[]byte]
-	// opened, for tests only, is handed the store unlock opened, so a test
-	// sees it closed, its key wiped, on every return (MUT-6368-fu, #6511).
+	test       testHooks // test-only hooks, apart from the parsed settings (#6911)
+}
+
+// testHooks are config's test-only seams: any field that can carry code
+// belongs here and nowhere else on config, parse never sets one, and
+// production reads each only through a nil guard
+// (TestConfigHooksOnlyInTestHooks, TestParseLeavesTestHooksZero).
+type testHooks struct {
+	// dropTo replaces drop in tests that run as a plain user, who cannot
+	// shed supplementary groups.
+	dropTo func(uid, gid int) error
+	// opened is handed the store unlock opened, so a test sees it closed,
+	// its key wiped, on every return (MUT-6368-fu, #6511).
 	opened func(*seal.Store)
 }
 
@@ -200,8 +208,8 @@ func unlock(c config, pins pinSource) ([]byte, error) {
 		return nil, fmt.Errorf("agentos-unlock: %w", err)
 	}
 	defer st.Close()
-	if c.opened != nil {
-		c.opened(st)
+	if c.test.opened != nil {
+		c.test.opened(st)
 	}
 	// Lock after use (#2977, K6): with the store open, cap every boot path
 	// of its tpm slots, so for the rest of this boot no connection to this
@@ -775,8 +783,8 @@ func handOff(b []byte, tpm *os.File, c config) error {
 		return err
 	}
 	dropTo := drop
-	if c.dropTo != nil {
-		dropTo = c.dropTo
+	if c.test.dropTo != nil {
+		dropTo = c.test.dropTo
 	}
 	if err := dropTo(c.uid, c.gid); err != nil {
 		return err

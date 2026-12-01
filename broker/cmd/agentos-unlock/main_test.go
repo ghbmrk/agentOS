@@ -277,7 +277,7 @@ func (r unlockRole) Config() config {
 	if os.Geteuid() != 0 {
 		// A plain user cannot shed its supplementary groups. Every other
 		// check of the drop still runs first; as root the real drop runs.
-		c.dropTo = func(uid, gid int) error {
+		c.test.dropTo = func(uid, gid int) error {
 			if err := drop(uid, gid); !errors.Is(err, errExtraGroup) {
 				return err
 			}

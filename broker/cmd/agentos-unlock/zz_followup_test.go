@@ -30,7 +30,7 @@ import (
 func unlockWiped(t *testing.T, c config, pins pinSource) ([]byte, error) {
 	t.Helper()
 	var st *seal.Store
-	c.opened = func(s *seal.Store) { st = s }
+	c.test.opened = func(s *seal.Store) { st = s }
 	b, err := unlock(c, pins)
 	if st != nil {
 		if _, kerr := st.LogKey(); !errors.Is(kerr, seal.ErrClosed) {
@@ -49,7 +49,7 @@ func TestUnlockWipesItsStoreKeyOnEveryReturn(t *testing.T) {
 	run := func(name string, wantErr string) {
 		t.Helper()
 		var st *seal.Store
-		c.opened = func(s *seal.Store) { st = s }
+		c.test.opened = func(s *seal.Store) { st = s }
 		b, err := unlock(c, r.role(&r.policy.PublicKey, r.anchor).pins)
 		clear(b)
 		switch {
