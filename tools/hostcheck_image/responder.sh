@@ -163,7 +163,15 @@ seccomp() {
 			fail "$u pid $b exited before it showed Seccomp 2${w:+ and $w}"
 		done
 		if [ "$n" -eq 0 ]; then
-			case " $gone " in *" $u "*) ;; *) [ -z "$w" ] || fail "$u has no process" ;; esac
+			# A listed service whose processes all exited before they were read: the core fails; another fails
+			# unless it ended cleanly (dead or exited), and one that looped or died fails below, by its state.
+			case " $gone " in *" $u "*) ;; *)
+				if [ "$u" = agentosd.service ]; then
+					fail "$u has no process"
+				elif [ -n "$w" ]; then
+					case $(prop SubState "$u") in dead | exited | auto-restart* | failed) ;; *) fail "$u has no process" ;; esac
+				fi ;;
+			esac
 			[ -n "$w" ] || { checked="$checked $u:${mark}exited"; continue; }
 		fi
 		for b in $bad; do
@@ -181,6 +189,8 @@ seccomp() {
 		awk '$1 !~ /\./ { $1 = ""; $0 = $0 } $4 ~ /^(auto-restart|failed)/ { print $1 "=" $4 }'); do
 		case " $gone " in *" ${us%%=*} "*) continue ;; esac
 		fail "${us%%=*} is ${us#*=}"
+		echo "HOSTCHECK-DIAG seccomp ${us%%=*} $(systemctl show -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -- "${us%%=*}" | tr '\n' ' ')"
+		journalctl -q -b -u "${us%%=*}" -o cat -n 5 2>&1 | sed "s/^/HOSTCHECK-DIAG seccomp ${us%%=*}: /"
 	done
 	echo "HOSTCHECK-SECCOMP checked, $failed failed:$checked"
 	true 2>/dev/null >"$r/run/hostcheck-seccomp.done"

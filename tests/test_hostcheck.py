@@ -1949,6 +1949,17 @@ class SeccompCheckTest(unittest.TestCase):
         self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked, 1 failed: agentosd.service:1 "
                                     "agentos-link.service:0 run-u7.service:undeclared:exited")
         self.assertEqual(self.check(self.core({101: None}))[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
+        # #6990: a listed service that ended cleanly as it was read (a oneshot finishing: dead, or exited with
+        # RemainAfterExit=) does not fail; one that looped or died fails by its state instead; the core always fails.
+        for sub, errors in (("dead", []), ("exited", []), ("auto-restart", ["agentos-link.service is auto-restart"]),
+                            ("failed", ["agentos-link.service is failed"])):
+            with self.subTest(sub=sub):
+                link = {"agentos-link.service": ("/system.slice/agentos-link.service", {501: None})}
+                got = self.check(dict(self.core({101: 2}), **link), after={"agentos-link.service": ("inv-2", sub)},
+                                 states={"agentos-link.service": sub})[1]
+                self.assertEqual(got, ["HOSTCHECK-SECCOMP-FAILED " + e for e in errors])
+        self.assertEqual(self.check(self.core({101: None}), after={"agentosd.service": ("inv-2", "dead")})[1],
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
 
     def test_a_process_gone_since_its_cgroup_was_read_is_skipped_and_a_hidden_status_is_not(self):
         lines, errors = self.check(self.core({101: 2, 102: None}))
