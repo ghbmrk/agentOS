@@ -193,14 +193,15 @@ func TestMutAHighBatchSaysHowToApproveSome(t *testing.T) {
 	}
 }
 
-// MORE: an unknown ID is said; a closed item is skipped; items that do not
-// fit end the list once.
+// MORE: an unknown ID is said; a closed item is skipped, so the first page
+// starts at the first undecided item; items that do not fit get one Next.
 func TestMutMoreListsOpenItemsThatFit(t *testing.T) {
 	r := newRig(t, nil)
 	more := func(id string) string {
 		r.ch.mu.Lock()
 		defer r.ch.mu.Unlock()
-		return r.ch.moreLocked(id)
+		page, _ := r.ch.moreLocked(id, 1, r.ch.cfg.Now())
+		return page
 	}
 	if got := more("Z9"); got != "No open request Z9." {
 		t.Fatalf("unknown: %q", got)
@@ -214,11 +215,11 @@ func TestMutMoreListsOpenItemsThatFit(t *testing.T) {
 	q := mutOpen(t, r.ch, items, time.Time{}, false)
 	q.done[0] = true
 	got := more(q.id)
-	if !strings.HasPrefix(got, q.id+": 2 ") {
+	if !strings.HasPrefix(got, q.id+" items 2-") || !strings.Contains(got, " of 20: 2 ") {
 		t.Fatalf("start: %q", got)
 	}
-	if n := strings.Count(got, "Rest on my Wi-Fi page."); n != 1 {
-		t.Fatalf("%d rests: %q", n, got)
+	if n := strings.Count(got, "Next: MORE "+q.id+" "); n != 1 {
+		t.Fatalf("%d next pointers: %q", n, got)
 	}
 }
 
