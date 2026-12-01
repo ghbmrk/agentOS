@@ -362,10 +362,12 @@ func (n *apNet) report(p *apPoint, gen uint64, res push.Result, err error) {
 	}
 	// The owner is texted too (#6017): home alone reaches only an owner
 	// who opens it. A stall the owner cleared while it holds is raised
-	// again on the next stalled report, so it texts again (#6849). While
-	// one is open, a stall that holds, or a second access point's, adds
-	// nothing: the owner was told.
-	if stalled && !n.stallOpen() {
+	// again on the next stalled report, so it texts again (#6849). A new
+	// stall (a change into it, a second access point's, one after a
+	// restart) is raised even on an open alert, which counts it and texts
+	// again once the hour has passed (alert ENF-h-a3); a stall that holds
+	// on an open alert adds nothing.
+	if stalled && (changed || !n.stallOpen()) {
 		if _, aerr := n.d.alerts.Raise(alert.APStalled, ""); aerr != nil {
 			n.d.dp.Logf(fmt.Sprintf("access point %s: %v alert: %v", p.addr, alert.APStalled, aerr))
 		}

@@ -56,8 +56,8 @@ func TestClearedStallTextsAgain(t *testing.T) {
 		n.report(n.points[0], 1, stalled, push.ErrStalled)
 	}
 	n.report(n.points[1], 1, stalled, push.ErrStalled)
-	if o := openStall(); len(o) != 1 || o[0].Count != 1 || len(texts) != 1 {
-		t.Fatalf("repeats on an open alert: open %+v, texts %d; want one alert raised once, one text", o, len(texts))
+	if o := openStall(); len(o) != 1 || o[0].Count != 2 || len(texts) != 1 {
+		t.Fatalf("repeats on an open alert: open %+v, texts %d; want one alert counting each point's start, one text", o, len(texts))
 	}
 
 	// The owner clears it on the page; both access points stay stalled.
@@ -94,5 +94,72 @@ func TestClearedStallTextsAgain(t *testing.T) {
 	n.report(n.points[1], 1, push.Result{}, nil)
 	if o := openStall(); len(o) != 0 || len(texts) != 2 {
 		t.Fatalf("after recovery: open %+v, texts %d", o, len(texts))
+	}
+}
+
+// TestNewStallOnOpenAlertTextsAfterFold (NET-3; #6017, alert ENF-h-a3,
+// #6998 L3 point 1): an APStalled alert the owner left open never
+// silences a later stall. A second access point stalling a day later,
+// and the same access point stalling again after a restart (the journal
+// keeps the old alert open; the new process's point starts unlogged),
+// each count on the open alert and text again, the hour having passed.
+// Catches a dedup that replaces Raise's own fold instead of adding to it.
+func TestNewStallOnOpenAlertTextsAfterFold(t *testing.T) {
+	var log []string
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	var texts []string
+	j := &memJournal{}
+	alerts := func() *alert.Alerts {
+		a, err := alert.New(alert.Config{
+			Send:    func(a wire.Alert) error { texts = append(texts, a.Text); return nil },
+			Light:   &fakeLight{},
+			Journal: j,
+			Now:     func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	n := bareAP(&log, &mu, nil, nil)
+	n.d.alerts = alerts()
+	stalled := push.Result{Abandoned: push.MaxAbandoned}
+	stall := func() alert.Record {
+		t.Helper()
+		for _, r := range n.d.alerts.Status().Open {
+			if r.Kind == alert.APStalled {
+				return r
+			}
+		}
+		t.Fatal("no APStalled alert open")
+		return alert.Record{}
+	}
+
+	n.report(n.points[0], 1, stalled, push.ErrStalled)
+	// A second access point stalls a day later, the first alert still open.
+	now = now.Add(24 * time.Hour)
+	n.report(n.points[1], 1, stalled, push.ErrStalled)
+	if r := stall(); len(texts) != 2 || r.Count != 2 || !r.Last.Equal(now) {
+		t.Fatalf("second access point's stall: %d texts, alert %+v; want 2 texts, count 2, last now", len(texts), r)
+	}
+
+	// The same access point recovers and stalls again two days on.
+	now = now.Add(time.Hour)
+	n.report(n.points[0], 1, push.Result{}, nil)
+	now = now.Add(48 * time.Hour)
+	n.report(n.points[0], 1, stalled, push.ErrStalled)
+	if r := stall(); len(texts) != 3 || r.Count != 3 {
+		t.Fatalf("re-stall on an open alert: %d texts, alert %+v; want 3 texts, count 3", len(texts), r)
+	}
+
+	// A restart: the alerts come back from the journal with the alert
+	// open, and the new process's access point starts with nothing logged.
+	n = bareAP(&log, &mu, nil, nil)
+	n.d.alerts = alerts()
+	now = now.Add(48 * time.Hour)
+	n.report(n.points[0], 1, stalled, push.ErrStalled)
+	if r := stall(); len(texts) != 4 || r.Count != 4 {
+		t.Fatalf("stall after a restart on an open alert: %d texts, alert %+v; want 4 texts, count 4", len(texts), r)
 	}
 }
