@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/ghbmrk/agentos/broker/enforcer/alert"
@@ -90,6 +91,25 @@ func openEdgeCut(store fileStore, alerts *alert.Alerts, logf func(string)) (*edg
 		if err := c.liftedLocked(); err != nil {
 			logf("edge cut: the edge is not cut but its alerts did not close, retried each tick: " + err.Error())
 		}
+		// A trip no saved lift covers is one whose record never landed:
+		// the edge is cut again, so the page offers the lift that clears
+		// it (fails closed, #6015 lens item 1). It carries no day, as a
+		// missing record's cut.
+		if alerts.Uncovered(edgeDevice) {
+			c.st = edgeCutState{Cut: true, Reason: "the edge tripped, but the record of its cut was not saved before the enforcer restarted" + trustAdvice}
+			logf("edge cut: a trip of the edge was open with no cut saved, the edge is cut until you lift it on the page")
+			if err := c.saveLocked(); err != nil {
+				logf("edge cut: trip not saved, retried each tick; the edge is cut meanwhile: " + err.Error())
+			}
+		}
+		alerts.Refresh()
+	} else if !alerts.Uncovered(edgeDevice) {
+		// A trip saved before its alert, whose append failed or never
+		// ran: the cut stands, so the light must say so (#6015 item 1).
+		logf("edge cut: the edge is cut but no trip was open, raised again")
+		if _, err := alerts.Raise(alert.Trip, edgeDevice); err != nil {
+			logf(fmt.Sprintf("edge cut: %v alert for %s: %v", alert.Trip, edgeDevice, err))
+		}
 	}
 	return c, nil
 }
@@ -125,10 +145,36 @@ func (c *edgeCut) Trip(day uint32, reason string) bool {
 	if err != nil {
 		c.logf("edge cut: trip not saved, retried each tick; the edge is cut meanwhile: " + err.Error())
 	}
-	if _, err := c.alerts.Raise(alert.Trip, edgeDevice); err != nil {
+	r, err := c.alerts.Raise(alert.Trip, edgeDevice)
+	if err != nil {
 		c.logf(fmt.Sprintf("edge cut: %v alert for %s: %v", alert.Trip, edgeDevice, err))
 	}
+	c.coverLate(r.ID)
 	return true
+}
+
+// coverLate covers trip alert id when the edge is open again: a Lift ran
+// after this trip's cut was set but before its alert opened, so that lift
+// covers it, as the core's cut.coverLate (#6015 item 2).
+func (c *edgeCut) coverLate(id uint64) {
+	c.mu.Lock()
+	if id == 0 || c.st.Cut {
+		c.mu.Unlock()
+		return
+	}
+	if !slices.Contains(c.st.Covers, id) {
+		c.alerts.Reseal([]uint64{id})
+		c.st.Covers = append(slices.Clone(c.st.Covers), id)
+		if err := c.saveLocked(); err != nil {
+			c.logf("edge cut: a late trip's cover not saved, retried each tick: " + err.Error())
+		}
+	}
+	err := c.liftedLocked()
+	c.mu.Unlock()
+	c.alerts.Refresh()
+	if err != nil {
+		c.logf("edge cut: the edge is not cut but its alerts did not close, retried each tick: " + err.Error())
+	}
 }
 
 func (c *edgeCut) saveLocked() error {
@@ -139,11 +185,21 @@ func (c *edgeCut) saveLocked() error {
 }
 
 // Persist retries an unsaved trip's write, and closing an open edge's
-// alerts, logging a failure.
+// alerts, logging a failure. The light is shown after c.mu is let go
+// (#6015 item 3).
 func (c *edgeCut) Persist() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	closed, err := c.persistLocked()
+	c.mu.Unlock()
+	if closed {
+		c.alerts.Refresh()
+	}
+	return err
+}
+
+func (c *edgeCut) persistLocked() (closed bool, err error) {
 	if c.unlifted && !c.st.Cut {
+		closed = true
 		if err := c.liftedLocked(); err != nil {
 			c.logf("edge cut: the edge is not cut but its alerts did not close, retried each tick: " + err.Error())
 		} else {
@@ -151,13 +207,13 @@ func (c *edgeCut) Persist() error {
 		}
 	}
 	if !c.unsaved {
-		return nil
+		return closed, nil
 	}
 	if err := c.saveLocked(); err != nil {
-		return err
+		return closed, err
 	}
 	c.logf("edge cut: trip saved")
-	return nil
+	return closed, nil
 }
 
 // Lift lifts the cut on day. The page calls it only after the owner's
@@ -168,10 +224,17 @@ func (c *edgeCut) Persist() error {
 // its cap at the lift, so it is not cut again at the next reading (#5399
 // item 4). Within its cap, it is not held: its next overrun cuts. The
 // alerts close only once the lift is saved; on an edge already open they
-// close too, so a lift retries a close that failed (#4305).
+// close too, so a lift retries a close that failed (#4305). The light is
+// shown after c.mu is let go (#6015 item 3).
 func (c *edgeCut) Lift(day uint32, past bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	err := c.liftLocked(day, past)
+	c.mu.Unlock()
+	c.alerts.Refresh()
+	return err
+}
+
+func (c *edgeCut) liftLocked(day uint32, past bool) error {
 	if c.st.Cut {
 		next := edgeCutState{Covers: c.alerts.Cover(edgeDevice)}
 		if c.st.Day == day || c.st.Day == 0 && past {
@@ -188,9 +251,10 @@ func (c *edgeCut) Lift(day uint32, past bool) error {
 
 // liftedLocked closes the open edge's trips and missing record its last
 // lift covers (Covers); c.mu is held, so no trip lands between the cut's read and the close. Alerts
-// takes no lock of the edge cut's. A failure leaves it owed.
+// takes no lock of the edge cut's. A failure leaves it owed. It does not
+// show the light, so held and Cut never wait on the bulb (#6015 item 3).
 func (c *edgeCut) liftedLocked() error {
-	err := c.alerts.LiftedCovered(edgeDevice, c.st.Covers)
+	err := c.alerts.CloseCovered(edgeDevice, c.st.Covers, false)
 	c.unlifted = err != nil
 	return err
 }
