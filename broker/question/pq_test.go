@@ -136,7 +136,7 @@ func TestAQuestionNotTextedByItsAskByIsNotAsked(t *testing.T) {
 func TestAskByRunsOnTheMonotonicClockAndEndsAtTheText(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet, c.SendsPerHour = nil, 1 })
 	r.ask("lin0", "x", short("Taxi home?")) // spends the hour's text
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	s := short("Lunch at noon?")
 	s.AskWithin = 10 * time.Minute
 	r.ask("lin1", "a", s)
@@ -164,7 +164,7 @@ func TestAskByRunsOnTheMonotonicClockAndEndsAtTheText(t *testing.T) {
 	r.ask("lin2", "y", short("Wine or beer?")) // spends the hour's text
 	r.ask("lin1", "b", s)
 	r.advance(6 * time.Minute)
-	r.set(func() { r.restricted = false; r.quiet = true })
+	r.set(func() { r.noStart = false; r.quiet = true })
 	r.b.Tick(context.Background())
 	r.advance(4 * time.Minute)
 	r.b.Tick(context.Background())
@@ -196,7 +196,7 @@ func TestAskByAfterARestartWaitsForTrustedTime(t *testing.T) {
 	s := short("Lunch at noon?")
 	s.AskWithin = 30 * time.Minute
 	r.ask("lin1", "a", s)
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.open()
 	r.advance(time.Hour)
 	r.b.Tick(context.Background())
@@ -208,7 +208,7 @@ func TestAskByAfterARestartWaitsForTrustedTime(t *testing.T) {
 	if st := r.ask("lin2", "b", short("Bus or tram?")); st.State != Waiting {
 		t.Fatalf("an hour after the restart: %+v, texts %q", st, r.texts())
 	}
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.b.Tick(context.Background())
 	if st := r.status("lin1", "a"); st.State != NotAsked {
 		t.Fatalf("trusted again, an hour past its ask-by: %+v", st)

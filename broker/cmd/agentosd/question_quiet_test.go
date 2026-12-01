@@ -66,11 +66,12 @@ func TestQuestionQuietWiring(t *testing.T) {
 					sent = append(sent, text)
 					return nil
 				},
-				Now: func(context.Context) (time.Time, error) {
+				Interval: func(context.Context) (time.Time, time.Time, error) {
+					at := time.Date(2026, 10, 5, 23, 0, 0, 0, time.UTC)
 					if tc.restricted {
-						return time.Time{}, context.DeadlineExceeded
+						return time.Time{}, at, nil // no known start (#5752)
 					}
-					return time.Date(2026, 10, 5, 23, 0, 0, 0, time.UTC), nil
+					return at, at, nil
 				},
 				Quiet:      questionQuiet(ch),
 				QuietHours: questionQuietHours(ch),

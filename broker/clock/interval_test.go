@@ -79,10 +79,10 @@ func TestTIM1AuthenticatedTimeBoundsAnOutlierCarrier(t *testing.T) {
 		if hi.Sub(box) > DefaultTolerance || box.Sub(lo) > DefaultTolerance {
 			t.Fatalf("skew %v: interval [%v, %v] stretched past the tolerance around %v", skew, lo, hi, box)
 		}
-		if s.Restricted() {
+		if restricted(s) {
 			t.Fatalf("skew %v: an outlier against authenticated time restricts", skew)
 		}
-		if now, err := g.Now(bg); err != nil || !now.Equal(box) {
+		if now, err := boxNow(g, bg); err != nil || !now.Equal(box) {
 			t.Fatalf("skew %v: Now = %v, %v", skew, now, err)
 		}
 		// The owner still hears of the disagreement, once.
@@ -113,9 +113,13 @@ func TestTIM1IntervalLine(t *testing.T) {
 	if got := lost.IntervalLine(zone); got != "Time check: saved check unreadable since 06:00, so holds and timeouts wait until phone-network time or authenticated network time confirms the clock. Nothing to do." {
 		t.Fatalf("line = %q", got)
 	}
-	for _, st := range []Status{{State: Agreed, Verified: true}, {State: Held, Skew: time.Hour, Verified: true}, {Start: plain.Since}} {
-		if got, old := st.IntervalLine(zone), st.Line(zone); got != old {
-			t.Fatalf("%v: line = %q, want %q", st.State, got, old)
+	for st, want := range map[Status]string{
+		{State: Agreed, Verified: true}:                "Time check: box and phone network agree.",
+		{State: Held, Skew: time.Hour, Verified: true}: "Time check: box clock held since 02:00 (it jumped by about 1 hour, unconfirmed).",
+		{Start: plain.Since}:                           "Time check: not confirmed since start at 06:00 (waiting for network or phone-network time). Nothing to do.",
+	} {
+		if got := st.IntervalLine(zone); got != want {
+			t.Fatalf("%v: line = %q, want %q", st.State, got, want)
 		}
 	}
 	lostAuth := lost
@@ -315,8 +319,8 @@ func TestTIM1LineNamesAnAuthenticatedOutlier(t *testing.T) {
 	r.carrier = r.carrier.Add(5 * time.Hour)
 	g := r.guard(t, nts)
 	s := g.Check(bg)
-	if got, want := s.Line(time.UTC), s.IntervalLine(time.UTC); got != want || strings.Contains(got, "restricted") {
-		t.Fatalf("Line = %q, want %q", got, want)
+	if got := s.IntervalLine(time.UTC); strings.Contains(got, "restricted") {
+		t.Fatalf("line = %q", got)
 	}
 }
 
@@ -410,7 +414,7 @@ func TestTIM1NTSLapseEscalatesEvenAtTheCap(t *testing.T) {
 	if len(got) != 4 || got[3] != DisagreeText(-5*time.Hour-10*time.Minute) {
 		t.Fatalf("texts = %q, want DisagreeText fourth", got)
 	}
-	if _, err := g.Now(bg); err != ErrRestricted {
+	if _, err := boxNow(g, bg); err != errRestricted {
 		t.Fatalf("Now err = %v", err)
 	}
 }
@@ -483,7 +487,7 @@ func TestTIM1NTSBoundOutlivesTheSync(t *testing.T) {
 		r.advance(time.Hour)
 		r.setCarrier(r.wall.Add(skew))
 		lo, hi, s := g.Interval(bg)
-		if s.State != Disagree || !s.Authenticated || s.Restricted() {
+		if s.State != Disagree || !s.Authenticated || restricted(s) {
 			t.Fatalf("skew %v: status = %+v", skew, s)
 		}
 		allow := DefaultTolerance + time.Hour/ntsDrift // 5 min 7.2 s

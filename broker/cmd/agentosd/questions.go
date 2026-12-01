@@ -172,7 +172,7 @@ func (q *questions) open(ctx context.Context, d *daemon.Daemon, pre *preempter, 
 		Converse:   questionSend(ch.Converse),
 		PerHour:    ch.TextsPerHour,
 		Chat:       questionChatting(ch),
-		Now:        guard.Now,
+		Interval:   questionClock(guard),
 		Quiet:      questionQuiet(ch),
 		QuietHours: questionQuietHours(ch),
 		Reveal: func(machine string) error {
@@ -197,12 +197,27 @@ func (q *questions) open(ctx context.Context, d *daemon.Daemon, pre *preempter, 
 	return nil
 }
 
+// questionClock is the question book's time: the guard's credible
+// interval (TIM-1), so a default on timeout waits for its start and an
+// ask-by fires at its end. It fails only when ctx ends, which the book
+// never reads as a time (#1564); a lost state file's interval has no
+// start, and the book then runs on the monotonic clock (question Q15).
+func questionClock(g *clock.Guard) func(context.Context) (time.Time, time.Time, error) {
+	return func(ctx context.Context) (time.Time, time.Time, error) {
+		lo, hi, _ := g.Interval(ctx)
+		if err := ctx.Err(); err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		return lo, hi, nil
+	}
+}
+
 // openClock opens the box clock guard and starts its loop. It needs no
 // owner channel: no Notify yet, since the guard's texts tell the owner
 // that pre-allowances, request expiry and updates are playing safe, and
 // those move onto the guard only with the rest of P2-9's carry-forward
-// (clock K7). Questions keep going out through a restriction, their waits
-// on the monotonic clock (question Q15).
+// (clock K7). Questions keep going out through a disagreement, on the
+// guard's interval (questionClock).
 func (q *questions) openClock(ctx context.Context, cfg questionConfig) (*clock.Guard, error) {
 	guard, err := clock.New(clock.Config{
 		Sync:      clock.Sync,

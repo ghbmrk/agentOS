@@ -174,3 +174,30 @@ func bookLoopRuns(t *testing.T) {
 		}
 	}
 }
+
+// TIM-1-interval-fu-c (#5751): the question book reads the guard's
+// interval. A box clock 3 hours ahead of the carrier gives the book both
+// ends, not a refusal, and an ended ctx gives an error, never a time.
+func tim1QuestionClockIsTheInterval(t *testing.T) {
+	box := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	g, err := clock.New(clock.Config{
+		Synced:  func() (bool, error) { return true, nil },
+		Carrier: func(context.Context) (time.Time, error) { return box.Add(-3 * time.Hour), nil },
+		Now:     func() time.Time { return box },
+		Elapsed: func() time.Duration { return time.Hour },
+		BootID:  func() string { return "boot" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := questionClock(g)
+	lo, hi, err := read(context.Background())
+	if err != nil || hi.Before(box) || lo.After(box.Add(-3*time.Hour+time.Minute)) {
+		t.Fatalf("interval %v to %v, %v: want the carrier's time to the box clock's", lo, hi, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if lo, hi, err := read(ctx); err == nil || !lo.IsZero() || !hi.IsZero() {
+		t.Fatalf("ended ctx: %v to %v, %v", lo, hi, err)
+	}
+}

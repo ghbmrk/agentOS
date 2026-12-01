@@ -23,9 +23,9 @@ func TestAQuestionCarriesNoAuthority(t *testing.T) {
 
 	var texts []string
 	book, err := question.New(question.Config{
-		Send:   func(s string) error { texts = append(texts, s); return nil },
-		Now:    func(context.Context) (time.Time, error) { return r.now(), nil },
-		Reveal: func(string) error { return nil },
+		Send:     func(s string) error { texts = append(texts, s); return nil },
+		Interval: func(context.Context) (time.Time, time.Time, error) { n := r.now(); return n, n, nil },
+		Reveal:   func(string) error { return nil },
 	})
 	if err != nil {
 		t.Fatal(err)

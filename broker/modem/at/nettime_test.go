@@ -43,7 +43,7 @@ func TestTIM1NoNetworkTime(t *testing.T) {
 
 func TestTIM1ModemIsTheGuardsCarrier(t *testing.T) {
 	// End to end: a box clock three hours fast against the simulated
-	// network restricts time-sensitive checks.
+	// network widens the guard's interval by the difference (TIM-1).
 	for _, v := range vendors {
 		net := time.Now().UTC()
 		r := newRig(t, v, at.KeysInBand, func(d *atsim.Device) { d.SetNetworkTime(net, 4) })
@@ -57,8 +57,9 @@ func TestTIM1ModemIsTheGuardsCarrier(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := g.Now(context.Background()); !errors.Is(err, clock.ErrRestricted) {
-			t.Fatalf("%s: err = %v", v.prof.Name, err)
+		lo, hi, s := g.Interval(context.Background())
+		if s.State != clock.Disagree || s.Authenticated || hi.Sub(lo) < 3*time.Hour-time.Minute {
+			t.Fatalf("%s: interval %v to %v, status %+v, want a plain disagreement 3 hours wide", v.prof.Name, lo, hi, s)
 		}
 		g.Flush()
 		if len(texts) != 1 {

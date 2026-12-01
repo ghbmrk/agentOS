@@ -71,12 +71,12 @@ func TestACrashAfterTheSendDoesNotTextItAgain(t *testing.T) {
 		t.Fatalf("after the restart: %+v, want waiting under %s until %v", got, st.ID, sent.Add(30*time.Minute))
 	}
 	// Its wait on the monotonic clock runs from the restart too (Q15).
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.b.Tick(context.Background())
 	if got := r.status("lin1", "q"); got.State != Waiting {
 		t.Fatalf("a restricted tick a minute after the restart: %+v", got)
 	}
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	if other := r.ask("lin2", "q", slot()); other.State != Held {
 		t.Fatalf("the hour's one text is spent, yet lin2's question is %+v", other)
 	}
@@ -94,7 +94,7 @@ func TestACrashAfterTheSendDoesNotTextItAgain(t *testing.T) {
 // (never less than the wait, Q15), and nothing is texted again.
 func TestACrashAfterARestrictedSendDoesNotTextItAgain(t *testing.T) {
 	r, path, snap := snapRig(t, func(c *Config) { c.Quiet = nil })
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.ask("lin1", "q", slot())
 	crash(t, r, path, *snap)
 	r.advance(29 * time.Minute)
@@ -286,15 +286,15 @@ func TestContextCancelledDuringTicksNowLapsesNothing(t *testing.T) {
 	r.ask("lin1", "q", slot())
 	r.advance(time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
-	now := r.cfg.Now
-	r.cfg.Now = func(c context.Context) (time.Time, error) {
+	now := r.cfg.Interval
+	r.cfg.Interval = func(c context.Context) (time.Time, time.Time, error) {
 		if c == ctx {
 			cancel()
-			return time.Time{}, c.Err()
+			return time.Time{}, time.Time{}, c.Err()
 		}
 		return now(c)
 	}
-	r.b.cfg.Now = r.cfg.Now
+	r.b.cfg.Interval = r.cfg.Interval
 	r.b.Tick(ctx)
 	if st := r.status("lin1", "q"); st.State != Waiting {
 		t.Fatalf("lapsed on a cancelled Now: %+v", st)

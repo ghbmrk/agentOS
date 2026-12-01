@@ -130,11 +130,11 @@ func TestToolErrorsNameNoHostPath(t *testing.T) {
 	// The question book opens, then its state directory turns into a
 	// file, so every write names its path.
 	book, err := question.New(question.Config{
-		Send:   func(string) error { return fmt.Errorf("write %s/modem.sock: broken pipe", dir) },
-		Now:    func(context.Context) (time.Time, error) { return time.Now(), nil },
-		Reveal: func(m string) error { return fmt.Errorf("label %s/%s: input/output error", dir, m) },
-		Path:   filepath.Join(qdir, "questions.json"),
-		Logf:   func(string, ...any) {},
+		Send:     func(string) error { return fmt.Errorf("write %s/modem.sock: broken pipe", dir) },
+		Interval: func(context.Context) (time.Time, time.Time, error) { n := time.Now(); return n, n, nil },
+		Reveal:   func(m string) error { return fmt.Errorf("label %s/%s: input/output error", dir, m) },
+		Path:     filepath.Join(qdir, "questions.json"),
+		Logf:     func(string, ...any) {},
 	})
 	if err != nil {
 		t.Fatal(err)

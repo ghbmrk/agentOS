@@ -309,13 +309,13 @@ func TestWireStatusNotes(t *testing.T) {
 	h := &control.Handler{Engine: statusEngine{}, Auth: statusOwner{}, Machines: func() string { return strings.Repeat("m", 80) },
 		// owner.Channel puts its page line first.
 		Notes: append([]func() string{func() string { return wifi }}, cfg.Notes...)}
-	held := clockpkg.Status{State: clockpkg.Held, Since: statusNow, Skew: 3 * time.Hour, Verified: true}.Line(time.UTC)
+	held := clockpkg.Status{State: clockpkg.Held, Since: statusNow, Skew: 3 * time.Hour, Verified: true}.IntervalLine(time.UTC)
 	for _, c := range []struct {
 		name   string
 		clock  string
 		parked bool
 	}{
-		{"clock agrees, nothing open", clockpkg.Status{State: clockpkg.Agreed, Verified: true}.Line(time.UTC), false},
+		{"clock agrees, nothing open", clockpkg.Status{State: clockpkg.Agreed, Verified: true}.IntervalLine(time.UTC), false},
 		{"worst case", held, true},
 	} {
 		clock.Store(&c.clock)
