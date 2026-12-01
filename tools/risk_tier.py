@@ -133,6 +133,7 @@ TIER_A_BROKER = {
 # broker/ packages that meet none of the three criteria: tier B.
 TIER_B_BROKER = {
     "accel", "admission", "attention", "budget",
+    "bootrefusal",                # fixed owner sentences and hand-off words for a refused boot; gates nothing (#6908)
     # cgroup is B, but core vm kills machines through it: a change to Kill
     # or Freeze is reviewed with that caller.
     "cgroup",
