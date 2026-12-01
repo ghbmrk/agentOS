@@ -349,21 +349,35 @@ func (n *apNet) report(p *apPoint, gen uint64, res push.Result, err error) {
 	p.logged = msg
 	n.cond.Broadcast()
 	n.mu.Unlock()
+	stalled := errors.Is(err, push.ErrStalled)
 	if changed {
 		switch {
-		case errors.Is(err, push.ErrStalled):
+		case stalled:
 			n.d.dp.Logf(fmt.Sprintf("access point %s: stalled, %d session opens waiting: %v", p.addr, res.Abandoned, err))
-			// The owner is texted too (#6017): home alone reaches only an
-			// owner who opens it. An alert still open counts the repeat.
-			if _, aerr := n.d.alerts.Raise(alert.APStalled, ""); aerr != nil {
-				n.d.dp.Logf(fmt.Sprintf("access point %s: %v alert: %v", p.addr, alert.APStalled, aerr))
-			}
 		case err != nil:
 			n.d.dp.Logf(fmt.Sprintf("access point %s: push failed: %v", p.addr, err))
 		default:
 			n.d.dp.Logf(fmt.Sprintf("access point %s: pushed", p.addr))
 		}
 	}
+	// The owner is texted too (#6017): home alone reaches only an owner
+	// who opens it. A stall the owner cleared while it holds is raised
+	// again on the next stalled report, so it texts again (#6849). A new
+	// stall (a change into it, a second access point's, one after a
+	// restart) is raised even on an open alert, which counts it and texts
+	// again once the hour has passed (alert ENF-h-a3); a stall that holds
+	// on an open alert adds nothing.
+	if stalled && (changed || !n.stallOpen()) {
+		if _, aerr := n.d.alerts.Raise(alert.APStalled, ""); aerr != nil {
+			n.d.dp.Logf(fmt.Sprintf("access point %s: %v alert: %v", p.addr, alert.APStalled, aerr))
+		}
+	}
+}
+
+// stallOpen reports whether an APStalled alert is open. The alert names
+// no access point, so one open alert covers every stalled one.
+func (n *apNet) stallOpen() bool {
+	return slices.ContainsFunc(n.d.alerts.Status().Open, func(r alert.Record) bool { return r.Kind == alert.APStalled })
 }
 
 func (n *apNet) save(st apState) error { return saveState(n.store, st) }

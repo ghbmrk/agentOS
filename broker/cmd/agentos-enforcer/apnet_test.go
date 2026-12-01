@@ -601,13 +601,6 @@ func bareAP(log *[]string, mu *sync.Mutex, ws ...watcher) *apNet {
 	return n
 }
 
-// memJournal is an alert journal held in memory.
-type memJournal struct{ b []byte }
-
-func (j *memJournal) Load() ([]byte, error) { return j.b, nil }
-func (j *memJournal) Append(b []byte) error { j.b = append(j.b, b...); return nil }
-func (j *memJournal) Truncate(n int) error  { j.b = j.b[:n]; return nil }
-
 // NET-3 (#4569): each report is kept for the page and logged when it
 // changes; a push a nudge cut short is neither.
 func TestReportLogsChanges(t *testing.T) {
