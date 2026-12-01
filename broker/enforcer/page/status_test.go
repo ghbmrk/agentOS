@@ -751,6 +751,10 @@ type fakeAPs struct {
 
 func (f *fakeAPs) Points() []APState { return f.points }
 func (f *fakeAPs) Cards() []WiFiCard { return f.cards }
+func (f *fakeAPs) Fresh() uint64     { return 0 }
+func (f *fakeAPs) Entered(uint64) error {
+	return errors.New("no new device Wi-Fi password is waiting to be entered")
+}
 
 // #4569 (NET-3, ENF-g-9): a stalled access point push shows on home with
 // the access point, the count of waiting opens, that it keeps its old
@@ -783,7 +787,7 @@ func TestHomeShowsAccessPoints(t *testing.T) {
 		"<h2>Wi-Fi access point</h2>",
 		"The access point at 10.70.0.3:22 is stalled: 16 of the enforcer's connections",
 		"a device you removed since may still be able to join",
-		"Then restart the enforcer, which clears this",
+		"Then restart the enforcer: unplug its power",
 		"Owner network: network <span class=\"code\">Home</span><br>Password: <span class=\"code\">CANA RYOW NERA AAAA</span>",
 		"Device &#34;tv &lt;b&gt;&#34;: network <span class=\"code\">Home devices</span><br>Password: <span class=\"code\">CANA RYDE VICE AAAA</span>",
 		"<p>Devices join on 2.4 GHz Wi-Fi only: a device without 2.4 GHz cannot join.</p>",

@@ -72,8 +72,15 @@ const (
 	// The passkey in force cancelled the replacement a recovery code
 	// started, which also made a new recovery code (ENF-c-f7, #5645): it
 	// ends the open RecoveryCodeUsed, so one incident leaves one open
-	// alert whose text tells the whole story. Appended last.
+	// alert whose text tells the whole story. Appended after
+	// RecoveryCodeChanged.
 	RecoveryCancelled
+	// A Wi-Fi access point refuses the enforcer's pushes with
+	// push.ErrStalled (#4569, #6017): it keeps its old settings, a removed
+	// device's password included, until the owner checks it and restarts
+	// the enforcer. A text, never the light: a stall is not a known attack
+	// (D-254). Appended last.
+	APStalled
 )
 
 // Delivery is how a kind reaches the owner.
@@ -110,6 +117,7 @@ var kinds = map[Kind]spec{
 	RoutineLock:         {"RoutineLock", LogOnly, true, "%s locked."},
 	Trip:                {"Trip", Text, true, "Enforcer: %s touched a decoy or broke a limit, a known attack. The enforcer's page at home shows whether it was cut off or needs your passkey there to isolate it; its light stays red until that cut lifts: lift it, or resume the core's channel, with your passkey there."},
 	FactoryReset:        {"FactoryReset", Text, false, "Enforcer: a factory reset was run with the code inside its case, which drops its passkey and recovery code. Anyone who opened the case has that code, so someone else may have run it. Nothing can loosen its rules until a new passkey enrols. Enrol one and clear this on the enforcer's page at home. Until a passkey enrols, the page says \"This enforcer was factory reset.\" If it does not say so and you have not enrolled a passkey since, the reset did not finish: run it again there."},
+	APStalled:           {"APStalled", Text, false, "Enforcer: a Wi-Fi access point stopped taking the enforcer's settings, so a device you removed may still be able to join. The enforcer's page at home says what to check on it. Then restart the enforcer: unplug its power, wait ten seconds and plug it back in; your home networks stop working while it starts again. Clear this there too."},
 	RecordMissing:       {"RecordMissing", Text, true, "Enforcer: its record of %[1]s's cut is missing or unreadable, so %[1]s stays cut. Someone may have tampered with the enforcer: check it before you let %[1]s back on the enforcer's page at home. Its light stays red until you let %[1]s back there with your passkey."},
 }
 

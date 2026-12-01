@@ -1105,11 +1105,16 @@ func TestLifecycle(t *testing.T) {
 		x.d.ap.nudge()
 		stalled := "The access point at " + apAddr + " is stalled: 16 of the enforcer's connections"
 		waitFor(t, func() bool { return strings.Contains(x.home(), stalled) })
-		if h := x.home(); !strings.Contains(h, "a device you removed since may still be able to join") || !strings.Contains(h, "Then restart the enforcer, which clears this") {
+		if h := x.home(); !strings.Contains(h, "a device you removed since may still be able to join") || !strings.Contains(h, "Then restart the enforcer: unplug its power") {
 			t.Fatalf("home's stall card:\n%s", h)
 		}
 		if !x.logContains("access point " + apAddr + ": stalled, 16 session opens waiting") {
 			t.Fatal("the stall is not in the enforcer's log")
+		}
+		// The stall reaches the owner by text too (#6017), once however
+		// often the pusher refuses, and never as the light (D-254).
+		if !x.opened(alert.APStalled) {
+			t.Fatal("the stall raised no alert")
 		}
 		for i := 0; i < 5; i++ {
 			x.advance(10 * time.Second)
@@ -1119,10 +1124,57 @@ func TestLifecycle(t *testing.T) {
 		if !strings.Contains(x.home(), stalled) {
 			t.Fatal("the stall went from home with no restart")
 		}
+		if n := slices.IndexFunc(x.d.alerts.Status().Open, func(r alert.Record) bool { return r.Kind == alert.APStalled }); n < 0 || x.d.alerts.Status().Open[n].Count != 1 {
+			t.Fatalf("the stall's alert after more refusals: %+v", x.d.alerts.Status().Open)
+		}
+		x.light.mu.Lock()
+		lit := x.light.c
+		x.light.mu.Unlock()
+		if lit != alert.Off {
+			t.Fatal("a stall lit the bulb")
+		}
 		x.restart()
 		waitFor(t, func() bool { x.ap.mu.Lock(); defer x.ap.mu.Unlock(); return len(x.ap.made[apAddr]) == 2 })
 		x.d.ap.nudge()
 		waitFor(t, func() bool { return !strings.Contains(x.home(), "is stalled") })
+	})
+
+	// An unreachable access point after a device removal (NET-3,
+	// #6016): the owner removes the tv while its access point refuses
+	// every push for a reason other than a stall. The access point keeps
+	// the tv's password, and home says so with the step to take; once a
+	// push gets through, the card goes and the password is gone from it.
+	t.Run("unreachable access point after a device removal", func(t *testing.T) {
+		x, a := enrolled(t, false)
+		waitFor(t, func() bool { return strings.Contains(x.home(), "Device tv: network") })
+		k := x.apKeys()
+		tvKey := "option key '" + k.Device["tv"].Password + "'"
+		waitFor(t, func() bool { return strings.Contains(x.ap.wireless(apAddr), tvKey) })
+		x.ap.mu.Lock()
+		x.ap.failing = errors.New("push: dial: connect: no route to host")
+		x.ap.mu.Unlock()
+		if w := x.b.approve(a, policy.Document{}); w.Code != http.StatusOK {
+			t.Fatalf("approve the removal: %d %s", w.Code, w.Body)
+		}
+		x.advance(time.Duration(policy.Wait) * time.Millisecond)
+		waitFor(t, func() bool { return x.current().Device("tv") == nil })
+		x.d.ap.nudge()
+		failing := "The enforcer could not send its Wi-Fi settings to the access point at " + apAddr + " on its last try."
+		waitFor(t, func() bool { return strings.Contains(x.home(), failing) })
+		h := x.home()
+		if !strings.Contains(h, "a device you removed since may still be able to join") || !strings.Contains(h, "Check that the access point is powered on") ||
+			strings.Contains(h, "no route to host") || strings.Contains(h, "Device tv: network") {
+			t.Fatalf("home with the access point unreachable:\n%s", h)
+		}
+		if !strings.Contains(x.ap.wireless(apAddr), tvKey) {
+			t.Fatal("the fake access point lost the tv's password with no push")
+		}
+		x.ap.mu.Lock()
+		x.ap.failing = nil
+		x.ap.mu.Unlock()
+		x.d.ap.nudge()
+		waitFor(t, func() bool { return !strings.Contains(x.ap.wireless(apAddr), tvKey) })
+		waitFor(t, func() bool { return !strings.Contains(x.home(), failing) })
 	})
 
 	// Normal: version N is enforced and the channel is open. A loosening
