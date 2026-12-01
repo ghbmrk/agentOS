@@ -161,7 +161,7 @@ func (l *usageLog) assertCancelCharged(t *testing.T, want ...Attempt) {
 		t.Fatalf("want one usage report, got %d: %+v", len(l.usages), l.usages)
 	}
 	u := l.usages[0]
-	if l.providers[0] != "" || !u.Unserved || u.Reported || u.Total() != 0 {
+	if l.providers[0] != "" || !u.Unserved || u.Reported || u.Input != 0 || u.Output != 0 || u.CacheRead != 0 || u.CacheWrite != 0 {
 		t.Fatalf("report: provider %q %+v", l.providers[0], u)
 	}
 	if len(u.Failed) != len(want) {
