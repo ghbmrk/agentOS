@@ -188,7 +188,7 @@ func run(args []string) error {
 		return err
 	}
 	defer d.Close()
-	st, err := startStacks(cfg.Radios, host, func(s string) { logger.Print(s) })
+	st, err := startStacks(cfg.Radios, host, func(s string) { logger.Print(s) }, confineStart)
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"path/filepath"
 	"strings"
@@ -20,12 +21,18 @@ import (
 type fakeBulb struct {
 	sent []radio.Request
 	err  error
+	ctxs []context.Context
 }
 
 func (b *fakeBulb) Send(ctx context.Context, r radio.Request) ([]byte, error) {
-	if _, ok := ctx.Deadline(); !ok {
+	dl, ok := ctx.Deadline()
+	if !ok {
 		return nil, errors.New("bulb command with no time limit")
 	}
+	if left := time.Until(dl); left > bulbTimeout || left < bulbTimeout-time.Second || bulbTimeout != 5*time.Second {
+		return nil, fmt.Errorf("bulb command limit %v, want 5 s", left)
+	}
+	b.ctxs = append(b.ctxs, ctx)
 	b.sent = append(b.sent, r)
 	return nil, b.err
 }
@@ -54,6 +61,12 @@ func TestBulbMapsColourByName(t *testing.T) {
 		}
 		if strings.TrimSpace(buf.String()) != c.word {
 			t.Fatalf("logged %q, want %q", buf.String(), c.word)
+		}
+	}
+	// Each command's context is released when Show returns.
+	for _, ctx := range b.ctxs {
+		if ctx.Err() != context.Canceled {
+			t.Fatal("a bulb command's context outlived its Show")
 		}
 	}
 	// A repeat is sent again (the minute's Refresh resets a bulb that

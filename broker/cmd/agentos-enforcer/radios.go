@@ -110,8 +110,9 @@ func (r RadioConfig) check() error {
 	// No stack runs as the enforcer's own user or group: its secret would
 	// then be released to the enforcer, and it would own the enforcer's
 	// files.
+	uid, gid := enforcerIDs()
 	for _, ids := range r.ids() {
-		if ids[0] == uint32(os.Geteuid()) || ids[1] == uint32(os.Getegid()) {
+		if ids[0] == uid || ids[1] == gid {
 			return errors.New("a stack's user or group is the enforcer's own")
 		}
 	}
@@ -123,6 +124,9 @@ func (r RadioConfig) check() error {
 	}
 	return nil
 }
+
+// enforcerIDs is the daemon's own user and group; a test replaces it.
+var enforcerIDs = func() (uid, gid uint32) { return uint32(os.Geteuid()), uint32(os.Getegid()) }
 
 // ids is each configured stack's user and group.
 func (r RadioConfig) ids() [][2]uint32 {
@@ -189,7 +193,7 @@ type stacks struct {
 	host  *radio.Host
 	self  string // the daemon's binary, each Go stack's process
 	logf  func(string)
-	start func(confine.Spec) (*confine.Proc, *os.File, error)
+	start func(confine.Spec) (stackProcess, *os.File, error)
 	// The loop's seams: host.Attach, time.Now and sleep in production.
 	attach func(radio.Stack, radio.Proc, radio.Conn) error
 	now    func() time.Time
@@ -210,14 +214,31 @@ const (
 	stackStable   = time.Minute // up this long, a stack's backoff starts again
 )
 
-// startStacks starts every configured stack under host.
-func startStacks(r RadioConfig, host *radio.Host, logf func(string)) (*stacks, error) {
+// stackProcess is one started process (*confine.Proc).
+type stackProcess interface {
+	Pid() int
+	Stop() error
+	Wait() error
+}
+
+// confineStart is confine.Start, holding its process as a stackProcess.
+func confineStart(sp confine.Spec) (stackProcess, *os.File, error) {
+	p, f, err := confine.Start(sp)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, f, nil
+}
+
+// startStacks starts every configured stack under host, each process
+// through start (confineStart).
+func startStacks(r RadioConfig, host *radio.Host, logf func(string), start func(confine.Spec) (stackProcess, *os.File, error)) (*stacks, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &stacks{cfg: r, host: host, self: self, logf: logf, start: confine.Start, cancel: cancel, logs: map[string]io.Writer{},
+	s := &stacks{cfg: r, host: host, self: self, logf: logf, start: start, cancel: cancel, logs: map[string]io.Writer{},
 		attach: host.Attach, now: time.Now, sleep: sleep}
 	if r.BLE != nil {
 		s.run(ctx, radio.StackBLE, s.startBLE)
@@ -364,11 +385,11 @@ func (s *stacks) startThread() (stackProc, *os.File, error) {
 // every one. exited closes once any of them has exited, so the stack is
 // started again whole.
 type procSet struct {
-	procs  []*confine.Proc
+	procs  []stackProcess
 	exited chan struct{}
 }
 
-func newProcSet(ps ...*confine.Proc) *procSet {
+func newProcSet(ps ...stackProcess) *procSet {
 	s := &procSet{procs: ps, exited: make(chan struct{})}
 	var once sync.Once
 	for _, p := range ps {

@@ -1733,3 +1733,80 @@ func TestCoreSeenOnEachRequest(t *testing.T) {
 		t.Fatal("a core silent for Silence after its last request counts as up")
 	}
 }
+
+// pairFront pairs the BLE front lock on x with a sealed synthetic secret
+// and lets the add-device change land.
+func pairFront(t *testing.T, x *box, a *authenticator) {
+	t.Helper()
+	env, err := pairseal.Seal(x.d.pairKey.Recipient(), "front", []byte("SYNTHETIC-FRONT-LOCK-SECRET"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := x.current()
+	next.Devices = append(next.Devices, policy.Device{ID: "front", Network: policy.NetDevices, Class: policy.ClassLock, Secure: "lock"})
+	w := x.b.do(http.MethodGet, link(next)+"&"+pairseal.ParamDevice+"=front&"+pairseal.ParamHash+"="+pairseal.HashHex(env), nil)
+	id, ch := reID.FindStringSubmatch(w.Body.String()), reChal.FindStringSubmatch(w.Body.String())
+	if id == nil || ch == nil {
+		t.Fatalf("add-device screen: %d %s", w.Code, w.Body)
+	}
+	tap := a.assertion(id[1], ch[1])
+	tap["sealed"] = base64.RawURLEncoding.EncodeToString(env)
+	if w := x.b.do(http.MethodPost, "/approve", tap); w.Code != http.StatusOK {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	x.advance(time.Duration(policy.Wait) * time.Millisecond)
+	if _, ok := x.d.Secrets().Fingerprint("front"); !ok || x.current().Device("front") == nil {
+		t.Fatal("the front lock did not pair")
+	}
+}
+
+// TestSecretPrunedWhenAChangeLandsOnTheTick: the front lock taken off the
+// safety list is a loosening that waits; the page's approve keeps the
+// secret (the device is still on the list), and the daemon's clock, which
+// lands the change, erases it from the store and its sealed file. A
+// device-secret state that does not open, or a pairing key that does not
+// read, fails the start rather than serving without them.
+func TestSecretPrunedWhenAChangeLandsOnTheTick(t *testing.T) {
+	x, a := enrolled(t, false)
+	x.cfg.Radios = testRadios()
+	x.restart()
+	pairFront(t, x, a)
+	next := x.current()
+	for i := range next.Devices {
+		if next.Devices[i].ID == "front" {
+			next.Devices[i] = policy.Device{ID: "front", Network: policy.NetDevices, Everyday: true}
+		}
+	}
+	if w := x.b.approve(a, next); w.Code != http.StatusOK {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	if _, ok := x.d.Secrets().Fingerprint("front"); !ok {
+		t.Fatal("erased while the change waits")
+	}
+	sealed, _ := os.ReadFile(filepath.Join(x.dir, fileSecrets))
+	x.advance(time.Duration(policy.Wait) * time.Millisecond)
+	if dev := x.current().Device("front"); dev == nil || !dev.Everyday {
+		t.Fatal("the change did not land on the tick")
+	}
+	if _, ok := x.d.Secrets().Fingerprint("front"); ok {
+		t.Fatal("the tick that landed the change kept the secret")
+	}
+	if now, _ := os.ReadFile(filepath.Join(x.dir, fileSecrets)); bytes.Equal(now, sealed) {
+		t.Fatal("the sealed state still holds the erased secret")
+	}
+	x.restart()
+	if _, ok := x.d.Secrets().Fingerprint("front"); ok {
+		t.Fatal("the erased secret came back after a restart")
+	}
+
+	x.d.Close()
+	os.WriteFile(filepath.Join(x.dir, fileSecrets), []byte("not sealed state"), 0o600)
+	if _, err := x.open(); err == nil || !strings.Contains(err.Error(), "device secrets") {
+		t.Fatalf("a device-secret state that does not open: %v", err)
+	}
+	os.Remove(filepath.Join(x.dir, fileSecrets))
+	os.WriteFile(filepath.Join(x.dir, filePairKey), []byte("not a key\n"), 0o600)
+	if _, err := x.open(); err == nil || !strings.Contains(err.Error(), "pairing key") {
+		t.Fatalf("a pairing key that does not read: %v", err)
+	}
+}
