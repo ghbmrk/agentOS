@@ -16,18 +16,12 @@ import (
 	"github.com/google/go-tpm/tpm2/transport"
 )
 
-// Boot inputs (#6908, HW-5a, image ASSUMPTIONS I1): Secure Boot covers
-// neither the ESP entry's command line nor its initrd, so the seal must.
-// An approved boot path selects every PCR a boot input reaches (BootPCRs),
-// and the box approves the boot it runs only once the event log shows
-// Secure Boot on and the image's own command line: an edited one never
-// unseals, and no approval takes it in.
-
-// BootPCRs are the PCRs the boot inputs are measured into: 4 the boot
-// loader and kernel binaries (firmware and shim), 7 the Secure Boot state,
-// 9 the initrd and the kernel's own measure of its command line (Linux EFI
-// stub), 12 the command line systemd-boot passes (tpm_log_load_options).
-// Every boot path SignBoot approves selects all four.
+// BootPCRs (#6908, HW-5a, image ASSUMPTIONS I1): Secure Boot covers neither
+// the ESP entry's command line nor its initrd, so every approved boot path
+// selects the PCRs the boot inputs reach: 4 the loader and kernel binaries,
+// 7 Secure Boot, 9 the initrd and the kernel's measure of its command line
+// (Linux EFI stub), 12 the command line systemd-boot passes. SignBoot
+// approves a boot only once its event log shows the image's own.
 var BootPCRs = []uint{4, 7, 9, 12}
 
 const (
@@ -42,13 +36,12 @@ const (
 	algSHA256      = 0x000b
 )
 
-// ErrBootPath: the running boot's measured inputs are not the image's, or
-// the event log does not account for the PCRs that measured them.
-var ErrBootPath = errors.New("tpmseal: this boot's measured inputs are not the image's")
-
-// ErrSecureBootOff is the ErrBootPath of a boot with Secure Boot off: the
-// one an owner can fix in the firmware's settings.
-var ErrSecureBootOff = fmt.Errorf("%w: Secure Boot was not on", ErrBootPath)
+// ErrBootPath: the boot's measured inputs are not the image's, or the event
+// log does not account for them. ErrSecureBootOff is the one an owner can fix.
+var (
+	ErrBootPath      = errors.New("tpmseal: this boot's measured inputs are not the image's")
+	ErrSecureBootOff = fmt.Errorf("%w: Secure Boot was not on", ErrBootPath)
+)
 
 // Boot is what SignBoot checks the running boot against.
 type Boot struct {
@@ -56,9 +49,8 @@ type Boot struct {
 	Cmdline string // the image's command line, from the verified /usr
 }
 
-// The box's boot inputs: the image's command line, which mkosi.postinst
-// writes from mkosi.conf onto the verified /usr, and the kernel's copy of
-// the firmware's event log.
+// The image's command line (mkosi.postinst writes it onto the verified /usr)
+// and the kernel's copy of the firmware's event log.
 const (
 	BootCmdlineFile = "/usr/lib/agentos/boot-cmdline"
 	EventLogFile    = "/sys/kernel/security/tpm0/binary_bios_measurements"
@@ -85,16 +77,15 @@ type event struct {
 	data     []byte
 }
 
-// parseLog reads a crypto-agile event log: a Spec ID event in the SHA-1
-// format, naming each bank's digest size, then events carrying one digest
-// per bank. It keeps the SHA-256 digest of each event.
+// parseLog reads a crypto-agile event log: a SHA-1-format Spec ID event naming
+// each bank's digest size, then events with one digest per bank; it keeps SHA-256.
 func parseLog(b []byte) ([]event, error) {
 	r := reader{b: b}
 	// TCG_PCR_EVENT: pcr, type, a SHA-1 digest, the Spec ID event.
-	r.u32()
-	typ := r.u32()
+	r.u(4)
+	typ := r.u(4)
 	r.take(20)
-	spec := reader{b: r.take(int(r.u32()))}
+	spec := reader{b: r.take(int(r.u(4)))}
 	if r.err != nil {
 		return nil, r.err
 	}
@@ -102,19 +93,19 @@ func parseLog(b []byte) ([]event, error) {
 		return nil, errors.New("tpmseal: the event log is not in the crypto-agile format")
 	}
 	spec.take(8) // platform class, spec version, errata, uintn size
-	sizes := map[uint16]int{}
-	for n := spec.u32(); n > 0 && spec.err == nil; n-- {
-		alg := spec.u16()
-		sizes[alg] = int(spec.u16())
+	sizes := map[uint32]int{}
+	for n := spec.u(4); n > 0 && spec.err == nil; n-- {
+		alg := spec.u(2)
+		sizes[alg] = int(spec.u(2))
 	}
 	if spec.err != nil || sizes[algSHA256] != sha256.Size {
 		return nil, errors.New("tpmseal: the event log has no SHA-256 bank")
 	}
 	var out []event
 	for r.err == nil && len(r.b) > 0 {
-		e := event{pcr: r.u32(), typ: r.u32()}
-		for n := r.u32(); n > 0 && r.err == nil; n-- {
-			alg := r.u16()
+		e := event{pcr: r.u(4), typ: r.u(4)}
+		for n := r.u(4); n > 0 && r.err == nil; n-- {
+			alg := r.u(2)
 			size, ok := sizes[alg]
 			if !ok {
 				r.err = fmt.Errorf("tpmseal: the event log names an unknown hash %#x", alg)
@@ -123,7 +114,7 @@ func parseLog(b []byte) ([]event, error) {
 				e.digest = d
 			}
 		}
-		e.data = r.take(int(r.u32()))
+		e.data = r.take(int(r.u(4)))
 		if r.err == nil && e.digest == nil {
 			r.err = errors.New("tpmseal: an event has no SHA-256 digest")
 		}
@@ -149,18 +140,11 @@ func (r *reader) take(n int) []byte {
 	return v
 }
 
-func (r *reader) u16() uint16 {
-	if v := r.take(2); v != nil {
-		return binary.LittleEndian.Uint16(v)
-	}
-	return 0
-}
-
-func (r *reader) u32() uint32 {
-	if v := r.take(4); v != nil {
-		return binary.LittleEndian.Uint32(v)
-	}
-	return 0
+// u reads a little-endian integer of n (2 or 4) bytes.
+func (r *reader) u(n int) uint32 {
+	var v [4]byte
+	copy(v[:], r.take(n))
+	return binary.LittleEndian.Uint32(v[:])
 }
 
 // replay is the value pcr reads after the log's events for it.
@@ -180,22 +164,18 @@ var (
 	initrdWord  = regexp.MustCompile(`^initrd=[A-Za-z0-9_.+\\/-]+$`)
 )
 
-// secureBootVar is the UEFI_VARIABLE_DATA the firmware measures into PCR 7
-// for the SecureBoot variable, less its one byte of value (1 on, 0 off):
-// EFI_GLOBAL_VARIABLE's GUID, the name's length (10 characters) and the
-// value's (1), and the name in UTF-16LE.
+// secureBootVar is the SecureBoot variable's UEFI_VARIABLE_DATA, measured into PCR 7, less
+// its value byte (1 on, 0 off): EFI_GLOBAL_VARIABLE's GUID, name length 10, value length 1, name.
 var secureBootVar = []byte{
 	0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
 	10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
 	'S', 0, 'e', 0, 'c', 0, 'u', 0, 'r', 0, 'e', 0, 'B', 0, 'o', 0, 'o', 0, 't', 0,
 }
 
-// secureBootOn reports whether PCR 7 measured the SecureBoot variable as
-// 1, once, and never as 0: the firmware then checked every binary PCR 4
-// measured (shim, systemd-boot, the kernel) against db and dbx. It goes by
-// digests alone, which the replay ties to the PCR: with Secure Boot off,
-// any kernel could have run and written any log, but not taken the
-// firmware's "off" out of PCR 7.
+// secureBootOn reports whether PCR 7 measured SecureBoot as 1, once, and never 0, so the
+// firmware checked every binary PCR 4 measured against db and dbx. It goes by digests alone,
+// which the replay ties to the PCR: a kernel run with it off can write any log, but cannot
+// take the firmware's "off" out of PCR 7.
 func secureBootOn(evs []event) bool {
 	on := sha256.Sum256(append(slices.Clip(secureBootVar), 1))
 	off := sha256.Sum256(append(slices.Clip(secureBootVar), 0))
@@ -318,9 +298,8 @@ func cmdlineWords(got, want string) error {
 	return nil
 }
 
-// CheckBoot reads b's log alone, as SignBoot does but without the TPM's
-// PCRs to replay it against: a check before setup takes the Owner Card's
-// factors, which SignBoot repeats in full at enrollment.
+// CheckBoot checks b's log alone, as SignBoot does without the PCRs to replay it against:
+// setup's check before it takes the Owner Card's factors; enrollment repeats SignBoot in full.
 func CheckBoot(b Boot) error {
 	evs, err := parseLog(b.Log)
 	if err != nil {
