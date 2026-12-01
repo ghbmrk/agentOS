@@ -37,25 +37,30 @@ diag() {
 	journalctl -q -b -1 -o short-monotonic -t hostcheck-responder -t agentos-mor 2>&1 | tail -n 4 |
 		sed "s/^/HOSTCHECK-DIAG $1 order: /"
 }
-# IMG-seccomp-at-boot (#6881, #6890): every process of every running service runs under the seccomp filters its
-# unit's files load: Seccomp: 2, and Seccomp_filters: as many as the image build counted for the unit. The build
-# (mkosi.finalize, from the units its bpf check reads, #6836) writes "<service> <filters>" a line to
+# IMG-seccomp-at-boot (#6881, #6890): every process under every unit runs under the seccomp filters its unit's
+# files load: Seccomp: 2, and, for a service, Seccomp_filters: as many as the image build counted for it. The
+# build (mkosi.finalize, from the units its bpf check reads, #6836) writes "<service> <filters>" a line to
 # /usr/lib/agentos/seccomp-units, which dm-verity keeps as built, so a drop-in or credential that weakens or
 # replaces a unit's filters changes the count and fails, and none can take a service off the list. Every service
-# carries a filter: the type-wide drop-in denies bpf() to all of them (service.d/99-agentos-bpf.conf). A service
-# the list does not name (a transient or generated one) needs Seccomp: 2 alone, and is marked so.
+# carries a filter: the type-wide drop-in denies bpf() to all of them (service.d/99-agentos-bpf.conf). A unit
+# the list does not name (a transient or generated service, a scope, a mount's or socket's helper) needs
+# Seccomp: 2 alone, and is marked so; PID 1 alone in init.scope runs without one, by design.
+# The processes are found by control group, not by unit state: every group in the tree, each owned by the first
+# group on its path that is not a slice. A process whose groups are all slices (the root's) must be a kernel
+# thread. Then every service in auto-restart or failed fails, whatever the list says: one that loops or died
+# had processes this check could not read (#6990).
 # Read once startup has finished, so every unit the boot starts has started; a boot already stopping says so and
 # checks nothing. agentosd.service is checked first, and a missing list or core fails. A process gone between its
-# cgroup's list and its status is skipped; a service with no process left fails if the list names it (the core
+# group's list and its first read is skipped; a unit with no process left fails if the list names it (the core
 # always) and is named as exited otherwise. A process not yet right is read again each second, up to 5 seconds
 # for the whole check, while its unit stays in the run and state its read began in (the core: whatever its
 # state): PID 1 puts a unit's process in its group before systemd-executor loads the filters and execs the
-# unit's command, and a filter, once loaded, never goes. A unit other than the core that restarted
-# (another InvocationID) or left the running state while it was read, whose group may then hold a "+" command
-# that runs without the filters by design (the build check lists each), is read again once it is back at
-# running, within the same 5 seconds, and fails if a process is still not right then, or if it is not back
-# and the list names it. The core runs no "+" command, so its bad processes fail whatever its state. The
-# checked line ends the check with its count of failures. /run/hostcheck-seccomp.done is made at the end and
+# unit's command, and a filter, once loaded, never goes. A service other than the core that restarted
+# (another InvocationID) or left the running state while it was read, or one of whose processes exited while not
+# right, whose group may then have held a "+" command that runs without the filters by design (the build check
+# lists each), is read again once it is back at running, within the same 5 seconds, and fails if a process is
+# still not right then, or if it is not back, listed or not. Any other process seen not right that exited fails.
+# The checked line ends the check with its count of failures. /run/hostcheck-seccomp.done is made at the end and
 # removed at the start, for a probe that stops units (the image test's isolate).
 # HOSTCHECK_SECCOMP_ROOT is for tests/test_hostcheck.py.
 status() { sed -n 's/^Seccomp:[[:space:]]*/m=/p; s/^Seccomp_filters:[[:space:]]*/f=/p' "$r/proc/$1/status" 2>/dev/null | tr '\n' ' '; }
@@ -66,24 +71,48 @@ want() {
 	U=$1 T=$t awk '$1 == ENVIRON["U"] { print $2; f = 1; exit } $1 == ENVIRON["T"] { t = $2 } END { if (!f && t != "") print t }' \
 		"$r/usr/lib/agentos/seccomp-units" 2>/dev/null
 }
-# ok PID: whether PID's status shows Seccomp 2 and, for a listed unit, its count ($w).
+# groups: each control group as "<owner> <path>", its owner the first group on its path that is not a slice, or,
+# when all are, its own name ("-.slice" for the root).
+groups() {
+	(cd "$r/sys/fs/cgroup" 2>/dev/null && find . -name cgroup.procs) | awk -F/ '{
+		o = ""; for (i = 2; i < NF; i++) if ($i !~ /\.slice$/) { o = $i; break }
+		if (o == "") o = NF > 2 ? $(NF - 1) : "-.slice"
+		print o, substr($0, 2, length($0) - 14) }'
+}
+# pids OWNER: the processes of every group OWNER owns.
+pids() { groups | while read -r o g; do [ "$o" != "$1" ] || cat "$r/sys/fs/cgroup$g/cgroup.procs" 2>/dev/null; done; }
+# owners: every owner with a process, sorted.
+owners() { groups | while read -r o g; do [ -z "$(cat "$r/sys/fs/cgroup$g/cgroup.procs" 2>/dev/null)" ] || echo "$o"; done | sort -u; }
+# kthread PID: whether PID is a kernel thread (PF_KTHREAD in its stat flags, the 9th field).
+kthread() {
+	k=$(sed 's/.*) //' "$r/proc/$1/stat" 2>/dev/null | cut -d' ' -f7)
+	case $k in '' | *[!0-9]*) return 1 ;; esac
+	[ $((k / 2097152 % 2)) -eq 1 ]
+}
+# ok PID: whether PID is right for its owner $u: a kernel thread outside any unit; PID 1 in init.scope; else
+# Seccomp 2 and, for a listed service, its count ($w). st holds what was read.
 ok() {
 	st=" $(status "$1")"
+	case $u in *.service | *.scope | *.socket | *.mount | *.swap) ;; *) kthread "$1"; return ;; esac
+	[ "$u/$1" != init.scope/1 ] || return 0
 	case $st in *" m=2 "*) ;; *) return 1 ;; esac
 	[ -z "$w" ] || case $st in *" f=$w "*) ;; *) return 1 ;; esac
 }
+prop() { systemctl show -p "$1" --value -- "$2"; }
 # same UNIT: whether UNIT is the core, or still in the run ($inv) and state it was in when its read began.
-same() { [ "$1" = agentosd.service ] || [ "$(systemctl show -p InvocationID --value "$1")/$(systemctl show -p SubState --value "$1")" = "$inv/running" ]; }
-# procs UNIT: read every process of UNIT's group and every group below it into n (how many) and bad.
+same() { [ "$1" = agentosd.service ] || [ "$(prop InvocationID "$1")/$(prop SubState "$1")" = "$inv/running" ]; }
+# procs UNIT: read every process UNIT owns into n (how many), bad (not right) and lost (seen not right, then gone).
 procs() {
-	cg=$(systemctl show -p ControlGroup --value "$1")
-	n=0 bad=
-	for pid in $([ -n "$cg" ] && find "$r/sys/fs/cgroup$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
-		while ! ok "$pid" && [ -e "$r/proc/$pid" ] && [ "$waited" -lt 5 ] && same "$1"; do
+	n=0 bad= lost=
+	for pid in $(pids "$1"); do
+		seen=
+		while ! ok "$pid"; do
+			case $st in *" m="*) seen=1 ;; esac
+			[ -e "$r/proc/$pid" ] && [ "$waited" -lt 5 ] && same "$1" || break
 			sleep 1
 			waited=$((waited + 1))
 		done
-		[ -e "$r/proc/$pid" ] || continue
+		[ -e "$r/proc/$pid" ] || { [ -z "$seen" ] || lost="$lost $pid"; continue; }
 		n=$((n + 1))
 		ok "$pid" || bad="$bad $pid"
 	done
@@ -97,36 +126,61 @@ seccomp() {
 	running | degraded) ;;
 	*) echo "HOSTCHECK-SECCOMP skipped: system ${state:-unknown}"; true 2>/dev/null >"$r/run/hostcheck-seccomp.done"; return ;;
 	esac
-	checked= failed=0 waited=0
+	checked= failed=0 waited=0 gone=
 	listed=yes
 	[ -s "$r/usr/lib/agentos/seccomp-units" ] || { listed=; fail "no list of services at /usr/lib/agentos/seccomp-units"; }
-	for u in agentosd.service $(systemctl list-units --type=service --state=running --plain --no-legend | cut -d' ' -f1); do
+	for u in agentosd.service $(owners); do
 		case "$checked " in *" $u:"*) continue ;; esac
-		w=$(want "$u") mark= gone=
-		[ -n "$w" ] || mark=undeclared:
+		w= mark= inv=
+		case $u in
+		*.service) w=$(want "$u") ;;
+		*.scope | *.socket | *.mount | *.swap) ;;
+		*) mark=kernel: ;;
+		esac
+		[ -n "$w" ] || [ -n "$mark" ] || mark=undeclared:
 		[ -n "$w" ] || [ "$u" != agentosd.service ] || [ -z "$listed" ] || fail "agentosd.service is not on the list of services"
-		inv=$(systemctl show -p InvocationID --value "$u")
+		[ "$mark" = kernel: ] || inv=$(prop InvocationID "$u")
 		procs "$u"
-		if [ -n "$bad" ] && [ "$u" != agentosd.service ]; then
-			now=$(systemctl show -p InvocationID --value "$u")/$(systemctl show -p SubState --value "$u")
-			if [ "$now" != "$inv/running" ]; then
-				echo "HOSTCHECK-SECCOMP restarted: $u $now, not $inv/running:$bad; read again at running"
-				until [ "$(systemctl show -p SubState --value "$u")" = running ] || [ "$waited" -ge 5 ]; do
+		case $u in agentosd.service) ;; *.service)
+			now=$(prop InvocationID "$u")/$(prop SubState "$u")
+			if [ -n "$lost" ] || { [ -n "$bad" ] && [ "$now" != "$inv/running" ]; }; then
+				echo "HOSTCHECK-SECCOMP read again at running: $u $now, was $inv/running, not right:$bad$lost"
+				until [ "$(prop SubState "$u")" = running ] || [ "$waited" -ge 5 ]; do
 					sleep 1
 					waited=$((waited + 1))
 				done
-				n=0 bad= inv=$(systemctl show -p InvocationID --value "$u")
-				if [ "$(systemctl show -p SubState --value "$u")" = running ]; then procs "$u"; else gone="was not back at running"; fi
-			fi
-		fi
+				inv=$(prop InvocationID "$u")
+				if [ "$(prop SubState "$u")" = running ]; then
+					procs "$u"
+				else
+					n=0 bad= lost=
+					gone="$gone $u"
+					fail "$u was not back at running"
+				fi
+			fi ;;
+		esac
+		for b in $lost; do
+			fail "$u pid $b exited before it showed Seccomp 2${w:+ and $w}"
+		done
 		if [ "$n" -eq 0 ]; then
-			if [ -n "$w" ]; then fail "$u ${gone:-has no process}"; else checked="$checked $u:${mark}exited"; continue; fi
+			case " $gone " in *" $u "*) ;; *) [ -z "$w" ] || fail "$u has no process" ;; esac
+			[ -n "$w" ] || { checked="$checked $u:${mark}exited"; continue; }
 		fi
 		for b in $bad; do
-			s=$(status "$b")
-			fail "$u pid $b $(echo "${s:-m=unread }" | sed 's/m=/Seccomp /; s/ f=/ filters /; s/ $//'), want 2${w:+ and $w}"
+			if [ "$mark" = kernel: ]; then
+				fail "$u pid $b is not a kernel thread, and no unit owns it"
+			else
+				s=$(status "$b")
+				fail "$u pid $b $(echo "${s:-m=unread }" | sed 's/m=/Seccomp /; s/ f=/ filters /; s/ $//'), want 2${w:+ and $w}"
+			fi
 		done
 		checked="$checked $u:$mark$n"
+	done
+	# A service that loops or died between its starts holds no process to read: auto-restart and failed fail.
+	for us in $(systemctl list-units --all --type=service --plain --no-legend |
+		awk '$1 !~ /\./ { $1 = ""; $0 = $0 } $4 ~ /^(auto-restart|failed)/ { print $1 "=" $4 }'); do
+		case " $gone " in *" ${us%%=*} "*) continue ;; esac
+		fail "${us%%=*} is ${us#*=}"
 	done
 	echo "HOSTCHECK-SECCOMP checked, $failed failed:$checked"
 	true 2>/dev/null >"$r/run/hostcheck-seccomp.done"
