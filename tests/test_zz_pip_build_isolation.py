@@ -73,7 +73,7 @@ class Credit(unittest.TestCase):
                 text = (ROOT / f).read_text()
                 hashed = [x for x in text.splitlines() if "--require-hashes" in x and "pip" in x]
                 self.assertTrue(hashed and all(":all:" in x for x in hashed), f)
-                n = pins.FETCH_NOT_YET[f][1]
+                n = pins.FETCH_NOT_YET[f][1] if f in pins.FETCH_NOT_YET else 0  # ci.yml owes none since #6515
                 self.assertEqual(pins.yaml_sites(text), n)
                 # Dropping the flag from one install adds that install as a site.
                 flag = "--only-binary=:all: " if "--only-binary=:all: " in text else "--only-binary :all: "
