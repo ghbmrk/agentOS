@@ -3748,6 +3748,54 @@ class MovedDecls(unittest.TestCase):
         par = MOVE_TEST.replace('t.Fatal("down")\n\t}', 't.Fatal("down")\n\t}\n\tt.Parallel()')
         self.assertRegex(late(par)[1], r"every test is a change \(broker/hint/hint_test\.go:\d+: Parallel not a subtest's first statement\)")
 
+    def test_a_method_call_on_a_time_value_reads_no_package_method(self):
+        # #6764 (and #6867): `var at23 = day0.Add(...)`, day0 a time.Time, read as a call of the package's
+        # marked method Add, so adding a test widened every test of broker/cmd/agentosd.
+        # REQ: TOOL-mutgate-method-name-marks
+        new = 'package hint\n\nimport "testing"\n\nfunc TestNew(t *testing.T) {\n\tif Up(2) != 3 {\n\t\tt.Fatal(0)\n\t}\n}\n'
+        every, only = (["TestDown", "TestNew", "TestUp"], ["TestDown", "TestUp"]), (["TestNew"], [])
+        imp = lambda *paths: MOVE_TEST.replace('\t"testing"\n', "".join(f'\t{p}\n' for p in paths) + '\t"testing"\n')
+        # T's Add (and Date) may change the test flags: a call of either marks.
+        src = TWO_SRC.replace("package hint\n", 'package hint\n\nimport "flag"\n') \
+            + '\n// T is a setter.\ntype T int\n\n// Add shuffles.\nfunc (T) Add(int) T {\n\tflag.Set("test.shuffle", "on")\n\treturn 0\n}\n' \
+            + '\n// Date shuffles.\nfunc (T) Date() T { return T(0).Add(0) }\n' \
+            + '\n// String shuffles.\nfunc (T) String() string {\n\tT(0).Add(0)\n\treturn ""\n}\n'
+
+        def late(test, more=None):
+            err, more = io.StringIO(), more or {}
+            with mock.patch.object(mutgate, "SAID", set()), contextlib.redirect_stderr(err):
+                got = self.reach({"hint_test.go": test, **more}, {"hint_test.go": test, "z_test.go": new, **more}, src=src)
+            return got, err.getvalue()
+        day0 = '\nvar day0 = time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC)\n'
+        for name, test in (
+                ("a time.Date var", imp('"time"') + day0 + '\nvar at23 = day0.Add(23 * time.Hour)\n'),
+                ("a chain", imp('"time"') + day0 + '\nvar at23 = day0.Add(23 * time.Hour)\n\nvar at7 = at23.Add(8 * time.Hour)\n'),
+                ("an aliased import", imp('tm "time"') + '\nvar day0 = tm.Unix(0, 0)\n\nvar later = day0.Add(tm.Hour)\n'),
+                ("a declared type", imp('"time"') + '\nvar day0 time.Time\n\nvar later = day0.Add(time.Hour)\n'),
+                ("a pointer type", imp('"time"') + '\nvar where *time.Location = time.UTC\n\nvar name = where.String()\n'),
+                ("in another file", imp('"time"') + '\nvar at23 = day0.Add(23 * time.Hour)\n\nvar _ = time.UTC\n')):
+            with self.subTest("narrow " + name):
+                more = {"day_test.go": 'package hint\n\nimport "time"\n' + day0} if name == "in another file" else None
+                self.assertEqual(late(test, more), (only, ""))
+        # The package's own type, a type not read, a name bound twice or in a scope of its own still widens.
+        for name, test, *more in (
+                ("T's value", MOVE_TEST + '\nvar v = T(0).Add(1)\n'),
+                ("a T var", MOVE_TEST + '\nvar t0 T\n\nvar v = t0.Add(1)\n'),
+                ("a T call", MOVE_TEST + '\nvar t0 = T(0)\n\nvar v = t0.Add(1)\n'),
+                ("a package function", MOVE_TEST + '\nvar t0 = zero()\n\nvar v = t0.Add(1)\n\nfunc zero() T { return 0 }\n'),
+                ("an index", imp('"slices"') + '\nvar ts = slices.Clone([]T{0})\n\nvar v = ts[0].Add(1)\n'),
+                ("a generic std slice", imp('"slices"') + '\nvar ts = slices.Clone(Ts{0})\n\nvar v = ts.Add(1)\n\n// Ts is T\'s list.\ntype Ts []T\n\nfunc (Ts) Add(int) T { return T(0).Add(0) }\n'),
+                ("a generic std call", imp('"cmp"') + '\nvar t0 = cmp.Or(T(0), T(1))\n\nvar v = t0.Add(1)\n'),
+                ("a shadow in a literal", imp('"time"') + day0 + '\nvar v = func() T {\n\tday0 := T(0)\n\treturn day0.Add(1)\n}()\n'),
+                ("an init", imp('"time"') + day0 + '\nfunc init() {\n\tday0 := T(0)\n\tday0.Add(1)\n}\n'),
+                ("two names", imp('"time"') + '\nvar day0, t0 = time.Now(), T(0)\n\nvar v = t0.Add(1)\n'),
+                ("bound twice", imp('"time"') + day0 + '\nvar at23 = day0.Add(23 * time.Hour)\n', {"x_test.go": 'package hint_test\n\nimport "time"\n' + day0}),
+                ("a grouped var", imp('"time"') + '\nvar (\n\tday0 = T(0)\n\tv    = day0.Add(1)\n)\n\nvar _ = time.UTC\n')):
+            with self.subTest("widen " + name):
+                got, err = late(test, *more)
+                self.assertEqual(got, every)
+                self.assertRegex(err, r"\(broker/hint/hint_test\.go:\d+: (package var|init)")
+
     def test_a_package_outside_the_module_stays_all_marked_when_asked_twice(self):
         # Security on #6686 (#6687 item 5): the memo's placeholder is None, so a lookup that returned
         # early reads as everything marked the second time too, never as nothing marked.
