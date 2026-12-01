@@ -56,8 +56,7 @@ const (
 	EventLogFile    = "/sys/kernel/security/tpm0/binary_bios_measurements"
 )
 
-// ReadBoot reads a Boot from the command line and event log files. Both
-// are the kernel's or the verified /usr's, which no unit on the box writes.
+// ReadBoot reads a Boot from those files, which no unit on the box writes.
 func ReadBoot(cmdline, eventLog string) (Boot, error) {
 	c, err := os.ReadFile(cmdline)
 	if err != nil {
@@ -194,9 +193,8 @@ func secureBootOn(evs []event) bool {
 	return n == 1
 }
 
-// checkBoot finds in evs, which must account for values (PCRs 7, 9 and
-// 12; nil reads the log alone), Secure Boot on, exactly the image's
-// command line and one initrd measured, and nothing else in PCRs 9 and 12.
+// checkBoot finds in evs, which must account for values (PCRs 7, 9 and 12; nil reads the log
+// alone), Secure Boot on, the image's command line, one initrd, and nothing else in PCRs 9 and 12.
 func checkBoot(evs []event, values map[uint32][]byte, want string) error {
 	for _, p := range []uint32{secureBootPCR, initrdPCR, cmdlinePCR} {
 		if values != nil && !bytes.Equal(replay(evs, p), values[p]) {
@@ -247,9 +245,8 @@ func tag(data []byte) uint32 {
 	return binary.LittleEndian.Uint32(data)
 }
 
-// cmdline decodes systemd-boot's load options: NUL-terminated UTF-16LE,
-// printable ASCII only, with no quote, so the kernel and systemd split it
-// on spaces exactly as strings.Fields does.
+// cmdline decodes systemd-boot's load options: NUL-terminated UTF-16LE, printable ASCII, no
+// quote, so the kernel and systemd split it on spaces exactly as strings.Fields does.
 func cmdline(b []byte) (string, error) {
 	if len(b) < 2 || len(b)%2 != 0 {
 		return "", fmt.Errorf("%w: the command line is not UTF-16", ErrBootPath)
@@ -270,10 +267,9 @@ func cmdline(b []byte) (string, error) {
 	return s, nil
 }
 
-// cmdlineWords requires got to be want's words in want's order, with one
-// usrhash= and, anywhere among them, the initrd= word systemd-boot adds per
-// entry initrd line; the stub ignores those words once it has the measured
-// initrd systemd-boot passes it, which checkBoot requires.
+// cmdlineWords requires got to be want's words in order, with one usrhash= and, anywhere, the
+// initrd= word systemd-boot adds per entry initrd; the stub ignores those once it has the
+// measured initrd systemd-boot passes it, which checkBoot requires.
 func cmdlineWords(got, want string) error {
 	w := strings.Fields(want)
 	if len(w) == 0 {
@@ -310,9 +306,8 @@ func CheckBoot(b Boot) error {
 	return checkBoot(evs, nil, b.Cmdline)
 }
 
-// SignBoot approves the boot path this PC is running now. The selection
-// must hold BootPCRs, and the event log must show Secure Boot on, the
-// image's command line and one initrd measured (ErrBootPath otherwise).
+// SignBoot approves the boot path this PC runs now: the selection must hold BootPCRs, and the
+// event log show Secure Boot on, the image's command line and one initrd (ErrBootPath otherwise).
 func SignBoot(t transport.TPM, key *ecdsa.PrivateKey, pcrs []uint, b Boot) (Policy, error) {
 	pcrs, err := normPCRs(pcrs)
 	if err != nil {
