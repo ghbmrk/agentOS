@@ -1111,3 +1111,19 @@ func TestPutStopsAtEachFailure(t *testing.T) {
 		}
 	}
 }
+
+// Putting an absent path whose parent the source hides: the parent's put
+// (a whiteout) already removed it, and Put stops there.
+func TestPutOfAPathItsParentsPutRemoved(t *testing.T) {
+	low := t.TempDir()
+	write(t, low, "x/old", "image")
+	src := View{Lower: low, Upper: t.TempDir()}
+	mkWhiteout(t, filepath.Join(src.Upper, "x"))
+	dst := View{Lower: low, Upper: t.TempDir()}
+	if err := Put(dst, src, "x/old"); err != nil {
+		t.Fatalf("Put of a path its hidden parent removed: %v", err)
+	}
+	if e := stat(t, dst.Upper, "x"); e.Kind != Whiteout {
+		t.Errorf("x = %v, want a whiteout", e.Kind)
+	}
+}
