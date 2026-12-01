@@ -1571,14 +1571,29 @@ def _clause(path, module, commit):
     return CLAUSES[(path, module, commit)]
 
 
-def _read_clause(path, module, commit):
-    """_clause, not memoized."""
-    if not module or not (path == module or path.startswith(module + "/")):
+def _read_rel(path, module):
+    """The directory under broker/ that holds import path's package as the gate's `go test` builds it, or
+    None (a standard package, or no module): the module's own, or for any other path with a dot in its
+    first element its copy under broker/vendor/, which Go builds from by default (go.mod's go line is
+    past 1.14 and no workflow sets -mod; #6764); None under a GOFLAGS naming -mod. A path with no vendored
+    copy reads as no files."""
+    if not module:
         return None
-    rel = path[len(module) + 1:] if path != module else ""
+    if path == module or path.startswith(module + "/"):
+        return path[len(module) + 1:] if path != module else ""
+    return None if _std(path) or "-mod" in os.environ.get("GOFLAGS", "") else "vendor/" + path
+
+
+def _read_clause(path, module, commit):
+    """_clause, not memoized (_read_rel: `golang.org/x/text/unicode/norm` names `norm`), or None when the
+    package's built files name more than one clause, or none."""
+    rel = _read_rel(path, module)
+    if rel is None:
+        return None
     got = _go_files(rel, commit) if ".." not in rel.split("/") else None
+    # A file no build compiles (unbuilt: `//go:build ignore`, a generator's `package main`) names nothing.
     found = {(m := re.search(r"^package\s+(\w+)", _uncommented(t, False), re.M)) and m[1]
-             for p, t in (got or {}).items() if not p.endswith("_test.go")}
+             for p, t in (got or {}).items() if not p.endswith("_test.go") and not unbuilt(p, t)}
     return found.pop() if len(found) == 1 else None
 
 
@@ -1863,18 +1878,17 @@ OUTSIDE = {}  # (import path, module, commit): _outside_marks'
 
 
 def _outside_marks(path, module, commit):
-    """The marked names (_marks) of the non-test files of this module's package at import path, or None
-    (everything marked) when it is not this module's or a file of it is not read. Memoized; a cycle,
-    which Go refuses, reads as None."""
+    """The marked names (_marks) of the non-test files of the package at import path (this module's, or a
+    vendored copy: _read_rel), or None (everything marked) when it is neither, has no file, or a file of
+    it is not read. Memoized; a cycle, which Go refuses, reads as None."""
     key = (path, module, commit)
     if key in OUTSIDE:
         return OUTSIDE[key]
     OUTSIDE[key] = None
-    if not module or not (path == module or path.startswith(module + "/")):
+    if (rel := _read_rel(path, module)) is None:
         return None
-    rel = path[len(module) + 1:] if path != module else ""
     files = _go_files(rel, commit) if ".." not in rel.split("/") else None
-    if files is None:
+    if not files:  # none read, or no vendored copy
         return None
     files = {p: t for p, t in files.items() if not is_test(p)}
     facts = {p: _facts(p, t) for p, t in files.items()}

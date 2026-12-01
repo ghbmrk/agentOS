@@ -3777,6 +3777,43 @@ class MovedDecls(unittest.TestCase):
             with self.subTest("narrow " + name):
                 more = {"day_test.go": 'package hint\n\nimport "time"\n' + day0} if name == "in another file" else None
                 self.assertEqual(late(test, more), (only, ""))
+        # An import outside the module is named by its vendored copy's clause, so a selector of another
+        # base is not read as one of an import not named (#6754's broker/localui: golang.org/x/text/unicode/norm).
+        golib = 'package golib\n\n// On does nothing.\nfunc On() {}\n'
+        vend = imp('"github.com/x/go-lib"', '"time"') + day0 + '\nfunc init() {\n\t_ = day0.Year()\n}\n\nfunc use() { golib.On() }\n'
+
+        def vendored(extra):
+            err = io.StringIO()
+            with mock.patch.object(mutgate, "SAID", set()), contextlib.redirect_stderr(err):
+                got = self.reach({"hint_test.go": vend}, {"hint_test.go": vend, "z_test.go": new}, src=src, extra=extra)
+            return got, err.getvalue()
+        self.assertEqual(vendored({"vendor/github.com/x/go-lib/lib.go": golib}), (only, ""))
+        with mock.patch.dict(os.environ, {"GOFLAGS": "-mod=mod"}), mock.patch.object(mutgate, "CLAUSES", {}), \
+                mock.patch.object(mutgate, "OUTSIDE", {}):
+            self.assertEqual(vendored({"vendor/github.com/x/go-lib/lib.go": golib})[0], every)  # no vendored build
+        # Its marks are read as a module package's: an init calling a vendored function that changes no
+        # flag narrows, one calling a vendored function that sets one widens.
+        sets = golib.replace("package golib\n", 'package golib\n\nimport "flag"\n') + '\n// Set shuffles.\nfunc Set() { flag.Set("test.shuffle", "on") }\n'
+        calls = lambda f: vend.replace("_ = day0.Year()", f"golib.{f}()")
+        for f, want in (("On", (only, "")), ("Set", None)):
+            err = io.StringIO()
+            with mock.patch.object(mutgate, "SAID", set()), contextlib.redirect_stderr(err):
+                got = self.reach({"hint_test.go": calls(f)}, {"hint_test.go": calls(f), "z_test.go": new}, src=src,
+                                 extra={"vendor/github.com/x/go-lib/lib.go": sets})
+            if want:
+                self.assertEqual((got, err.getvalue()), want)
+            else:
+                self.assertEqual(got, every)
+        got, err = vendored({})
+        self.assertEqual(got, every)
+        self.assertRegex(err, r"\(broker/hint/hint_test\.go:\d+: init\)")
+        # A module package's generator (`//go:build ignore`, `package main`) leaves its clause read
+        # (#6754's broker/owner/gen_skelfold.go); a built file of another clause does not.
+        vend = vend.replace('"github.com/x/go-lib"', '"example.invalid/broker/lib"').replace("golib.On", "lib.Plain")
+        lib = {"lib/lib.go": 'package lib\n\n// Plain does nothing.\nfunc Plain() {}\n'}
+        gen = 'package main\n\nfunc main() {}\n'
+        self.assertEqual(vendored({**lib, "lib/gen.go": "//go:build ignore\n\n" + gen}), (only, ""))
+        self.assertEqual(vendored({**lib, "lib/gen.go": gen})[0], every)
         # The package's own type, a type not read, a name bound twice or in a scope of its own still widens.
         for name, test, *more in (
                 ("T's value", MOVE_TEST + '\nvar v = T(0).Add(1)\n'),
