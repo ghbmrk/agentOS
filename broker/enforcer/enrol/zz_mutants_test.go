@@ -195,7 +195,9 @@ func TestCorruptStateRefused(t *testing.T) {
 		"enrolled, no recovery": func(s *state) { s.Recovery = nil },
 		"reset with owner":      func(s *state) { s.Phase, s.Recovery, s.Pending = Reset, nil, nil },
 		"unknown phase":         func(s *state) { s.Phase = "phase-unknown" },
-		"foreign pending":       func(s *state) { s.Pending = &replacement{Key: foreign, Recovery: s.Pending.Recovery, DueMS: s.Pending.DueMS} },
+		"foreign pending": func(s *state) {
+			s.Pending = &replacement{Key: foreign, Recovery: s.Pending.Recovery, DueMS: s.Pending.DueMS}
+		},
 	}
 	for name, edit := range cases {
 		st := base
