@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -487,6 +488,10 @@ type Manager struct {
 	// afterCheck, set only by tests, runs where ResumeFromCheckpoint,
 	// Merge or DeleteFiles has checked a machine and not yet acted on it.
 	afterCheck func(id string)
+	// createTailGap, set only by tests, runs between a failed create's
+	// release and unreserve: the order is pinned by running a destroy and
+	// a same-ID create there (#1712).
+	createTailGap func(id string)
 
 	diskMu   sync.Mutex // serializes disk reservations
 	diskHeld int64      // bytes reserved for copies in progress
@@ -799,6 +804,9 @@ func (m *Manager) create(ctx context.Context, id string, s Spec, seed map[string
 	}
 	if err != nil {
 		m.release(mc)
+		if h := m.createTailGap; h != nil {
+			h(mc.ID)
+		}
 		m.unreserve(mc)
 		return Machine{}, err
 	}
@@ -1142,7 +1150,7 @@ func writeSeed(upper string, seed map[string][]byte) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := openSeedFile(dst)
 		if err != nil {
 			return err
 		}
@@ -1155,6 +1163,12 @@ func writeSeed(upper string, seed map[string][]byte) error {
 		}
 	}
 	return nil
+}
+
+// openSeedFile creates one seed file, refusing one already there; a
+// variable so a test can fail a seed's write or close.
+var openSeedFile = func(name string) (io.WriteCloser, error) {
+	return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 }
 
 // stopRuntime kills the machine and waits until its memory is released.

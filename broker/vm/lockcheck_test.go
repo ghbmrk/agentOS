@@ -65,6 +65,14 @@ var plainLocks = map[string]struct {
 // plainLocks allows it.
 func TestMachineLockOnlyThroughLockLive(t *testing.T) {
 	fset, pkg, files, info := typeCheckVM(t)
+	if bad := lockFindings(t, fset, pkg, files, info); len(bad) > 0 {
+		t.Fatalf("a machine's lock taken other than through lockLive, lockEndingExecLive or tryLockLive (V38; a retired handle may name a new machine): use one of those, or add the function to plainLocks with why a retired handle is safe there:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+// lockFindings is the lock check over files, type-checked as package vm:
+// one line per function that breaks it.
+func lockFindings(t testing.TB, fset *token.FileSet, pkg *types.Package, files []*ast.File, info *types.Info) []string {
 	mt, ok := pkg.Scope().Lookup("machine").(*types.TypeName)
 	if !ok {
 		t.Fatal("no type machine in package vm")
@@ -87,42 +95,85 @@ func TestMachineLockOnlyThroughLockLive(t *testing.T) {
 	lockEndingExec := sel.Obj()
 
 	found := map[string][]string{}
+	// Any other use of mc.mu or lockEndingExec, such as an alias
+	// (mu := &mc.mu; mu.Lock()), a method value (lk := mc.mu.Lock; lk()) or
+	// a method expression, would take the lock out of the check's sight
+	// (Security delta 2 P-L4 on #1575, #1710): each is refused outright.
+	var evade []string
+	// unsafe or reflect reaches mu without naming it, as
+	// (*sync.Mutex)(unsafe.Pointer(mc)) does while mu is the first field
+	// (Security on #6609): package vm imports neither.
+	for _, f := range files {
+		for _, im := range f.Imports {
+			if p := strings.Trim(im.Path.Value, `"`); p == "unsafe" || p == "reflect" {
+				evade = append(evade, fmt.Sprintf("%s imports %s, which can take a machine's lock out of the check's sight", fset.Position(im.Pos()), p))
+			}
+		}
+	}
 	for _, f := range files {
 		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
+			// A package-level func literal (a var's value) is read too,
+			// under no function's name, so no allowlist entry covers it.
+			var body ast.Node = d
+			name := "package-level declaration"
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				if fd.Body == nil {
+					continue
+				}
+				body, name = fd.Body, funcName(fd)
 			}
-			name := funcName(fd)
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
+			var stack []ast.Node
+			ast.Inspect(body, func(n ast.Node) bool {
+				if n == nil {
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				parent := func(up int) ast.Node {
+					if len(stack) < up {
+						return nil
+					}
+					return stack[len(stack)-up]
+				}
+				stack = append(stack, n)
+				s, ok := n.(*ast.SelectorExpr)
 				if !ok {
 					return true
 				}
-				s, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok {
+				sl := info.Selections[s]
+				if sl == nil {
 					return true
 				}
-				switch s.Sel.Name {
-				case "Lock", "TryLock":
-					inner, ok := s.X.(*ast.SelectorExpr)
-					if !ok {
+				at := fset.Position(s.Pos()).String()
+				switch sl.Obj() {
+				case muField:
+					// Only mc.mu.Lock(), mc.mu.TryLock() and mc.mu.Unlock().
+					m, ok := parent(2).(*ast.SelectorExpr)
+					call, cok := parent(3).(*ast.CallExpr)
+					if !ok || m.X != s || !cok || call.Fun != m {
+						evade = append(evade, fmt.Sprintf("%s selects a machine's mu other than to call Lock, TryLock or Unlock on it: %s", name, at))
 						return true
 					}
-					if sl := info.Selections[inner]; sl != nil && sl.Obj() == muField {
+					switch m.Sel.Name {
+					case "Lock", "TryLock":
 						found[name] = append(found[name], fset.Position(call.Pos()).String())
+					case "Unlock":
+					default:
+						evade = append(evade, fmt.Sprintf("%s calls %s on a machine's mu: %s", name, m.Sel.Name, at))
 					}
-				case "lockEndingExec":
-					if sl := info.Selections[s]; sl != nil && sl.Obj() == lockEndingExec {
-						found[name] = append(found[name], fset.Position(call.Pos()).String())
+				case lockEndingExec:
+					call, ok := parent(2).(*ast.CallExpr)
+					if !ok || call.Fun != s {
+						evade = append(evade, fmt.Sprintf("%s uses lockEndingExec other than by calling it: %s", name, at))
+						return true
 					}
+					found[name] = append(found[name], fset.Position(call.Pos()).String())
 				}
 				return true
 			})
 		}
 	}
 
-	var bad []string
+	bad := evade
 	for name, at := range found {
 		if len(at) > plainLocks[name].n {
 			bad = append(bad, fmt.Sprintf("%s takes a machine's lock %d time(s) other than through lockLive (allowed %d): %s", name, len(at), plainLocks[name].n, strings.Join(at, ", ")))
@@ -140,9 +191,7 @@ func TestMachineLockOnlyThroughLockLive(t *testing.T) {
 		t.Fatal("the check found no lock at all: it is not looking")
 	}
 	sort.Strings(bad)
-	if len(bad) > 0 {
-		t.Fatalf("a machine's lock taken other than through lockLive, lockEndingExecLive or tryLockLive (V38; a retired handle may name a new machine): use one of those, or add the function to plainLocks with why a retired handle is safe there:\n%s", strings.Join(bad, "\n"))
-	}
+	return bad
 }
 
 // funcName names fd as Type.Method, or Func.
@@ -164,6 +213,14 @@ func funcName(fd *ast.FuncDecl) string {
 // lint loader, and fails on a file of the package it leaves unread.
 func typeCheckVM(t *testing.T) (*token.FileSet, *types.Package, []*ast.File, *types.Info) {
 	t.Helper()
+	l, p := loadVM(t)
+	return l.Fset, p.Types, p.Files, p.Info
+}
+
+// loadVM loads package vm's non-test files through the shared lint
+// loader, and fails on a file of the package it leaves unread.
+func loadVM(t *testing.T) (*lintload.Loaded, *lintload.Package) {
+	t.Helper()
 	l, err := lintload.Load(".", lintload.Build{}, ".")
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +231,5 @@ func typeCheckVM(t *testing.T) (*token.FileSet, *types.Package, []*ast.File, *ty
 	if len(l.Packages) != 1 {
 		t.Fatalf("loaded %d packages, want vm alone", len(l.Packages))
 	}
-	p := l.Packages[0]
-	return l.Fset, p.Types, p.Files, p.Info
+	return l, l.Packages[0]
 }
