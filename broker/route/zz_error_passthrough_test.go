@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// REQ: CAP-9
+// REQ: PLN-7
 //
 // Row ROUTE-openai-error-passthrough (#6614): a provider's error body
 // never reaches the guest verbatim, on the exhausted path or the direct
