@@ -64,10 +64,10 @@ while True:
     libc.renameat2(-100, a, -100, b, 2)  # fails while an operation removed one
 `
 
-// reset empties a's directory, wherever the swap left it, and puts back
+// resetSwap empties a's directory, wherever the swap left it, and puts back
 // what an operation removed or replaced: one directory and one symlink
 // to outside between a and its link.
-func reset(a, outside string) {
+func resetSwap(a, outside string) {
 	link := a + ".link"
 	kind := func(p string) string {
 		// Emptied through a handle opened without following p, so a
@@ -100,7 +100,7 @@ func reset(a, outside string) {
 	}
 }
 
-func empty(t *testing.T, dir string) {
+func onlySecretIn(t *testing.T, dir string) {
 	t.Helper()
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -142,11 +142,11 @@ func TestPutNeverWritesOutsideTheLayer(t *testing.T) {
 		for _, rel := range []string{"a/b/f", "a/b/d", "a/b"} {
 			overlay.Put(dst, src, rel)
 		}
-		empty(t, out) // before reset, so nothing an op wrote outside is cleared first
-		reset(a, out)
+		onlySecretIn(t, out) // before reset, so nothing an op wrote outside is cleared first
+		resetSwap(a, out)
 	}
 	stop()
-	empty(t, out)
+	onlySecretIn(t, out)
 	if b, err := os.ReadFile(filepath.Join(out, "secret")); err != nil || string(b) != "host secret" {
 		t.Fatalf("outside file changed: %q, %v", b, err)
 	}
@@ -203,7 +203,7 @@ func TestCopyNeverReadsOutsideTheLayer(t *testing.T) {
 		})
 	}
 	stop()
-	empty(t, out)
+	onlySecretIn(t, out)
 }
 
 func TestCopyRefusesASymlinkedLayer(t *testing.T) {
@@ -253,11 +253,11 @@ func TestWriteNewNeverWritesOutsideTheLayer(t *testing.T) {
 	stop := swapper(t, a, out)
 	for range raceRounds {
 		overlay.WriteNew(upper, "a/b/seed", []byte("seed"))
-		empty(t, out) // before reset, so nothing an op wrote outside is cleared first
-		reset(a, out)
+		onlySecretIn(t, out) // before reset, so nothing an op wrote outside is cleared first
+		resetSwap(a, out)
 	}
 	stop()
-	empty(t, out)
+	onlySecretIn(t, out)
 	// The race may leave a link at a: start the plain checks afresh.
 	os.Remove(a)
 	os.RemoveAll(a)
