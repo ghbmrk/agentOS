@@ -430,7 +430,7 @@ class Secretless(RecordsMerged):
                 with self.answers(answers):
                     reads = premerge.records_reads(self.r, "pr", "main")
                     self.assertEqual(premerge.records_merged(self.r, "pr", "main"), want)
-                self.assertEqual(self.gate(reads), want)
+                self.assertEqual(self.gate(reads), (want[0], [premerge._records_line(p) for p in want[1]]))
 
     def test_the_prs_own_read_is_keyed_by_its_check(self):
         self.tool_pr()
@@ -440,7 +440,7 @@ class Secretless(RecordsMerged):
         own = [k for k in reads if " " in k]
         self.assertEqual(len(own), 1, reads)
         self.assertIn(git(self.r, "rev-parse", "pr"), own[0])
-        self.assertEqual(self.gate(reads), ("needs-records broker/p/MUTANTS-EQUIVALENT", [PROBLEM]))
+        self.assertEqual(self.gate(reads), ("needs-records broker/p/MUTANTS-EQUIVALENT", [premerge._records_line(PROBLEM)]))
         # the same tree read with base's copy does not answer for the PR's copy
         self.assertEqual(self.gate({own[0].split(" ")[0]: [], **{k: v for k, v in reads.items() if k not in own}})[0],
                          "needs-records error")
@@ -453,27 +453,61 @@ class Secretless(RecordsMerged):
         with self.answers({}):
             reads = premerge.records_reads(self.r, "pr", "main")
         self.on_main("notes.md", "main moves\n")
-        for given in ({}, [], None, "x", {k: "no list" for k in reads}, {k: [1] for k in reads}, reads):
+        for given in ({}, [], None, "x", {k: "no list" for k in reads}, {k: [1] for k in reads},
+                      {k: [PROBLEM] for k in reads}, reads):  # a line with no digest is malformed too
             with self.subTest(given=given):
                 why, problems = self.gate(given)
                 self.assertEqual(why, "needs-records error")
                 self.assertTrue(all("records job made no read" in p for p in problems), problems)
 
-    def test_a_long_read_is_cut_and_holds(self):
+    def code_pr(self):
         self.write("broker/p/a.go", "package p\n\nfunc F() int {\n\treturn 2\n}\n")
         self.commit("code")
-        many = {f"mutgate: broker/p/MUTANTS-EQUIVALENT: problem {i:03} " + "x" * 400 for i in range(150)}
-        with self.answers({"merge": many, "base": many}):
-            reads = premerge.records_reads(self.r, "pr", "main")
-        n, width = premerge.RECORDS_SHOWN
-        self.assertTrue(all(len(v) <= n + 1 and all(len(p) <= width + 60 for p in v) for v in reads.values()))
-        self.assertLess(len(json.dumps(reads)), 128 * 1024)
-        self.assertEqual(self.gate(reads), (None, []))  # main's own red, cut alike, still subtracts
-        with self.answers({"merge": many | {PROBLEM}, "base": many}):
-            reads = premerge.records_reads(self.r, "pr", "main")
-        # the new line sorts past the cut, so only the count line differs from base's: it holds, naming no record
-        self.assertEqual(self.gate(reads)[0], "needs-records error")
 
+    def test_a_read_past_the_lines_the_gate_takes_holds(self):
+        self.code_pr()
+        many = {f"mutgate: broker/p/MUTANTS-EQUIVALENT: problem {i:03}" for i in range(premerge.RECORDS_SHOWN[0] + 1)}
+        for answers in ({"merge": many}, {"merge": many, "base": many}):
+            with self.subTest(base="base" in answers), self.answers(answers):
+                reads = premerge.records_reads(self.r, "pr", "main")
+                self.assertEqual(self.gate(reads)[0], "needs-records error")
+        # base past it and the merge not: base's lines are unknown, so the merge's named line holds
+        with self.answers({"merge": {PROBLEM}, "base": many}):
+            reads = premerge.records_reads(self.r, "pr", "main")
+        self.assertEqual(self.gate(reads)[0], "needs-records broker/p/MUTANTS-EQUIVALENT")
+
+    def test_the_records_line_stays_under_the_environment_limit(self):
+        # #7017 L3 repro (a): non-ASCII tails that json.dumps writes as \uXXXX pushed the line past 128 KiB.
+        self.code_pr()
+        pre = "mutgate: broker/p/MUTANTS-EQUIVALENT: the entry for x.go "
+        for tail in ("\u00e9" * 400, "\U0001f600" * 400, '"\\' * 400, "x" * 5000):
+            lines = {pre + tail + str(i) for i in range(premerge.RECORDS_SHOWN[0])}
+            with self.subTest(tail=tail[:2]), self.answers({"merge": lines, "base": lines}):
+                out = io.StringIO()
+                with contextlib.chdir(self.r), contextlib.redirect_stdout(out):
+                    self.assertEqual(premerge.main(["premerge.py", "--records", "--base", "main", "pr"]), 0)
+                self.assertLess(len(out.getvalue().encode()), premerge.RECORDS_BYTES + 2)
+                self.assertEqual(self.gate(json.loads(out.getvalue())), (None, []))  # main's own red, equal in full
+
+    def test_a_records_line_past_the_byte_bound_prints_nothing_and_fails(self):
+        self.code_pr()
+        with self.answers({"merge": {PROBLEM}}), mock.patch.object(premerge, "RECORDS_BYTES", 10), \
+                contextlib.chdir(self.r), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(premerge.main(["premerge.py", "--records", "--base", "main", "pr"]), 1)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_lines_equal_only_when_cut_do_not_subtract(self):
+        # #7017 L3 repro (c): main prints one problem and the merge a different one sharing the shown prefix; the gate
+        # must hold as a local --check does, not subtract the cut texts.
+        self.code_pr()
+        long = "mutgate: broker/p/MUTANTS-EQUIVALENT: the entry for x.go " + "y" * 300
+        base, merge = {long + " (main's problem)"}, {long + " (a different problem the merge brings)"}
+        with self.answers({"merge": merge, "base": base}):
+            reads = premerge.records_reads(self.r, "pr", "main")
+            self.assertEqual(premerge.records_merged(self.r, "pr", "main")[0], "needs-records broker/p/MUTANTS-EQUIVALENT")
+        self.assertEqual(self.gate(reads)[0], "needs-records broker/p/MUTANTS-EQUIVALENT")
+        self.assertNotEqual(premerge._records_line(*base), premerge._records_line(*merge))
 
     def test_the_records_base_is_the_plans_only_when_main_moved_on_from_it(self):
         planned = git(self.r, "rev-parse", "main")

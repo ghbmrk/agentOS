@@ -90,6 +90,7 @@ trailer names.
 """
 import ast
 import collections
+import hashlib
 import importlib.util
 import io
 import json
@@ -1039,25 +1040,41 @@ def records_key(cwd, treeish, tools=None):
     return " ".join((tree, rev, *tools[1]))
 
 
-# The most lines, and characters a line, one read hands the gate, so the reads stay well under the 128 KiB an
-# environment string may hold on Linux (MAX_ARG_STRLEN): past it the gate's step could not start and would post nothing.
-RECORDS_SHOWN = (100, 300)
+# What one read hands the gate (#7017 L3): each problem line becomes `<shown> #<sha256 of the whole line>`, its shown
+# text printable ASCII only and cut, so two lines are equal only when the whole lines are, and a read of more lines than
+# the gate takes becomes one line naming no file, which holds. The encoded `--records` line must also fit the 128 KiB an
+# environment string may hold on Linux (MAX_ARG_STRLEN), or the gate's step could not start and would post nothing:
+# RECORDS_BYTES bounds it, and `--records` prints nothing and fails past it, which the gate reads as no read (it holds).
+RECORDS_SHOWN = (100, 150)  # lines a read, characters a line
+RECORDS_BYTES = 100_000
+
+
+def _records_line(line):
+    text = "".join(c if " " <= c <= "~" else "?" for c in line)[:RECORDS_SHOWN[1]]
+    return f"{text} #{hashlib.sha256(line.encode(errors='surrogateescape')).hexdigest()}"
+
+
+def _shown_read(lines):
+    lines = sorted(lines)
+    if len(lines) > RECORDS_SHOWN[0]:
+        lines = [f"mutgate records: {len(lines)} problem lines, more than the {RECORDS_SHOWN[0]} the gate takes"]
+    return {_records_line(p) for p in lines}
 
 
 def records_reads(cwd, head="HEAD", base="origin/main"):
-    """{records_key: [problem]} for every read `records_merged` makes of head into base, run here (the records job).
-    A read with more lines than RECORDS_SHOWN shows the first ones, cut, and a line naming no file, so it holds."""
+    """{records_key: [problem]} for every read `records_merged` makes of head into base, run here (the records job),
+    each line as `_shown_read` gives it; the records job decides on those lines, as the gate will."""
     reads = {}
     with tempfile.TemporaryDirectory() as tmp:
         def read(treeish, tools):
-            got = sorted(_records(cwd, treeish, tmp, tools))
-            n, width = RECORDS_SHOWN
-            if len(got) > n or any(len(p) > width for p in got):
-                got = [p[:width] for p in got[:n]] + [f"mutgate records: {len(got)} problem lines, cut to {n} here"]
-            reads[records_key(cwd, treeish, tools)] = got
-            return set(got)
+            got = _shown_read(_records(cwd, treeish, tmp, tools))
+            reads[records_key(cwd, treeish, tools)] = sorted(got)
+            return got
         records_merged(cwd, head, base, read)
     return reads
+
+
+SHOWN = re.compile(r"[ -~]{0,%d} #[0-9a-f]{64}" % RECORDS_SHOWN[1])
 
 
 def records_given(cwd, reads):
@@ -1066,7 +1083,7 @@ def records_given(cwd, reads):
     def read(treeish, tools):
         key = records_key(cwd, treeish, tools)
         got = reads.get(key) if isinstance(reads, dict) else None
-        if not isinstance(got, list) or not all(isinstance(p, str) for p in got):
+        if not isinstance(got, list) or not all(isinstance(p, str) and SHOWN.fullmatch(p) for p in got):
             return {"mutgate records: the records job made no read of tree " + key.split(" ", 1)[0]}
         return set(got)
     return read
@@ -1305,7 +1322,11 @@ def main(argv):
         if len(args) > 1:
             print(__doc__)
             return 2
-        print(json.dumps(records_reads(".", args[0] if args else "HEAD", base), sort_keys=True))  # one line
+        out = json.dumps(records_reads(".", args[0] if args else "HEAD", base), sort_keys=True)  # one ASCII line
+        if len(out.encode()) > RECORDS_BYTES:
+            print(f"records: {len(out.encode())} bytes, over {RECORDS_BYTES}", file=sys.stderr)
+            return 1
+        print(out)
         return 0
     if args[:1] == ["--bot"]:
         if len(args) < 2:
