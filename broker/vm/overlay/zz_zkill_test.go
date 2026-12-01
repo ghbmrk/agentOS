@@ -1127,3 +1127,97 @@ func TestPutOfAPathItsParentsPutRemoved(t *testing.T) {
 		t.Errorf("x = %v, want a whiteout", e.Kind)
 	}
 }
+
+// A parent Lookup cannot read is an error, not an absent path (#6837
+// Security): upper f is a file no one may open, over a lower f/x.
+func TestLookupReportsAParentItCannotRead(t *testing.T) {
+	asUser(t)
+	v := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	write(t, v.Lower, "f/x", "image")
+	write(t, v.Upper, "f", "")
+	must(t, os.Chmod(filepath.Join(v.Upper, "f"), 0))
+	if _, _, err := v.Lookup("f/x"); !errors.Is(err, syscall.EACCES) {
+		t.Errorf("Lookup beneath an unreadable parent = %v, want EACCES", err)
+	}
+}
+
+// Put of a path absent from src fails, and removes nothing, when it
+// cannot read dst's parent (#6837 Security).
+func TestPutReportsADestinationItCannotRead(t *testing.T) {
+	asUser(t)
+	src := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	dst := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	write(t, dst.Upper, "dir/x", "kept")
+	d := filepath.Join(dst.Upper, "dir")
+	must(t, os.Chmod(d, 0))
+	defer os.Chmod(d, 0o755)
+	if err := Put(dst, src, "dir/x"); !errors.Is(err, syscall.EACCES) {
+		t.Errorf("Put into an unreadable destination = %v, want EACCES", err)
+	}
+	must(t, os.Chmod(d, 0o755))
+	if _, err := os.Lstat(filepath.Join(d, "x")); err != nil {
+		t.Errorf("dir/x after a failed Put: %v", err)
+	}
+}
+
+// The copier holds a handle on each hardlinked source inode, and only on
+// those, until the copy ends, so no inode number is reused mid-copy
+// (#6837 L3); Copy releases them all.
+func TestCopierHoldsHardlinkedSourcesUntilTheEnd(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	write(t, src, "one", "1")
+	write(t, src, "two", "2")
+	must(t, os.Link(filepath.Join(src, "two"), filepath.Join(src, "too")))
+	sfd, dfd := openDir(t, src), openDir(t, dst)
+	c := &copier{root: dfd, links: map[[2]uint64]string{}}
+	defer c.release()
+	for _, n := range []string{"one", "two"} {
+		if _, err := c.copyAt(sfd, n, dfd, n, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(c.held) != 1 {
+		t.Fatalf("copier holds %d handles, want 1 (two's)", len(c.held))
+	}
+	var held, two syscall.Stat_t
+	must(t, syscall.Fstat(c.held[0], &held))
+	must(t, syscall.Lstat(filepath.Join(src, "two"), &two))
+	if held.Ino != two.Ino {
+		t.Errorf("held inode %d, want two's %d", held.Ino, two.Ino)
+	}
+	i := 0
+	noLeak(t, "Copy of hardlinks", func() {
+		i++
+		must(t, Copy(src, filepath.Join(dst, fmt.Sprint("copy", i))))
+	})
+}
+
+// A view's entry is never opaque: there is no layer below it (root sets
+// the marker; #6837 L3).
+func TestLookupClearsTheOpaqueMarker(t *testing.T) {
+	needRoot(t)
+	v := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	must(t, os.Mkdir(filepath.Join(v.Upper, "d"), 0o755))
+	must(t, syscall.Setxattr(filepath.Join(v.Upper, "d"), opaqueXattr, []byte("y"), 0))
+	e, _, err := v.Lookup("d")
+	must(t, err)
+	if e.Kind != Dir || e.Opaque {
+		t.Errorf("Lookup(d) = %+v, want a directory that is not opaque", e)
+	}
+}
+
+// Put decides whether dst is opaque; it never copies src's marker (root;
+// #6837 L3).
+func TestPutLeavesTheSourcesOpaqueMarker(t *testing.T) {
+	needRoot(t)
+	fork := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	dst := View{Lower: fork.Lower, Upper: t.TempDir()}
+	for _, up := range []string{fork.Upper, dst.Upper} {
+		must(t, os.Mkdir(filepath.Join(up, "etc"), 0o755))
+	}
+	must(t, syscall.Setxattr(filepath.Join(fork.Upper, "etc"), opaqueXattr, []byte("y"), 0))
+	must(t, Put(dst, fork, "etc"))
+	if e := stat(t, dst.Upper, "etc"); e.Opaque {
+		t.Error("Put copied the source's opaque marker")
+	}
+}
