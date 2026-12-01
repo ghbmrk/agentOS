@@ -336,3 +336,38 @@ func TestEnrolFailsWhenCardUnreadable(t *testing.T) {
 		t.Fatalf("retry: %+v %v", res, err)
 	}
 }
+
+// prepFailNet is the rig's access point with a Prepare that cannot save
+// the Owner network's password.
+type prepFailNet struct{ *accessPoint }
+
+func (prepFailNet) Prepare() (Card, error) { return Card{}, errors.New("passwords not saved") }
+
+// TestJoinStepNeedsSavedPassword (ENF-c-7, NET-4; #6821 mutgate): when the
+// join step's Prepare fails, the first Finish answers that error, with no
+// card and no join step, and the ticket is not proved, so no hand-over can
+// follow it. Catches a join step that shows a card whose password was
+// never saved, which the hand-over would then not broadcast.
+func TestJoinStepNeedsSavedPassword(t *testing.T) {
+	g := newRig(t)
+	b, err := Open(Config{Name: rp, Store: g.bs, Network: prepFailNet{g.ap}, Alerts: g.alerts, Now: func() time.Time { return g.now },
+		Log: func(string) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newAuthenticator(t)
+	id, msg, err := b.Begin(caseCode, a.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := b.Finish(id, a.sign(msg))
+	if err == nil || errors.Is(err, ErrJoinOwner) || res != (Result{}) {
+		t.Fatalf("finish with the password unsaved: %+v %v", res, err)
+	}
+	if err := b.Handover(id); err == nil {
+		t.Error("hand-over after a failed join step")
+	}
+	if b.Owner().Valid() || g.ap.Replaced() {
+		t.Fatal("enrolled or handed over with the password unsaved")
+	}
+}

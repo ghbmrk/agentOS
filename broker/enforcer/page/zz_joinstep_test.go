@@ -32,10 +32,20 @@ func TestEnrolJoinStep(t *testing.T) {
 	if g.book.Owner().Valid() {
 		t.Fatal("the join step enrolled")
 	}
-	if w := g.do(http.MethodPost, "/enrol/handover", map[string]string{"id": "00112233445566778899aabbccddeeff"}); w.Code != http.StatusGone {
+	// Each refusal is one JSON answer and says nothing of a hand-over or a
+	// recovery code (#6821 mutgate).
+	var refused map[string]any
+	if w := g.do(http.MethodPost, "/enrol/handover", map[string]string{"id": "00112233445566778899aabbccddeeff"}); w.Code != http.StatusGone || json.Unmarshal(w.Body.Bytes(), &refused) != nil || refused["done"] != nil {
 		t.Errorf("hand-over on an unknown ticket: %d %s", w.Code, w.Body)
 	}
-	if w := g.do(http.MethodPost, "/enrol/handover", map[string]string{"id": as.ID}); w.Code != http.StatusOK {
+	stray := as
+	stray.ID = "00112233445566778899aabbccddeeff"
+	refused = nil
+	if w := g.do(http.MethodPost, "/enrol/finish", stray); w.Code != http.StatusGone || json.Unmarshal(w.Body.Bytes(), &refused) != nil || refused["recovery"] != nil {
+		t.Errorf("finish on an unknown ticket: %d %s", w.Code, w.Body)
+	}
+	var handed map[string]any
+	if w := g.do(http.MethodPost, "/enrol/handover", map[string]string{"id": as.ID}); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &handed) != nil || handed["done"] != true {
 		t.Fatalf("hand-over: %d %s", w.Code, w.Body)
 	}
 	w := g.do(http.MethodPost, "/enrol/finish", as)
