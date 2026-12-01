@@ -43,6 +43,8 @@ ExecStart=/usr/lib/agentos/with-uids /usr/lib/agentos/agentos-enroll -state /var
 # they stay for a retry.
 ExecStartPost=/usr/bin/rm -f /run/agentos-setup/passphrase /run/agentos-setup/recovery \
         /run/agentos-setup/page-ca /run/agentos-page-ca/authority.der
+# Named, so CI's console filter (ci_boot.sh) shows why an enrollment refused (#6908).
+SyslogIdentifier=agentos-enroll
 StandardError=journal+console
 # The store key and the box's policy key live in this process's memory (IMG-nodump).
 LimitCORE=0
