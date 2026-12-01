@@ -2499,8 +2499,7 @@ class ImageTest(unittest.TestCase):
         # IMG-seccomp-at-boot (#6881): a drop-in resets agentosd.service's SystemCallFilter=, as a filter that
         # never loaded would leave it. It is named to sort after every drop-in the image has (the type-wide
         # 99-agentos-bpf.conf among them), so it is applied last. The boot fails on each of the core's
-        # processes, and on nothing else; agentosd, which reads its own filters at start (#6890), then exits, so
-        # the check may find no process of it left.
+        # processes, and on nothing else.
         d = self.dir / "seccomp-in"
         d.mkdir(exist_ok=True)
         (d / "nofilter.conf").write_text("[Service]\nSystemCallFilter=\n")
@@ -2512,8 +2511,8 @@ class ImageTest(unittest.TestCase):
         errors = phase["guest_errors"]
         self.assertTrue(errors, phase)
         for e in errors:
-            self.assertRegex(e, r"^HOSTCHECK-SECCOMP-FAILED agentosd\.service (pid \d+ Seccomp 0 filters 0, want 2 and "
-                                r"[1-9]\d*|has no process)$", errors)
+            self.assertRegex(e, r"^HOSTCHECK-SECCOMP-FAILED agentosd\.service pid \d+ Seccomp 0 filters 0, want 2 and "
+                                r"[1-9]\d*$", errors)
         self.assertEqual(phase["flagged"], [], phase["flagged"])
 
     def test_the_image_in_shutdown_does_not_answer(self):

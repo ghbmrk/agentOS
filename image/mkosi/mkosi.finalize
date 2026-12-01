@@ -31,7 +31,7 @@ that no pinned, signature-checked Packages index lists at that version (#4690); 
 mkosi runs it on the default initrd too, for those two and the kexec loader check alone (INITRD_IMAGE, #6149,
 #6345).
 Run by mkosi on the image, after a clean check it writes each service's seccomp filter count to
-/usr/lib/agentos/seccomp-units (#6890), which the hostcheck boot check and agentosd read.
+/usr/lib/agentos/seccomp-units (#6890), which the hostcheck boot check reads.
 Usage outside mkosi: mkosi.finalize ROOT; mkosi.finalize --tmpfiles-allowlist ROOT and
 mkosi.finalize --exec-allowlist ROOT print those allowlists for a tree, and --seccomp-units ROOT that list."""
 import bz2
@@ -3576,8 +3576,8 @@ def bpf_violations(root):
 
 
 # IMG-seccomp-at-boot-fu (#6890): how many seccomp filters systemd 257.13 (x86-64, libseccomp 2.6) loads into
-# each service's processes, so the hostcheck boot check (tools/hostcheck_image/responder.sh) and agentosd's own
-# start compare /proc/<pid>/status's Seccomp_filters with what the unit's files say, not only Seccomp: 2. The
+# each service's processes, so the hostcheck boot check (tools/hostcheck_image/responder.sh) compares
+# /proc/<pid>/status's Seccomp_filters with what the unit's files say, not only Seccomp: 2. The
 # image build writes SECCOMP_UNITS, "<service> <filters>" a line, from the same unit list the bpf check reads
 # (bpf_units), into /usr, which the box mounts read-only under dm-verity, so no drop-in or credential changes it.
 # exec_invoke applies each setting below in this order, and each loads one filter per local architecture
@@ -3601,7 +3601,7 @@ SECCOMP_ORDER = (("ProtectHostname", ()), ("RestrictAddressFamilies", ("x86",)),
                  ("ProtectKernelModules", ()), ("ProtectKernelLogs", ()), ("ProtectClock", ()),
                  ("PrivateDevices", ()), (None, ()), ("LockPersonality", ()), ("SystemCallLog", ()),
                  ("SystemCallFilter", ()))
-SECCOMP_FIX = "the boot check and agentosd compare each service's filter count with this model (#6890)"
+SECCOMP_FIX = "the boot check compares each service's filter count with this model (#6890)"
 
 
 def seccomp_bool(files, key):
@@ -6051,7 +6051,7 @@ def main():
         mirror, security, bad = run_snapshots(conf)
     v += bad or tree_package_violations(root, mirror, security, status=INITRD_STATUS if initrd else DPKG_STATUS)
     if not v and not initrd:
-        v = write_seccomp_units(root)  # #6890: what the hostcheck boot check and agentosd read
+        v = write_seccomp_units(root)  # #6890: what the hostcheck boot check reads
     report(v, initrd)
 
 

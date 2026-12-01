@@ -1,6 +1,6 @@
 """IMG-seccomp-at-boot-fu (#6890): the image build counts the seccomp filters systemd loads into each service's
 processes and writes them to /usr/lib/agentos/seccomp-units, which the hostcheck boot check
-(tools/hostcheck_image/responder.sh) and agentosd's own start compare with /proc/<pid>/status. The count is
+(tools/hostcheck_image/responder.sh) compares with /proc/<pid>/status. The count is
 mkosi.finalize's model of systemd 257.13 on x86-64; fixtures/seccomp_counts.json holds what that systemd
 loaded for real (the differential run in the PR), and the model must give the same for every unit there."""
 
