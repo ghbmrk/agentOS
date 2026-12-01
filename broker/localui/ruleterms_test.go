@@ -188,7 +188,8 @@ func TestSR3_3TheCardCrossesTheSocketWhole(t *testing.T) {
 // X'.
 func TestSR3_3ASuggestionIsNotTheFinalCard(t *testing.T) {
 	a := newApprovalRig(t)
-	o, err := attention.New(attention.Config{Store: &memBytes{}, Threshold: 2, UserContent: func(string) bool { return false }})
+	o, err := attention.New(attention.Config{Store: &memBytes{}, Threshold: 2, UserContent: func(string) bool { return false },
+		Head: func() time.Time { return a.clock().Add(24 * time.Hour) }}) // the log head; no record here passes it
 	if err != nil {
 		t.Fatal(err)
 	}
