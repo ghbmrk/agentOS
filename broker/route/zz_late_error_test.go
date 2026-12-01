@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// REQ: CAP-9
+// REQ: PLN-7
 //
 // Row ROUTE-anthropic-late-error (#6605): a provider error after the
 // stream started reaches the guest only as the generic "provider stream
