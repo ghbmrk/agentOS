@@ -285,6 +285,10 @@ func (p *Plane) close(id string, forget bool) {
 	}
 	m.steps.stop()
 	m.box.close(forget)
+	// The listener first, here: srv.Close only closes listeners Serve has
+	// begun on, and one closed later by Serve's return unlinks its path,
+	// by then perhaps a reopened machine's socket (#190).
+	m.ln.Close()
 	m.srv.Close()
 	os.RemoveAll(m.dir)
 	if forget {
