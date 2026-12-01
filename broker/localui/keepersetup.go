@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ghbmrk/agentos/broker/bootrefusal"
 	"github.com/ghbmrk/agentos/broker/card"
 	"github.com/ghbmrk/agentos/broker/firstboot"
 	"github.com/ghbmrk/agentos/broker/sockets"
@@ -125,9 +124,7 @@ const (
 // handOff gives the keeper the confirmed card's factors (decision 9: before
 // the vault). nil is ok; firstboot.ErrKept latches the card step; every
 // other refusal is a firstboot.Line, so the page shows its fixed line and
-// keeps the card, and nothing goes to the vault. The boot refusals
-// (bootrefusal.WordSecureBootOff, WordStartupNotOurs; #6908) show
-// bootrefusal's sentence, since a retry would meet the same refusal.
+// keeps the card, and nothing goes to the vault.
 func handOff(k CardKeeper, c *card.Card, authority []byte) error {
 	if k == nil {
 		return firstboot.Line(keeperUnreachableLine)
@@ -150,10 +147,6 @@ func handOff(k CardKeeper, c *card.Card, authority []byte) error {
 		return firstboot.Line(keeperTakenLine)
 	case KeeperBad:
 		return firstboot.Line(keeperBadLine)
-	case bootrefusal.WordSecureBootOff:
-		return firstboot.Line(bootrefusal.SecureBootOff)
-	case bootrefusal.WordStartupNotOurs:
-		return firstboot.Line(bootrefusal.StartupNotOurs)
 	}
 	// No word, or one the keeper never says: the request may not have
 	// landed, and a retry of the same card is safe (F10).
