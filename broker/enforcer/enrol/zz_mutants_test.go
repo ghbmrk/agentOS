@@ -376,3 +376,19 @@ func TestSaveDropsTickets(t *testing.T) {
 		t.Error("a replacement started")
 	}
 }
+
+// TestSaveRefusesBadState (NET-4): save checks the state it writes as Open
+// does, so a defect in any caller writes nothing Open would then refuse,
+// and leaves the book's state as it was.
+func TestSaveRefusesBadState(t *testing.T) {
+	g, _, _ := enrolled(t)
+	before, saved := g.b.st, slices0(g.bs.b)
+	bad := g.b.st
+	bad.Recovery = nil
+	if err := g.b.save(bad); err == nil {
+		t.Fatal("saved an enrolled state with no recovery code")
+	}
+	if !bytes.Equal(g.bs.b, saved) || g.b.st.Recovery != before.Recovery {
+		t.Error("the refused state was written or taken")
+	}
+}
