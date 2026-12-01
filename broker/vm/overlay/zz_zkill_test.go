@@ -311,9 +311,9 @@ func pathOp(err error) string {
 	return ""
 }
 
-// whiteout makes a whiteout at p, as overlayfs does; a 0/0 character
+// mkWhiteout makes a whiteout at p, as overlayfs does; a 0/0 character
 // device needs no privilege (Linux 5.8).
-func whiteout(t *testing.T, p string) {
+func mkWhiteout(t *testing.T, p string) {
 	t.Helper()
 	if err := syscall.Mknod(p, syscall.S_IFCHR|0o600, 0); err != nil {
 		t.Skip("no whiteouts here:", err)
@@ -372,7 +372,7 @@ func TestStatDescribesEachKind(t *testing.T) {
 	setX(t, at("d"), "user.agentos.d", "1")
 	setX(t, at("f"), "user.agentos.b", "2")
 	setX(t, at("f"), "user.agentos.a", "1")
-	whiteout(t, at("w"))
+	mkWhiteout(t, at("w"))
 	must(t, syscall.Mkfifo(at("p"), 0o600))
 
 	f, f2, g := stat(t, root, "f"), stat(t, root, "f2"), stat(t, root, "g")
@@ -588,10 +588,10 @@ func TestLookupThroughEachKindOfParent(t *testing.T) {
 	write(t, low, "o", "low")
 	write(t, low, "k", "low")
 	must(t, os.Mkdir(filepath.Join(up, "d"), 0o755))
-	whiteout(t, filepath.Join(up, "w"))
+	mkWhiteout(t, filepath.Join(up, "w"))
 	write(t, up, "f", "file")
 	write(t, up, "k", "up")
-	whiteout(t, filepath.Join(up, "o"))
+	mkWhiteout(t, filepath.Join(up, "o"))
 	for rel, want := range map[string]string{"d/x": low, "w/x": "", "f/x": "", "o": "", "k": up, "gone": "", "d": up} {
 		e, from, err := v.Lookup(rel)
 		if err != nil || from != want || (want == "") != (e.Kind == Absent) {
@@ -622,8 +622,8 @@ func TestDiffSeesBeneathAWhiteoutAndFails(t *testing.T) {
 	write(t, low, "f", "3")
 	a := View{Lower: low, Upper: t.TempDir()}
 	b := View{Lower: low, Upper: t.TempDir()}
-	whiteout(t, filepath.Join(b.Upper, "d"))
-	whiteout(t, filepath.Join(b.Upper, "f"))
+	mkWhiteout(t, filepath.Join(b.Upper, "d"))
+	mkWhiteout(t, filepath.Join(b.Upper, "f"))
 	write(t, b.Upper, "a", "new")
 	ch, err := Diff(a, b)
 	must(t, err)
@@ -655,7 +655,7 @@ func TestPutEachKindOverEachKind(t *testing.T) {
 	must(t, os.Symlink("f", filepath.Join(src.Upper, "l")))
 	must(t, os.Mkdir(filepath.Join(src.Upper, "d"), 0o711))
 	setX(t, filepath.Join(src.Upper, "d"), "user.agentos.keep", "1")
-	whiteout(t, filepath.Join(src.Upper, "lf"))
+	mkWhiteout(t, filepath.Join(src.Upper, "lf"))
 	must(t, os.Mkdir(filepath.Join(src.Upper, "ld"), 0o755))
 	setX(t, filepath.Join(src.Upper, "ld"), "user.agentos.keep", "2")
 
@@ -665,7 +665,7 @@ func TestPutEachKindOverEachKind(t *testing.T) {
 	write(t, dst.Upper, "d", "a file the dir replaces")
 	must(t, os.Mkdir(filepath.Join(dst.Upper, "p"), 0o700)) // an existing parent keeps its mode
 	write(t, dst.Upper, "gone", "dst only")
-	whiteout(t, filepath.Join(dst.Upper, "ld"))
+	mkWhiteout(t, filepath.Join(dst.Upper, "ld"))
 	must(t, os.Mkdir(filepath.Join(dst.Upper, "ld2"), 0o755))
 	setX(t, filepath.Join(dst.Upper, "ld2"), "user.agentos.drop", "1")
 
@@ -732,11 +732,11 @@ func TestPutHidesTheImageBeneathANewDirectory(t *testing.T) {
 	src := View{Lower: low, Upper: t.TempDir()}
 	must(t, os.Mkdir(filepath.Join(src.Upper, "n"), 0o755))
 	must(t, os.Mkdir(filepath.Join(src.Upper, "y"), 0o755))
-	whiteout(t, filepath.Join(src.Upper, "x"))
+	mkWhiteout(t, filepath.Join(src.Upper, "x"))
 	dst := View{Lower: low, Upper: t.TempDir()}
 	must(t, Put(dst, src, "n")) // nothing below: no marker
 	must(t, Put(dst, src, "y")) // the guest saw the image's y: no marker
-	whiteout(t, filepath.Join(dst.Upper, "x"))
+	mkWhiteout(t, filepath.Join(dst.Upper, "x"))
 	src.Upper = t.TempDir()
 	must(t, os.Mkdir(filepath.Join(src.Upper, "x"), 0o755))
 	err := Put(dst, src, "x")
@@ -862,7 +862,7 @@ func TestCopyKeepsWhiteoutsLinksAndXattrs(t *testing.T) {
 	must(t, os.Link(filepath.Join(src, "b"), filepath.Join(src, "a")))
 	must(t, os.Mkdir(filepath.Join(src, "d"), 0o750))
 	must(t, os.Link(filepath.Join(src, "b"), filepath.Join(src, "d", "c")))
-	whiteout(t, filepath.Join(src, "w"))
+	mkWhiteout(t, filepath.Join(src, "w"))
 	setX(t, filepath.Join(src, "b"), "user.agentos.x", "1")
 	must(t, os.Symlink("b", filepath.Join(src, "l")))
 	dst := filepath.Join(t.TempDir(), "copy")
@@ -972,7 +972,7 @@ func TestCopyAtRefusesWhatItWillNotMake(t *testing.T) {
 	write(t, src, "f", "x")
 	must(t, os.Mkdir(filepath.Join(src, "d"), 0o755))
 	must(t, os.Symlink("f", filepath.Join(src, "l")))
-	whiteout(t, filepath.Join(src, "w"))
+	mkWhiteout(t, filepath.Join(src, "w"))
 	for _, n := range []string{"f", "d", "l", "w"} {
 		write(t, dst, n, "taken")
 	}
