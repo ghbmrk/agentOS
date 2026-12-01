@@ -73,7 +73,8 @@ class CommandLineTest(unittest.TestCase):
         mocks = dict(subprocess=Proc, esp_offset=lambda img: 0, counted_entry=lambda src, v: ("a+3.conf", entry),
                      esp_violations=lambda paths, text: [], cmdline_violations=lambda text: [],
                      swap_violations=lambda parts, text: [], partition_table=lambda img: {"partitions": []},
-                     quota_violations=lambda img, table, text: [], noexec_violations=lambda text: [])
+                     quota_violations=lambda img, table, text: [], noexec_violations=lambda text: [],
+                     cgroup_v1_violations=lambda text: [])
         mocks.update(more)
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.multiple(finish, **mocks):
             with self.assertRaises(SystemExit) as e:
