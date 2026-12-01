@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ghbmrk/agentos/broker/attention"
+	"github.com/ghbmrk/agentos/broker/kernel/key"
 )
 
 // REQ: A10, KEY-5
@@ -63,4 +64,36 @@ func TestHeldIsOnlyTheGate(t *testing.T) {
 	e.Edited, u.Verified = true, false
 	see(t, o, e, u)
 	split(t, o, 12, 0, 0)
+}
+
+// attention.go:654 (median's sort): the drafted daily rate is the middle
+// day's count, whatever order the day map is read in. Days of 1 to 5
+// approvals have median 3; unsorted, the middle entry is 3 only one time
+// in five, so reading the suggestion 40 times kills a missing sort.
+func TestPerDayMedianIsSorted(t *testing.T) {
+	o := gated(t, &mem{}, nil, "mail")
+	i := 0
+	for day := range 5 {
+		for range day + 1 {
+			d := send("mail", i)
+			d.At = h0.Add(time.Duration(day)*24*time.Hour + time.Duration(i)*time.Minute)
+			see(t, o, d)
+			i++
+		}
+	}
+	for range 40 {
+		sg := suggest(t, o)
+		if len(sg) != 1 {
+			t.Fatalf("suggestions: %+v", sg)
+		}
+		var perDay int64
+		for _, c := range sg[0].Caveats {
+			if c.Kind == key.KRateDay {
+				perDay = c.N
+			}
+		}
+		if perDay != 3 {
+			t.Fatalf("daily rate %d, want the median day's 3", perDay)
+		}
+	}
 }
