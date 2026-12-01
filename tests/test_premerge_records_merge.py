@@ -337,6 +337,16 @@ class HoldScope(RecordsMerged):
                 self.assertEqual(self.merged({}), (("needs-main-merge tools/mutgate.py", []), []))
                 git(self.r, "merge", "-q", "--no-edit", "main")
                 self.assertEqual(self.merged({"merge": {PROBLEM}}), ((None, []), []))
+        with self.subTest("a module only the PR's check loads"):
+            # main changes a file outside RECORDS_TOOLS that head's mutgate.py loads and the PR left alone: the
+            # merge's check is again neither side's.
+            self.on_main("tools/zzhelper.py", "# helper\n")
+            git(self.r, "merge", "-q", "--no-edit", "main")
+            self.write("tools/mutgate.py", "import zzhelper\n")
+            self.commit("check loads a module")
+            self.on_main("tools/zzhelper.py", "# main's helper\n")
+            self.on_main("broker/p/a.go", "package p // helper\n")
+            self.assertEqual(self.merged({}), (("needs-main-merge tools/mutgate.py", []), []))
 
     def test_a_module_only_the_prs_check_loads_is_part_of_the_check(self):
         # A file head's mutgate.py loads that base's does not is a check file: outside the gate files, it is not read
