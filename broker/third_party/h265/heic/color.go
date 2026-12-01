@@ -161,6 +161,12 @@ func newColorState(pic *hevc.Picture, ci ColorInfo, outDepth int) *colorState {
 		s.unsupported = true
 	}
 
+	// agentos: the conversion runs at one depth, the luma's, so chroma of
+	// another depth would be clamped and scaled as if it were luma's depth.
+	if s.hasColor && pic.BitDepthC != pic.BitDepth {
+		s.unsupported = true
+	}
+
 	shift := s.depth - 8
 
 	biasY, rangeY := float32(0), float32(s.maxChannel)
