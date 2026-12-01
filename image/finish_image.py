@@ -425,6 +425,20 @@ def noexec_violations(entry):
     return [] if last == "noexec" else ["boot entry does not mount root with rootflags=...,noexec"]
 
 
+# IMG-usermode-helper-pins (#6897): a cgroup v1 hierarchy's release_agent is a usermode helper any process
+# with CAP_SYS_ADMIN in the init namespace can point anywhere, by mounting a named v1 hierarchy. Linux 6.12's
+# cgroup_no_v1= takes each comma-separated token on every occurrence and never clears one (cgroup-v1.c
+# cgroup_no_v1()): "all" masks every controller and "named" refuses name=, so with both no v1 mount succeeds.
+CGROUP_NO_V1 = "cgroup_no_v1=all,named"
+
+
+def cgroup_v1_violations(entry):
+    """#6897: the entry's command line carries CGROUP_NO_V1."""
+    if CGROUP_NO_V1 in cmdline_words(entry):
+        return []
+    return ["boot entry lacks %s; a cgroup v1 mount could set a release_agent the kernel runs as root" % CGROUP_NO_V1]
+
+
 # HW-1 on the built disk, not only on the tree mkosi.finalize saw (IMG-1): every byte of the disk
 # outside /usr slot A (the partition table, the ESP, root and the empty slot B) holds no private key
 # and no Owner Card. Slot A is checked apart (slot_a_violations): its ranges equal the verified split
@@ -1012,6 +1026,9 @@ def main(out, version, drivers_json=None):
     bad = cmdline_violations(text)
     if bad:
         sys.exit("boot entry has a kernel argument outside the allowlist (#1530), or lacks one (#6908): %s" % bad)
+    bad = cgroup_v1_violations(text)
+    if bad:
+        sys.exit("a usermode helper target is not pinned (#6897): %s" % bad)
     bad = swap_violations(partition_table(str(img))["partitions"], text)
     if bad:
         sys.exit("image could swap or keep the broker's memory (IMG-nodump): %s" % bad)

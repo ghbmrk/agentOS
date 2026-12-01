@@ -46,7 +46,7 @@ class BootInputsTest(unittest.TestCase):
 
     def test_the_built_entry_carries_every_shipped_word(self):
         words = finish.config_cmdline()
-        for w in ("rootflags=prjquota,noexec", "init_on_free=1", "systemd.swap=0", "panic=10"):
+        for w in ("rootflags=prjquota,noexec", "init_on_free=1", "systemd.swap=0", "panic=10", "cgroup_no_v1=all,named"):
             self.assertIn(w, words)
         entry = "options %s usrhash=%s\n" % (" ".join(words), "a" * 64)
         self.assertEqual(finish.cmdline_violations(entry), [])
