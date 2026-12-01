@@ -341,11 +341,16 @@ MACHINES_LINES = [
     '          echo "::notice title=runner disk::$cloud runner: / has $free_gb GB free after restoring $cache_mb MB of Go build cache"',
     '          touch -d "@$(( $(date +%s) - 3660 ))" "$RUNNER_TEMP/gocache.mark"',
     '          [ "$free_gb" -ge "$DISK_FLOOR_GB" ] || { echo "::error title=runner disk::$cloud runner: / has $free_gb GB free after restoring $cache_mb MB of Go build cache, under the $DISK_FLOOR_GB GB floor; rerun the job, and if the cache is the bulk, see CI-disk-cause in tools/ASSUMPTIONS.md"; exit 1; }',
-    '      - name: Install gVisor release-20260928.0 (checksum pinned)',
+    '      - name: Pinned download cache (CI-pin-liveness-sites, #6515)',
+    '        id: pins',
+    '        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2',
+    '        with:',
+    '          path: ~/.cache/agentos-pins',
+    "          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}",
+    '          restore-keys: pins-${{ github.job }}-',
+    '      - name: Install gVisor release-20260928.0 (pinned in tools/fetch.pins)',
     '        run: |',
-    '          B=https://storage.googleapis.com/gvisor/releases/release/20260928.0/x86_64',
-    '          curl -fsSLo /tmp/gvisor.tar.bz2 "$B/gvisor.tar.bz2"',
-    '          echo "c8d3a9fd4d4c4f5b8ff213caa4517356be128d18659ec4cde37828fe797f61a9725a602a846c81a8ed19c057a996515d31c081eba343ed4613a89951ba32ed59  /tmp/gvisor.tar.bz2" | sha512sum -c',
+    '          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins gvisor.tar.bz2 /tmp/gvisor.tar.bz2',
     '          mkdir /tmp/gv && tar -xjf /tmp/gvisor.tar.bz2 -C /tmp/gv',
     '          sudo install -m 0755 /tmp/gv/runsc /usr/local/bin/runsc',
     '          sudo mkdir -p /usr/local/bin/gvisor-bin',
@@ -424,67 +429,67 @@ def machines_problems(ci):
     return problems
 
 
-SHELL_ZIP = "~/.cache/agentos-cft/shell.zip"
-SHELL_KEY = "key: cft-headless-shell-${{ steps.image.outputs.os }}-${{ env.CFT_SHELL_SHA256 }}"
-SHELL_WARNING = ('            [ ! -f "$zip" ] || echo "::warning::The cached headless shell fails its pin; '
-                 'fetching it afresh. Delete the bad entry so main saves a good one (#6175): '
-                 'gh api -X DELETE \\"repos/$GITHUB_REPOSITORY/actions/caches?key=$CFT_KEY\\""\n')
 MAIN_PUSH = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+PINS_PATH = "          path: ~/.cache/agentos-pins\n"
+PINS_KEY = "          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}\n"
+PINS_FETCH = re.compile(r'PINS_CACHE="\$HOME/\.cache/agentos-pins" python3 -I (?:\.\./)?tools/pins\.py fetch ')
+BROWSER_FETCH = ('          zip="$RUNNER_TEMP/shell.zip"\n'
+                 '          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I ../tools/pins.py fetch ../tools/fetch.pins '
+                 'chrome-headless-shell-linux64.zip "$zip"\n'
+                 '          unzip -q "$zip" -d "$RUNNER_TEMP/shell"\n')
 
 
-def shell_cache_problems(ci):
-    """Why broker-checks' headless-shell cache could let a PR write main's cache or run an
-    unchecked zip (#6064); empty when it restores first, hash-checks, then saves on main only."""
-    if ci.count("\n  broker-checks:\n") != 1:
-        return ["no single broker-checks job"]
-    body = ci[ci.index("\n  broker-checks:\n") + 1:]
-    nxt = re.search(r"^  [a-z][a-z-]*:\n", body[1:], re.M)
-    body = body[:nxt.start() + 1] if nxt else body
-    steps = re.split(r"(?m)^(?=      - )", body)[1:]
-    uses = [s for s in steps if SHELL_ZIP in s or "CFT_SHELL" in s or "agentos-cft" in s]
-    names = [s.split("\n", 1)[0] for s in uses]
-    if len(uses) != 3:
-        return ["want restore, browser step, save; got %r" % names]
-    restore, run, save = uses
+def pins_cache_problems(ci):
+    """Why a ci.yml job's pinned-download cache (CI-pin-liveness-sites, #6515) could let a PR write what
+    main restores, or a fetch run past it; empty when every job that runs tools/pins.py fetch restores
+    the cache before its first fetch and saves it after its last on a push to main alone, and each fetch
+    names the cache. (#6064's headless-shell cache, folded in: the shell is one of these fetches, and the
+    browser step unzips only the file that fetch wrote after its hash check.)"""
     problems = []
-    if "uses: actions/cache/restore@" not in restore or "        id: cft\n" not in restore:
-        problems.append("the first step is not the cft cache restore")
-    if re.search(r"^        if:", restore, re.M):
-        problems.append("the restore is conditional")
-    for name, step in (("restore", restore), ("save", save)):
-        if f"          path: {SHELL_ZIP}\n" not in step or f"          {SHELL_KEY}\n" not in step:
-            problems.append(f"the {name} is not keyed on the shell's pin at {SHELL_ZIP}")
-        if "restore-keys" in step:
-            problems.append(f"the {name} takes a fallback key")
-    if "uses: actions/cache/save@" not in save:
-        problems.append("the last step is not the cft cache save")
-    if f"        if: {MAIN_PUSH} && steps.cft.outputs.cache-hit != 'true'\n" not in save:
-        problems.append("the save runs outside a push to main")
-    # A restored zip that fails the pin is fetched afresh from the pinned URL (#6175), and the one
-    # unconditional check after the fallback gates the only unzip, so a second mismatch fails.
-    zip_at = '          zip="$HOME/.cache/agentos-cft/shell.zip"\n'
-    heal = '          if ! { [ -f "$zip" ] && echo "$CFT_SHELL_SHA256  $zip" | sha256sum -c -; }; then\n'
-    fetch = '            curl -fsSL --retry 3 -o "$zip" "$CFT_SHELL_URL"\n'
-    gate = ('          fi\n          echo "$CFT_SHELL_SHA256  $zip" | sha256sum -c -\n'
-            '          unzip -q "$zip" -d "$RUNNER_TEMP/shell"\n')
-    order = (zip_at, heal, fetch, gate)
-    if not all(x in run for x in order) or [run.index(x) for x in order] != sorted(run.index(x) for x in order):
-        problems.append("the browser step does not fetch a zip that fails the pin afresh and hash-check it before unzipping")
-    elif run.count(".zip") != 1:
-        problems.append("the browser step reads a zip other than the checked one")
-    elif [run.count(x) for x in ("curl ", "sha256sum -c", "unzip ", "\n          fi\n")] != [1, 2, 1, 1]:
-        problems.append("the browser step fetches, checks or unzips the shell outside the one checked path")
-    # The warning names the cure: the delete command for the very entry the restore reads (#6188).
-    if f"        env:\n          CFT_KEY: {SHELL_KEY[len('key: '):]}\n" not in run:
-        problems.append("the browser step's CFT_KEY is not the cache restore's key")
-    if SHELL_WARNING not in run:
-        problems.append("the bad-cache warning does not name the delete command for that key")
-    if re.search(r"^        (if|continue-on-error):", run, re.M):
-        problems.append("the browser step is conditional or may fail")
-    if "uses: actions/cache@" in body:
-        problems.append("a combined restore-and-save cache")
-    if ci.count("      CFT_SHELL_SHA256: ") != 1 or "\n    env:\n" not in body.split("\n    steps:\n", 1)[0]:
-        problems.append("the shell's hash is not pinned once, in broker-checks' job env")
+    if "agentos-cft" in ci or "CFT_SHELL" in ci:
+        problems.append("a headless-shell cache or pin outside tools/fetch.pins")
+    for job in re.split(r"(?m)^(?=  [a-z][a-z-]*:\n)", ci[ci.index("\njobs:\n"):])[1:]:
+        name = job.split(":", 1)[0].strip()
+        # Each step's code lines: a comment naming the fetch is not one.
+        steps = ["\n".join(ln for ln in x.split("\n") if not ln.lstrip().startswith("#"))
+                 for x in re.split(r"(?m)^(?=      - )", job)[1:]]
+        fetch = [i for i, x in enumerate(steps) if "pins.py fetch" in x]
+        cache = [i for i, x in enumerate(steps) if "agentos-pins" in x and "pins.py fetch" not in x]
+        if not fetch and not cache:
+            continue
+        if "uses: actions/cache@" in job:
+            problems.append(f"{name}: a combined restore-and-save cache")
+        if len(cache) != 2 or not fetch:
+            problems.append(f"{name}: want one cache restore, the fetches, one cache save")
+            continue
+        restore, save = steps[cache[0]], steps[cache[1]]
+        if not cache[0] < min(fetch) <= max(fetch) < cache[1]:
+            problems.append(f"{name}: the restore does not come before every fetch and the save after")
+        if "uses: actions/cache/restore@" not in restore or "        id: pins\n" not in restore:
+            problems.append(f"{name}: the first cache step is not the pins restore")
+        if "uses: actions/cache/save@" not in save:
+            problems.append(f"{name}: the last cache step is not the pins save")
+        if f"        if: {MAIN_PUSH} && steps.pins.outputs.cache-hit != 'true'\n" not in save:
+            problems.append(f"{name}: the save runs outside a push to main, or on an exact hit")
+        if "restore-keys" in save:
+            problems.append(f"{name}: the save takes a restore key")
+        for step, what in ((restore, "restore"), (save, "save")):
+            if PINS_PATH not in step or PINS_KEY not in step or step.count("path:") != 1:
+                problems.append(f"{name}: the {what} is not the pins cache at its one path and key")
+        # The restore runs whenever a fetch does: unconditionally, or under the fetches' own condition.
+        cond = re.findall(r"^        if: .*$", restore, re.M)
+        if cond and any(cond != re.findall(r"^        if: .*$", steps[i], re.M) for i in fetch):
+            problems.append(f"{name}: the restore is conditional where a fetch is not")
+        for i in fetch:
+            if steps[i].count("pins.py fetch") != len(PINS_FETCH.findall(steps[i])):
+                problems.append(f"{name}: a fetch that does not name the cache")
+            if re.search(r"^        continue-on-error:", steps[i], re.M):
+                problems.append(f"{name}: a fetch step may fail")
+    body = ci[ci.index("\n  broker-checks:\n"):]
+    browser = [x for x in re.split(r"(?m)^(?=      - )", body) if "chrome-headless-shell-linux64.zip" in x]
+    if len(browser) != 1 or BROWSER_FETCH not in browser[0] or browser[0].count(".zip") != 2 \
+            or browser[0].count("unzip ") != 1 or re.search(r"^        (if|continue-on-error):", browser[0], re.M):
+        problems.append("the browser step does not unzip exactly the shell the fetch checked")
     return problems
 
 
@@ -643,51 +648,43 @@ class WiringTest(unittest.TestCase):
         for name in ("tests.test_risk_tier", "tests.test_product_name", "tests.test_specslice"):
             self.assertIn(name, records_audit.records_run_tests())
 
-    def test_the_headless_shell_cache_restores_on_prs_saves_on_main_and_is_hash_checked(self):
-        # BROWSER-fixture-ci-fu (#6064, K4): a PR restores the shell zip but never saves it, so no
-        # PR writes what main restores, and the zip is hash-checked after any restore. #6175: a
-        # restored zip that fails the pin is fetched afresh and checked again before the unzip.
+    def test_the_pinned_download_cache_restores_on_prs_saves_on_main_and_every_fetch_uses_it(self):
+        # CI-pin-liveness-sites (#6515), folding in BROWSER-fixture-ci-fu (#6064, K4): a PR restores the
+        # cache but never saves it, so no PR writes what main restores; pins.py hash-checks every entry
+        # it takes (#6175's heal is its own), and the browser step unzips only what the fetch checked.
         ci = (WORKFLOWS / "ci.yml").read_text()
-        self.assertEqual(shell_cache_problems(ci), [])
-        save_if = f"        if: {MAIN_PUSH} && steps.cft.outputs.cache-hit != 'true'\n"
-        check = '          echo "$CFT_SHELL_SHA256  $zip" | sha256sum -c -\n'
+        self.assertEqual(pins_cache_problems(ci), [])
+        save_if = "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pins.outputs.cache-hit != 'true'\n"
+        fetch = 'PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins gvisor.tar.bz2'
+        unzip = '          unzip -q "$zip" -d "$RUNNER_TEMP/shell"\n'
         for name, (old, new) in {
-            "save on every event": (save_if, "        if: steps.cft.outputs.cache-hit != 'true'\n"),
+            "save on every event": (save_if, "        if: steps.pins.outputs.cache-hit != 'true'\n"),
             "save unconditional": (save_if, ""),
-            "hash check dropped": (check, ""),
-            "unzip before the check": (check, ""),
-            "a fallback restore key": (f"          {SHELL_KEY}\n      - name: The browser gate",
-                                       f"          {SHELL_KEY}\n          restore-keys: cft-\n      - name: The browser gate"),
-            "key off the pin": (f"          {SHELL_KEY}\n      - name: The browser gate",
-                                "          key: cft-headless-shell\n      - name: The browser gate"),
-            "unchecked second zip": ('          unzip -q "$zip"', '          unzip -q "$RUNNER_TEMP/shell.zip"'),
-            "second check dropped": ("          fi\n" + check, "          fi\n"),
-            "second check made soft": (check + '          unzip', check.replace(" -\n", " - || true\n") + '          unzip'),
-            "fallback only on a missing zip": (
-                '          if ! { [ -f "$zip" ] && echo "$CFT_SHELL_SHA256  $zip" | sha256sum -c -; }; then\n',
-                '          if [ ! -f "$zip" ]; then\n'),
-            "fallback fetches another url": ('-o "$zip" "$CFT_SHELL_URL"', '-o "$zip" "$CFT_SHELL_URL.bak"'),
-            "fallback unzips unchecked": ('            curl -fsSL --retry 3 -o "$zip" "$CFT_SHELL_URL"\n',
-                                          '            curl -fsSL --retry 3 -o "$zip" "$CFT_SHELL_URL"\n'
-                                          '            unzip -q "$zip" -d "$RUNNER_TEMP/shell"\n'),
-            "a second download": ('/shell.zip"\n          if !', '/shell.zip"\n          curl -fsSL -o "$zip" "$CFT_SHELL_URL"\n          if !'),
+            "save on a hit too": (save_if, "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"),
+            "a fetch past the cache": (fetch, "python3 -I tools/pins.py fetch tools/fetch.pins gvisor.tar.bz2"),
+            "a cache shared across jobs": ("          key: pins-${{ github.job }}-", "          key: pins-"),
+            "a second cache path": ("          path: ~/.cache/agentos-pins\n          key: pins-",
+                                    "          path: |\n            ~/.cache/agentos-pins\n            /tmp/x\n          key: pins-"),
+            "combined cache action": ("uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2\n        with:\n          path: ~/.cache/agentos-pins",
+                                      "uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2\n        with:\n          path: ~/.cache/agentos-pins"),
+            "restore made conditional": ("        id: pins\n        uses: actions/cache/restore@",
+                                         "        if: github.event_name == 'push'\n        id: pins\n        uses: actions/cache/restore@"),
+            "unzip another file": (unzip, '          unzip -q "$RUNNER_TEMP/other.zip" -d "$RUNNER_TEMP/shell"\n'),
+            "a second unzip": (unzip, unzip + unzip),
+            "unzip before the fetch": ('          zip="$RUNNER_TEMP/shell.zip"\n', '          zip="$RUNNER_TEMP/shell.zip"\n' + unzip),
+            "a cft cache back": ("      - name: Pinned download cache upload (main only; #6515)\n",
+                                 "      - name: x\n        run: rm -rf ~/.cache/agentos-cft\n      - name: Pinned download cache upload (main only; #6515)\n"),
             "browser step may fail": ("      - name: The browser gate through a real driver, and S5's executor on its fixture site (BROWSER-fixture-ci, #5952, K4)\n",
                                       "      - name: The browser gate through a real driver, and S5's executor on its fixture site (BROWSER-fixture-ci, #5952, K4)\n"
                                       "        continue-on-error: true\n"),
-            "save on a hit too": (save_if, f"        if: {MAIN_PUSH}\n"),
-            "warning key drifts from the cache key": ("          CFT_KEY: cft-headless-shell-${{ steps.image.outputs.os }}-",
-                                                       "          CFT_KEY: cft-headless-shell-"),
-            "warning drops the delete command": (' (#6175): gh api -X DELETE', ' (#6175).'),
-            "combined cache action": ("uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2\n        with:\n          path: ~/.cache/agentos-cft",
-                                      "uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2\n        with:\n          path: ~/.cache/agentos-cft"),
         }.items():
-            if name == "unzip before the check":
-                unzip = '          unzip -q "$zip" -d "$RUNNER_TEMP/shell"\n'
-                bad = ci.replace(check + unzip, unzip + check)
-            else:
-                bad = ci.replace(old, new)
-            self.assertNotEqual(bad, ci, name)
-            self.assertTrue(shell_cache_problems(bad), name)
+            with self.subTest(name):
+                bad = ci.replace(old, new, 1)
+                self.assertNotEqual(bad, ci, name)
+                self.assertTrue(pins_cache_problems(bad), name)
+        # The save comes after the last fetch: a fetch past the machines job's save fails.
+        end = ci.index("\n  hostcheck:\n")
+        self.assertTrue(pins_cache_problems(ci[:end] + "\n      - name: late\n        run: " + fetch + " x" + ci[end:]))
 
     def test_a_spec_only_change_runs_full_ci(self):
         # REQ: CI-PATHS

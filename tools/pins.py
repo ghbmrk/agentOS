@@ -8,8 +8,17 @@ A pin file (`*.pins`, tracked) holds one pin per line, three fields split by spa
 A source is an https URL, or `<name>:<member>`, a member of the zip an earlier line of the same
 file names. A name may repeat on consecutive lines with the same hash: those URLs are alternative
 sources, tried in order. Lines starting with `#` and blank lines are skipped; any other line is an
-error naming file:line. The sha256 is the only authority: no source, retry or repin makes bytes that
-miss it pass, and `fetch` writes DEST only after they match.
+error naming file:line. The sha256 is the only authority: no source, retry, cache or repin makes bytes
+that miss it pass, and `fetch` writes DEST only after they match.
+
+`fetch` is the one fetch layer for CI downloads (CI-pin-liveness-sites, #6515). A source that fails
+in transport (no HTTP status) or answers 408, 429 or 5xx is retried with a doubling wait, a source
+with another behind it on a short bound so it falls through fast, the last on the full one (RETRY);
+any other failure moves to the next source at once. Bytes that miss the pin end the fetch at once:
+neither a retry nor another source is asked to outvote them. With PINS_CACHE set to a directory,
+`fetch` first takes NAME from PINS_CACHE/<sha256> when that file hashes to the pin (no network), drops
+one that does not, and keeps each verified download there, so a source outage after one good fetch
+costs nothing; the cache is never an authority, only a place the hash is checked again.
 
   pins.py fetch FILE NAME DEST   download NAME from its first source that serves the pinned bytes
   pins.py verify FILE NAME PATH  exit 1 unless PATH hashes to NAME's pin
@@ -23,18 +32,28 @@ import hashlib
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HEX = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 URL = re.compile(r"https://[A-Za-z0-9.-]+(?::443)?/[!#$%&'()*+,./0-9:;=?@A-Z_a-z~-]*")
-# curl reads no .curlrc (-q), follows redirects only to https, and fails on an HTTP error.
-CURL = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "3",
-        "--retry-delay", "5", "--retry-connrefused", "--connect-timeout", "30", "--max-time", "1800"]
+# curl reads no .curlrc (-q, honoured only first), follows redirects only to https, fails on an HTTP
+# error, gives up on a transfer stalled under 1 byte/s for 60 s, and prints the last HTTP status (000
+# for none). It retries nothing itself: `download` owns the retry, so one policy covers every site.
+CURL = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--connect-timeout", "30",
+        "--speed-limit", "1", "--speed-time", "60", "--max-time", "1800", "-w", "%{http_code}"]
+# (retries, seconds after which no retry starts), waiting 1 s doubling between tries. A source with
+# another behind it falls through within about 20 s (CI-hostcheck-mirror-bound, #5470); the last
+# source keeps the full schedule, 9 tries over up to 255 s of waits (CI-hostcheck-fetch-retry, #5321).
+RETRY = {"fallthrough": (2, 20), "last": (8, 600)}
+CURL_HTTP_ERROR = 22  # curl -f's exit for an HTTP status of 400 or more; every other failure is transport
+sleep, clock = time.sleep, time.monotonic  # tests replace both
 
 # Pin files not yet in this format, and direct downloads not yet through this reader. Each entry is
 # owed by the release row it names; tests/test_pins.py fails on an entry that no longer exists or
@@ -55,10 +74,8 @@ NOT_YET = {
 # sites `fetch_sites` finds in each (tests/test_pins.py requires that exact count, so a new fetch in a
 # listed file fails too). Owed by the row named; shrink-only like NOT_YET.
 FETCH_NOT_YET = {
-    ".github/workflows/ci.yml": ("#6515", 3),
     ".github/workflows/infer-real.yml": ("#6515", 1),
     ".github/workflows/vision-real.yml": ("#6515", 6),
-    "guest/codex/build-rootfs.sh": ("#6515", 3),
     "guest/openclaw/build-rootfs.sh": ("#6515", 6),
     "image/build.sh": ("#6515", 1),
     "image/camnode/build.sh": ("#6515", 1),
@@ -74,13 +91,12 @@ FETCH_EXEMPT = {
     "spikes/PLAN-muse-capture/run.sh": (2, "probes a gate on 127.0.0.1 through bash's /dev/tcp, and a "
                                            "manual spike's unhashed venv; not run by CI"),
     "spikes/S8-live/fwd.py": (1, "a measurement relay spike; downloads nothing it keeps"),
-    "tests/test_ci_scope.py": (6, "ci.yml download steps as fixture text it checks"),
     "tests/test_close_guard_hook.py": (1, "a curl command line fed to the close-guard hook, never run"),
-    "tests/test_hostcheck.py": (30, "fetch lines as fixture text, and `curl --version` to check -q skips "
-                                    ".curlrc; downloads nothing"),
+    "tests/test_hostcheck.py": (18, "curl and fetch lines as fixture text the hostcheck job must refuse; "
+                                    "downloads nothing"),
     "tests/test_image_wifidel_nm.py": (1, "names curl as a package the image must not ship"),
     "tests/test_image.py": (1, "a busybox wget shebang as fixture text"),
-    "tests/test_pins.py": (259, "this reader's test cases"),
+    "tests/test_pins.py": (262, "this reader's test cases, and `curl --version` to check -q skips .curlrc"),
     "tests/test_zz_pip_build_isolation.py": (21, "hashed pip installs as fixture text for the build-isolation credit"),
     "tests/test_zz_pip_env.py": (34, "PIP_* variables beside hashed pip installs as fixture text"),
     "tests/test_py_names.py": (1, "an import line as fixture text"),
@@ -708,34 +724,88 @@ def sha256(path):
     return h.hexdigest()
 
 
-def download(url, dest):
-    """True when curl wrote url's bytes to dest."""
-    return subprocess.run(CURL + ["-o", dest, url], stdin=subprocess.DEVNULL).returncode == 0
+def attempt(url, dest):
+    """One curl try: (curl's exit status, the last HTTP status or 0 for none)."""
+    r = subprocess.run(CURL + ["-o", dest, url], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    code = r.stdout[-3:]
+    return r.returncode, int(code) if re.fullmatch(r"[0-9]{3}", code) else 0
+
+
+def transient(rc, code):
+    """True for a failure worth another try: transport (curl failed before or apart from an HTTP error
+    status), or the host saying to come back (408, 429, any 5xx, 618 and the like included)."""
+    return rc != CURL_HTTP_ERROR or code in (408, 429) or code >= 500
+
+
+def download(url, dest, bound="last"):
+    """True when url's bytes reached dest. A transient failure is retried on RETRY[bound]; any other
+    ends at once. It never reads the bytes: the caller's hash check does, and is never retried."""
+    retries, window = RETRY[bound]
+    start, wait = clock(), 1
+    for n in range(retries + 1):
+        rc, code = attempt(url, dest)
+        if rc == 0:
+            return True
+        print("%s: curl exit %d, HTTP %s" % (url, rc, code or "none"), file=sys.stderr)
+        if n == retries or not transient(rc, code) or clock() - start > window:
+            return False
+        sleep(wait)
+        wait *= 2
+    return False
+
+
+def _put(src, dest):
+    """Copies src to dest through a temporary file beside dest, so dest is whole or untouched."""
+    d = os.path.dirname(os.path.abspath(dest))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".pin-")
+    os.close(fd)
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def fetch(path, name, dest):
-    """Writes the pinned bytes of name to dest from its first source that serves them."""
+    """Writes the pinned bytes of name to dest: from PINS_CACHE when a file there hashes to the pin,
+    else from its first source that serves them (and then into PINS_CACHE)."""
     pins = sources(path, name)
     if not URL.fullmatch(pins[0].source):
         raise PinError("%s: %s is a member, not a download; verify it after extracting" % (pins[0].where(), name))
     d = os.path.dirname(os.path.abspath(dest))
-    for p in pins:
-        fd, tmp = tempfile.mkstemp(dir=d, prefix=".pin-")
-        os.close(fd)
-        try:
-            if not download(p.source, tmp):
+    cache = os.path.join(os.environ["PINS_CACHE"], pins[0].sha) if os.environ.get("PINS_CACHE") else None
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".pin-")
+    os.close(fd)
+    try:
+        if cache and os.path.isfile(cache):
+            shutil.copyfile(cache, tmp)  # the copy is what is hashed and delivered, not the cache file
+            got = sha256(tmp)
+            if got == pins[0].sha:
+                os.replace(tmp, dest)
+                print("%s: sha256 %s from the cache" % (name, got))
+                return
+            print("::warning::%s: the cached %s hashes to %s, pinned %s; dropped, fetching afresh. If this "
+                  "repeats, delete the cache entry this job restored so main saves a good one (#6188)"
+                  % (pins[0].where(), name, got, pins[0].sha), file=sys.stderr)
+            os.unlink(cache)
+        for i, p in enumerate(pins):
+            if not download(p.source, tmp, "last" if i == len(pins) - 1 else "fallthrough"):
                 print("%s: %s did not download from %s" % (p.where(), name, p.source), file=sys.stderr)
                 continue
             got = sha256(tmp)
             if got != p.sha:
-                # Bytes that miss the pin end the fetch: another source is not asked to outvote them.
+                # Bytes that miss the pin end the fetch: no retry or other source is asked to outvote them.
                 raise PinError("%s: %s from %s hashes to %s, pinned %s" % (p.where(), name, p.source, got, p.sha))
+            if cache:
+                _put(tmp, cache)
             os.replace(tmp, dest)
             print("%s: sha256 %s from %s" % (name, got, p.source))
             return
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     raise PinError("%s: %s did not download from any of its %d sources" % (pins[0].where(), name, len(pins)))
 
 

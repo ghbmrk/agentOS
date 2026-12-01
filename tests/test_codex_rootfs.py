@@ -1,5 +1,5 @@
 # The Codex provider worker's rootfs build (S8-W1, #807 wiring half): build-rootfs.sh pins the
-# official CLI by npm's integrity hash, installs the managed config and requirements as the
+# official CLI by its sha256 in tools/fetch.pins (re-pinned from npm's integrity, #6515), installs the managed config and requirements as the
 # repo has them, and puts no login in the image. The build needs the pinned tarball: set
 # CODEX_TARBALL to a local copy, or AGENTOS_CODEX_DOWNLOAD=1 to fetch it (CI does). Without
 # either, only the offline checks run. The runsc measurement stays #809's.
@@ -11,6 +11,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -19,7 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CODEX = ROOT / "guest/codex"
 SCRIPT = CODEX / "build-rootfs.sh"
 VERSION = "0.162.1"
-INTEGRITY = "sha512-cjK2mdHIfEepZ1lQ1MX3aTQC+8ncIsvnacl/6vI2dIIcfP8/MrhTQ2+qRlkXFNDzJSj1d36quIszP+3/4CUJWQ=="
+CODEX_SHA256 = "7417711678b464eee70664126e39e88bb3c84c2928da0e71f14b56e04ff5c09f"
 VENDOR = "opt/codex/vendor/x86_64-unknown-linux-musl"
 NEVER_ON = {
     "daemon_auto_start", "workspace_dependencies", "system_proxy_fallback", "in_app_browser",
@@ -56,7 +57,19 @@ class RootfsScriptTest(unittest.TestCase):
     def test_pin_is_exact_version_and_integrity(self):
         text = SCRIPT.read_text()
         self.assertIn(f"CODEX_VERSION={VERSION}\n", text)
-        self.assertIn(f"CODEX_INTEGRITY={INTEGRITY}\n", text)
+        # The tarball's one pin names this version's file, and the script reads no other hash or URL (#6515).
+        sys.path.insert(0, str(ROOT / "tools"))
+        import pins
+        (codex,) = pins.sources(ROOT / "tools/fetch.pins", "codex.tgz")
+        self.assertEqual((codex.sha, codex.source), (CODEX_SHA256, "https://registry.npmjs.org/@openai/codex/-/"
+                                                                   f"codex-{VERSION}-linux-x64.tgz"))
+        bwrap = re.search(r"^BWRAP_VERSION=([0-9.]+)$", text, re.M).group(1)
+        (bw,) = pins.sources(ROOT / "tools/fetch.pins", "bubblewrap.tar.xz")
+        self.assertEqual(bw.source, "https://github.com/containers/bubblewrap/releases/download/"
+                                    f"v{bwrap}/bubblewrap-{bwrap}.tar.xz")
+        self.assertNotRegex(text, r"https://|[0-9a-f]{64}|sha512")
+        for name, given, dest in (("codex.tgz", "CODEX_TARBALL", "codex.tgz"), ("bubblewrap.tar.xz", "BWRAP_TARBALL", "bwrap.tar.xz")):
+            self.assertIn(f'tarball {name} "${{{given}:-}}" "$work/{dest}"\n', text)
         # The pin must be the version the C rows were measured on (ASSUMPTIONS C1).
         self.assertIn(f"Codex CLI {VERSION}", (CODEX / "ASSUMPTIONS.md").read_text())
 
@@ -100,7 +113,7 @@ class RootfsScriptTest(unittest.TestCase):
             out = pathlib.Path(d) / "out"
             r = build(out, str(fake))
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("integrity", r.stderr)
+            self.assertIn("hashes to", r.stderr)
             self.assertEqual(list(out.rglob("*")), [])
 
     # REQ: CRED-5

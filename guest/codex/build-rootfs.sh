@@ -5,28 +5,25 @@
 # (#1015 writes the placeholder into CODEX_HOME at machine create).
 #
 # Usage: build-rootfs.sh OUT_DIR
-# Run as root (chroot). Needs: Go (unless FORWARDER_BIN is set), curl (unless both tarballs are
-# set), openssl, sha256sum, chroot, and GUEST_BASE, a root from image/guest-base.sh, whose /bin/sh,
+# Run as root (chroot). Needs: Go (unless FORWARDER_BIN is set), python3 (tools/pins.py), chroot,
+# and GUEST_BASE, a root from image/guest-base.sh, whose /bin/sh,
 # /bin/bash and coreutils are copied in with their libraries, and whose tar, xz, patch and gcc unpack
 # both tarballs and patch and compile bwrap: no host tar, xz or patch runs (#5582).
-# CODEX_TARBALL=<file> and BWRAP_TARBALL=<file> use local copies of the pinned tarballs instead of
-# downloading them; each is still checked against its pinned hash.
+# Both tarballs are pinned in tools/fetch.pins (codex.tgz, bubblewrap.tar.xz) and fetched through
+# tools/pins.py, its retry and cache (#6515). CODEX_TARBALL=<file> and BWRAP_TARBALL=<file> use copies
+# fetched beforehand (CI fetches them as the runner user); each is still checked against its pin.
 # Hook for #809 (the runsc measurement of guest/codex/ASSUMPTIONS.md C1-C15): register OUT_DIR as
 # an image with agentosd (-image codex=OUT_DIR) and run the measurements in a machine from it.
 # broker/e2e/codex_contain_test.go (#1720) runs the pinned CLI in a machine from OUT_DIR under runsc
 # and checks that its tools cannot reach the forwarder, the route socket or CODEX_HOME.
 set -eu
+# The tarball's pin (tools/fetch.pins codex.tgz) names this version's file (tests/test_codex_rootfs.py).
 CODEX_VERSION=0.162.1
-CODEX_PKG=codex-$CODEX_VERSION-linux-x64
-CODEX_URL=https://registry.npmjs.org/@openai/codex/-/$CODEX_PKG.tgz
-# npm's published integrity for the tarball (registry.npmjs.org/@openai/codex/0.162.1-linux-x64).
-CODEX_INTEGRITY=sha512-cjK2mdHIfEepZ1lQ1MX3aTQC+8ncIsvnacl/6vI2dIIcfP8/MrhTQ2+qRlkXFNDzJSj1d36quIszP+3/4CUJWQ==
 VENDOR=package/vendor/x86_64-unknown-linux-musl
 # The bubblewrap release the CLI vendors, rebuilt with bwrap-loopback.patch (#1720): under runsc
 # every new network namespace already has 127.0.0.1/8 on lo, and stock bwrap dies on that EEXIST.
+# Its pin (tools/fetch.pins bubblewrap.tar.xz) names this version's file.
 BWRAP_VERSION=0.11.2
-BWRAP_URL=https://github.com/containers/bubblewrap/releases/download/v$BWRAP_VERSION/bubblewrap-$BWRAP_VERSION.tar.xz
-BWRAP_SHA256=69abc30005d2186baf7737feacd8da35633b93cf5af38838ecff17c5f8e924f6
 
 here=$(cd "$(dirname "$0")" && pwd)
 # A fresh directory only: the image is exactly what this script writes.
@@ -39,20 +36,19 @@ work=$(mktemp -d)
 src=
 trap 'rm -rf "$work" ${src:+"$src"}' EXIT
 
-if [ -n "${CODEX_TARBALL:-}" ]; then
-	cp "$CODEX_TARBALL" "$work/codex.tgz"
-else
-	curl -fsSLo "$work/codex.tgz" "$CODEX_URL"
-fi
-got=sha512-$(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A)
-[ "$got" = "$CODEX_INTEGRITY" ] || { echo "codex tarball integrity $got" >&2; exit 1; }
-
-if [ -n "${BWRAP_TARBALL:-}" ]; then
-	cp "$BWRAP_TARBALL" "$work/bwrap.tar.xz"
-else
-	curl -fsSLo "$work/bwrap.tar.xz" "$BWRAP_URL"
-fi
-echo "$BWRAP_SHA256  $work/bwrap.tar.xz" | sha256sum -c --quiet - || { echo "bwrap tarball hash" >&2; exit 1; }
+# Each tarball is the given copy or a fetch, then checked against its pin; only the checked file is
+# read after this.
+pins=$here/../../tools/fetch.pins
+tarball() { # tarball NAME GIVEN DEST
+	if [ -n "$2" ]; then
+		cp "$2" "$3"
+	else
+		python3 -I "$here/../../tools/pins.py" fetch "$pins" "$1" "$3"
+	fi
+	python3 -I "$here/../../tools/pins.py" verify "$pins" "$1" "$3"
+}
+tarball codex.tgz "${CODEX_TARBALL:-}" "$work/codex.tgz"
+tarball bubblewrap.tar.xz "${BWRAP_TARBALL:-}" "$work/bwrap.tar.xz"
 # Both tarballs are unpacked, and bwrap patched and compiled, inside the base at a fixed path
 # removed on exit, by the base's tar, xz, patch and gcc, the last against its static libc and
 # libcap, all from the image's pinned apt sources (#5571, #5582), never the build host's: two

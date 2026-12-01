@@ -5,8 +5,12 @@ CI-pin-liveness-3 (liveness names each dead source), CI-pin-liveness-4 (every pi
 site is covered or owed by a release row), CI-pin-liveness-fu (#6524: the owed lists shrink against
 main, fetch sites are found structurally and counted per file, `live` opens only a zip that matched),
 CI-pin-liveness-fu2 (#6549: this reader and its test are gate files; attribute and dynamic Python reach
-and unchecked package-manager fetches are sites).
+and unchecked package-manager fetches are sites), CI-pin-liveness-sites (#6515: `fetch` is the one fetch
+layer, retrying transport and 5xx failures on a bound and never a hash mismatch, with a cache keyed by
+sha256 that is checked again on every use).
 """
+import http.server
+import threading
 import hashlib
 import io
 import os
@@ -100,7 +104,7 @@ class Fetch(unittest.TestCase):
         """A download stand-in: URL -> bytes, or absent for a failed download."""
         tried = []
 
-        def fake(url, dest):
+        def fake(url, dest, bound="last"):
             tried.append(url)
             if url not in table:
                 return False
@@ -178,6 +182,237 @@ class Fetch(unittest.TestCase):
                 self.assertEqual(pins.CURL[i:i + len(flag)], flag)
         self.assertIn(pins.CURL[0], pins.FETCHERS)
         self.assertEqual(pins.CURL[1], "-q")  # -q is only honoured first
+
+
+class FetchLayer(unittest.TestCase):
+    """CI-pin-liveness-sites (#6515): the retry and the cache of the one fetch layer."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.file = os.path.join(self.dir.name, "x.pins")
+        self.dest = os.path.join(self.dir.name, "out.bin")
+        self.cache = os.path.join(self.dir.name, "cache")
+        self.slept, self.now = [], [0.0]
+        for name, fake in (("sleep", self.sleep), ("clock", lambda: self.now[0])):
+            p = mock.patch.object(pins, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now[0] += s
+
+    def answer(self, script, module=pins):
+        """attempt stand-in: url -> [(curl exit, HTTP status, bytes written or None)] in turn, the last repeating."""
+        tried = []
+
+        def fake(url, dest):
+            tried.append(url)
+            rc, code, data = script[url][min(tried.count(url), len(script[url])) - 1]
+            if data is not None:
+                pathlib.Path(dest).write_bytes(data)
+            return rc, code
+        p = mock.patch.object(module, "attempt", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return tried
+
+    def test_a_fetch_that_fails_twice_then_serves_passes(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n" % (HA, U1))
+        tried = self.answer({U1: [(22, 618, None), (56, 200, b"part"), (0, 200, A)]})  # #6977's 618, then a reset
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            pins.fetch(self.file, "alpha.bin", self.dest)
+        self.assertEqual((tried, self.slept), ([U1] * 3, [1, 2]))
+        self.assertEqual(pathlib.Path(self.dest).read_bytes(), A)
+
+    def test_a_hash_mismatch_fails_at_once_with_no_retry(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n%s  alpha.bin  %s\n" % (HA, U1, HA, U2))
+        tried = self.answer({U1: [(0, 200, B), (0, 200, A)], U2: [(0, 200, A)]})
+        self.assertRaisesRegex(pins.PinError, "hashes to %s, pinned %s" % (HB, HA),
+                               pins.fetch, self.file, "alpha.bin", self.dest)
+        self.assertEqual((tried, self.slept), ([U1], []))
+        self.assertFalse(os.path.exists(self.dest))
+
+    def test_a_mutant_that_retries_on_a_mismatch_fails_the_test_above(self):
+        # The fetch layer's one rule that must never bend: rebuild pins.py with a mismatch retried (or
+        # passed on to the next source) and the mismatch case above no longer fails.
+        src = (ROOT / "tools/pins.py").read_text()
+        cut = '                raise PinError("%s: %s from %s hashes to %s, pinned %s" % (p.where(), name, p.source, got, p.sha))\n'
+        self.assertEqual(src.count(cut), 1)
+        for name, new in {"retry the source": "                return fetch(path, name, dest)\n",
+                          "ask the next source": "                continue\n"}.items():
+            with self.subTest(name):
+                mutant = type(pins)("pins_mutant")
+                mutant.__file__ = str(ROOT / "tools/pins.py")
+                exec(compile(src.replace(cut, new), "pins_mutant", "exec"), mutant.__dict__)
+                mutant.sleep, mutant.clock = self.sleep, lambda: self.now[0]
+                pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n%s  alpha.bin  %s\n" % (HA, U1, HA, U2))
+                self.answer({U1: [(0, 200, B), (0, 200, A)], U2: [(0, 200, A)]}, mutant)
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    mutant.fetch(self.file, "alpha.bin", self.dest)  # the mutant passes what the pin refused
+                self.assertEqual(pathlib.Path(self.dest).read_bytes(), A)
+                os.unlink(self.dest)
+
+    def test_only_transport_and_come_back_statuses_are_retried(self):
+        for rc, code, retried in [(7, 0, True), (28, 0, True), (56, 200, True), (22, 500, True), (22, 503, True),
+                                  (22, 618, True), (22, 408, True), (22, 429, True), (22, 404, False),
+                                  (22, 403, False), (22, 410, False)]:
+            with self.subTest(rc=rc, code=code):
+                self.assertEqual(pins.transient(rc, code), retried)
+
+    def test_a_source_with_another_behind_it_falls_through_and_the_last_keeps_the_full_schedule(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n%s  alpha.bin  %s\n" % (HA, U1, HA, U2))
+        tried = self.answer({U1: [(22, 503, None)], U2: [(22, 503, None)] * 8 + [(0, 200, A)]})
+        with mock.patch("sys.stdout", new_callable=io.StringIO), mock.patch("sys.stderr", new_callable=io.StringIO):
+            pins.fetch(self.file, "alpha.bin", self.dest)
+        self.assertEqual(tried, [U1] * 3 + [U2] * 9)  # #5470's 3 tries, then #5321's 9
+        self.assertEqual(self.slept, [1, 2] + [1, 2, 4, 8, 16, 32, 64, 128])
+
+    def test_a_404_moves_on_at_once_and_no_retry_starts_past_the_window(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n%s  alpha.bin  %s\n" % (HA, U1, HA, U2))
+        tried = self.answer({U1: [(22, 404, None)], U2: [(28, 0, None)]})
+        stall = pins.attempt
+
+        def slow(url, dest):  # each try of the last source takes 300 s: the third would start past 600 s
+            self.now[0] += 300 if url == U2 else 0
+            return stall(url, dest)
+        with mock.patch.object(pins, "attempt", slow), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertRaisesRegex(pins.PinError, "did not download from any of its 2 sources",
+                                   pins.fetch, self.file, "alpha.bin", self.dest)
+        self.assertEqual(tried, [U1, U2, U2])
+        self.assertEqual(self.slept, [1])
+        self.assertIn("%s: curl exit 22, HTTP 404" % U1, err.getvalue())
+
+    def test_a_cached_verified_file_is_used_with_no_network(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n" % (HA, U1))
+        tried = self.answer({U1: [(0, 200, A)]})
+        with mock.patch.dict(os.environ, {"PINS_CACHE": self.cache}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            pins.fetch(self.file, "alpha.bin", self.dest)  # first fetch fills the cache
+            self.assertEqual(pathlib.Path(self.cache, HA).read_bytes(), A)
+            os.unlink(self.dest)
+            pins.fetch(self.file, "alpha.bin", self.dest)
+        self.assertEqual(tried, [U1])
+        self.assertEqual(pathlib.Path(self.dest).read_bytes(), A)
+        self.assertIn("alpha.bin: sha256 %s from the cache" % HA, out.getvalue())
+
+    def test_a_cached_file_off_its_pin_is_dropped_and_fetched_afresh(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n" % (HA, U1))
+        os.makedirs(self.cache)
+        pathlib.Path(self.cache, HA).write_bytes(B)
+        tried = self.answer({U1: [(0, 200, A)]})
+        with mock.patch.dict(os.environ, {"PINS_CACHE": self.cache}), mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            pins.fetch(self.file, "alpha.bin", self.dest)
+        self.assertEqual(tried, [U1])
+        self.assertEqual(pathlib.Path(self.dest).read_bytes(), A)
+        self.assertEqual(pathlib.Path(self.cache, HA).read_bytes(), A)
+        self.assertIn("::warning::", err.getvalue())
+        # A cache entry is never an authority: bytes from a source that miss the pin are not cached.
+        os.unlink(pathlib.Path(self.cache, HA))
+        self.answer({U1: [(0, 200, B)]})
+        with mock.patch.dict(os.environ, {"PINS_CACHE": self.cache}):
+            self.assertRaises(pins.PinError, pins.fetch, self.file, "alpha.bin", self.dest)
+        self.assertEqual(os.listdir(self.cache), [])
+
+    def test_curl_retries_nothing_itself(self):
+        self.assertFalse([x for x in pins.CURL if x.startswith("--retry")])
+        self.assertEqual(pins.CURL[-2:], ["-w", "%{http_code}"])
+
+
+class FetchOverHTTP(unittest.TestCase):
+    """The layer through real curl against local servers (CI-hostcheck-fetch-retry #5321, -mirror-bound #5470,
+    -mirror-wording #5525, ported from tests/test_hostcheck.py when the kernel moved onto pins.py)."""
+
+    def fetch(self, answers, mirror=(404,), body=b"ok", pin=None, curlrc=None):
+        servers = []
+        for want in (mirror, answers):
+            served = []
+
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self, want=want, served=served):
+                    code = want[min(len(served), len(want) - 1)]
+                    served.append(code)
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *a):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append((srv, served))
+        (m, m_served), (s, s_served) = servers
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                f = os.path.join(d, "k.pins")
+                sha = pin or hashlib.sha256(body).hexdigest()
+                # The pins name two https hosts; the stand-ins serve http on loopback, so each try's URL
+                # is mapped to its stand-in and curl's protocol pin widened to http for this test alone.
+                pathlib.Path(f).write_text("%s  k.deb  https://mirror.test/k.deb\n%s  k.deb  https://snapshot.test/k.deb\n"
+                                           % (sha, sha))
+                port = {"mirror.test": m.server_port, "snapshot.test": s.server_port}
+                curl = [x.replace("=https", "=http") for x in pins.CURL]
+                env = {"PATH": os.environ["PATH"]}
+                if curlrc is not None:
+                    pathlib.Path(d, ".curlrc").write_text(curlrc)
+                    env.update(CURL_HOME=d, XDG_CONFIG_HOME=d, HOME=d)
+                real = pins.attempt
+                err = io.StringIO()
+                with mock.patch.object(pins, "CURL", curl), mock.patch.object(pins, "sleep", lambda s: None), \
+                        mock.patch.object(pins, "attempt", lambda u, dest: real("http://127.0.0.1:%d/k.deb" % port[u.split("/")[2]], dest)), \
+                        mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr", err), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
+                    try:
+                        pins.fetch(f, "k.deb", os.path.join(d, "k.deb"))
+                        rc = 0
+                    except pins.PinError as e:
+                        rc, err = 1, io.StringIO(err.getvalue() + str(e))
+        finally:
+            for srv, _ in servers:
+                srv.shutdown()
+                srv.server_close()
+        return rc, s_served, err.getvalue(), m_served
+
+    def test_an_outage_is_retried_and_a_404_is_not(self):
+        rc, served, err, _ = self.fetch([503, 504, 618, 200])
+        self.assertEqual((rc, served), (0, [503, 504, 618, 200]), err)
+        rc, served, err, _ = self.fetch([404, 200])  # a moved pin is the PR's fault: no retry
+        self.assertEqual((rc, served), (1, [404]), err)
+        self.assertIn("HTTP 404", err)
+        self.assertIn("did not download from any of its 2 sources", err)
+
+    def test_the_mirror_first_falls_through_bounded_and_the_pin_decides(self):
+        rc, served, err, mirror = self.fetch([200], mirror=[200])
+        self.assertEqual((rc, mirror, served), (0, [200], []), err)
+        rc, served, err, mirror = self.fetch([200], mirror=[503, 200])  # the mirror's own retry
+        self.assertEqual((rc, mirror, served), (0, [503, 200], []), err)
+        rc, served, err, mirror = self.fetch([200], mirror=[503])  # 3 tries, then the snapshot
+        self.assertEqual((rc, mirror, served), (0, [503] * 3, [200]), err)
+        rc, served, err, mirror = self.fetch([503, 504, 502, 200], mirror=[500])  # the last keeps the full schedule
+        self.assertEqual((rc, mirror, served), (0, [500] * 3, [503, 504, 502, 200]), err)
+        # Bytes off the pin fail, from whichever host, and no other source is tried.
+        rc, served, err, mirror = self.fetch([200], mirror=[200], pin="0" * 64)
+        self.assertEqual((rc, mirror, served), (1, [200], []), err)
+        self.assertIn("hashes to", err)
+        rc, served, err, mirror = self.fetch([200], mirror=[404], pin="0" * 64)
+        self.assertEqual((rc, mirror, served), (1, [404], [200]), err)
+
+    def test_curl_reads_no_curlrc(self):
+        # #5525: a .curlrc asking to retry every error would retry a 404 mirror; -q first ignores it.
+        rc, served, err, mirror = self.fetch([200], mirror=[404, 200], curlrc="retry-all-errors\nretry = 5\n")
+        self.assertEqual((rc, mirror, served), (0, [404], [200]), err)
+        # The same .curlrc does reach a curl without -q, so the case above tests -q, not the file.
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, ".curlrc").write_text("bogus-option-from-curlrc\n")
+            env = {"PATH": os.environ["PATH"], "CURL_HOME": d, "XDG_CONFIG_HOME": d, "HOME": d}
+            read = subprocess.run(["curl", "-sS", "--version"], env=env, capture_output=True, text=True)
+            skipped = subprocess.run(["curl", "-q", "-sS", "--version"], env=env, capture_output=True, text=True)
+        self.assertIn("bogus-option-from-curlrc", read.stderr)
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
 
 
 class Live(unittest.TestCase):

@@ -242,8 +242,9 @@ class RequireBrowser(unittest.TestCase):
 
 
 class ShellPin(unittest.TestCase):
-    """BROWSER-fixture-ci-fu (#6064, K4): the headless shell ci.yml downloads is the build the
-    pinned Playwright wheel names, so a bump of one pin without the other fails here."""
+    """BROWSER-fixture-ci-fu (#6064, K4): the headless shell ci.yml fetches (tools/fetch.pins
+    chrome-headless-shell-linux64.zip, #6515) is the build the pinned Playwright wheel names, so a bump
+    of one pin without the other fails here."""
 
     def test_the_pinned_wheel_names_the_pinned_shell(self):
         need_browser()
@@ -253,15 +254,15 @@ class ShellPin(unittest.TestCase):
                          "the installed Playwright is not tests/requirements-browser.txt's pin")
         import playwright
         names = pathlib.Path(playwright.__file__).parent / "driver" / "package" / "browsers.json"
-        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        self.assertIsNone(shell_pin_problem(names.read_text(), ci))
+        pins = (ROOT / "tools" / "fetch.pins").read_text()
+        self.assertIsNone(shell_pin_problem(names.read_text(), pins))
 
     def test_one_pin_moving_alone_fails(self):
         names = json.dumps({"browsers": [
             {"name": "chromium", "revision": "1243", "browserVersion": "153.0.8010.12"},
             {"name": "chromium-headless-shell", "revision": "1243", "browserVersion": "153.0.8010.12"}]})
-        url = ("CFT_SHELL_URL: https://storage.googleapis.com/chrome-for-testing-public/"
-               "{}/linux64/chrome-headless-shell-linux64.zip\n")
+        url = ("a9da028861a0cf789ff25c2fed45f5f1aaf969ed9247835b6a7821a4f7af9d1d  chrome-headless-shell-linux64.zip  "
+               "https://storage.googleapis.com/chrome-for-testing-public/{}/linux64/chrome-headless-shell-linux64.zip\n")
         self.assertIsNone(shell_pin_problem(names, url.format("153.0.8010.12")))
         self.assertIn("153.0.8010.12", shell_pin_problem(names, url.format("154.0.8100.3")))
         self.assertIn("154.0.8100.3", shell_pin_problem(names.replace("153.0.8010.12", "154.0.8100.3"),
@@ -272,21 +273,22 @@ class ShellPin(unittest.TestCase):
         self.assertIsNotNone(shell_pin_problem(names, url.format("153.0.8010.12").replace("linux64/chrome-headless", "mac-arm64/chrome-headless")))
 
 
-def shell_pin_problem(browsers_json, ci_text):
-    """None when ci.yml's one CFT_SHELL_URL is the chromium-headless-shell build browsers.json names."""
+def shell_pin_problem(browsers_json, pins_text):
+    """None when the pin file's one chrome-headless-shell-linux64.zip source is the chromium-headless-shell
+    build browsers.json names."""
     want = [b.get("browserVersion") for b in json.loads(browsers_json)["browsers"]
             if b.get("name") == "chromium-headless-shell"]
-    urls = re.findall(r"^\s*CFT_SHELL_URL:\s*(\S+)\s*$", ci_text, re.M)
+    urls = re.findall(r"^[0-9a-f]{64} +chrome-headless-shell-linux64\.zip +(\S+)$", pins_text, re.M)
     if len(want) != 1 or not want[0]:
         return f"browsers.json names {len(want)} chromium-headless-shell builds"
     if len(urls) != 1:
-        return f"ci.yml sets CFT_SHELL_URL {len(urls)} times"
+        return f"tools/fetch.pins gives the headless shell {len(urls)} sources"
     m = re.fullmatch(r"https://storage\.googleapis\.com/chrome-for-testing-public/([0-9.]+)/linux64/"
                      r"chrome-headless-shell-linux64\.zip", urls[0])
     if not m:
-        return f"CFT_SHELL_URL is not a Chrome for Testing linux64 headless shell: {urls[0]}"
+        return f"the headless shell's source is not a Chrome for Testing linux64 headless shell: {urls[0]}"
     if m.group(1) != want[0]:
-        return f"CFT_SHELL_URL is {m.group(1)}; the pinned Playwright names {want[0]}"
+        return f"the headless shell's pin is {m.group(1)}; the pinned Playwright names {want[0]}"
     return None
 
 

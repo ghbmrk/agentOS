@@ -702,6 +702,7 @@ IMAGE_STEP = (
     "        id: image\n"
     '        run: (. /etc/os-release && echo "os=$ID-$VERSION_ID") >> "$GITHUB_OUTPUT"\n')
 IMAGE_KEY = "${{ steps.image.outputs.os }}"
+PINS_CACHE_PATH = "~/.cache/agentos-pins"
 
 
 def cache_key_problems(text):
@@ -710,12 +711,15 @@ def cache_key_problems(text):
     A cache keyed only on runner.os ("Linux") restored ot-rcp built on ubuntu-26.04 onto 24.04,
     where it could not run (GLIBC_2.42 not found). Each job with a cache computes the image in
     IMAGE_STEP before its first cache step, and every key line carries it.
+    A cache of tools/pins.py's verified downloads (PINS_CACHE_PATH, its one path) holds no built output:
+    each entry is the pinned bytes, hash-checked on every use, so it is the same on any image (#6515).
     """
     problems = []
     jobs = re.split(r"^(?=  [A-Za-z0-9_-]+:\n)", text, flags=re.M)
     for job in jobs:
         blocks = re.split(r"^(?=      - )", job, flags=re.M)
-        caches = [b for b in blocks if re.search(r"^\s+(- )?uses:\s*actions/cache\b", b, re.M)]
+        caches = [b for b in blocks if re.search(r"^\s+(- )?uses:\s*actions/cache\b", b, re.M)
+                  and re.findall(r"^\s+path:.*$", b, re.M) != ["          path: " + PINS_CACHE_PATH]]
         if not caches:
             continue
         name = job.split(":", 1)[0].strip()

@@ -270,17 +270,32 @@ jobs:
         run: |
           sudo apt-get $APT_OPTS install -y -q bubblewrap
           sudo AGENTOS_REQUIRE_BWRAP=1 python3 -m unittest tests.test_codex_worker -v
+      - name: Pinned download cache (CI-pin-liveness-sites, #6515)
+        # Each download tools/pins.py verified, named by its sha256 and hash-checked again on every use,
+        # so an entry is never an authority and a source outage after one good fetch costs nothing.
+        # Restore only here; saved on a push to main alone (D29), so no PR writes what main restores.
+        if: steps.scope.outputs.records != 'true'
+        id: pins
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+        with:
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
+          restore-keys: pins-${{ github.job }}-
       - name: Codex worker rootfs from the pinned CLI (S8-W1, #807)
         if: steps.scope.outputs.records != 'true'
-        # Downloads the pinned @openai/codex tarball, checks npm's integrity hash, builds the
-        # rootfs and checks its contents, with codex doctor in a namespace (sudo: the runner may bar
+        # Fetches the pinned @openai/codex and bubblewrap tarballs through tools/pins.py (its retry and
+        # cache, #6515) as the runner user, builds the rootfs from them and checks its contents, with codex doctor in a namespace (sudo: the runner may bar
         # unprivileged user namespaces). Nothing runs under runsc here (#809 measures that). The
         # shell and tools come from the root image/guest-base.sh installs from the image's apt
         # sources, never from the runner (#5570), and its gcc compiles the patched bwrap (#5571).
         run: |
           sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -y -q mmdebstrap debian-archive-keyring
           sudo sh image/guest-base.sh "$RUNNER_TEMP/guest-base" "$RUNNER_TEMP/guest-base.manifest"
-          sudo GUEST_BASE="$RUNNER_TEMP/guest-base" GUEST_SHIPPED="$RUNNER_TEMP/guest-shipped" AGENTOS_CODEX_DOWNLOAD=1 python3 -m unittest tests.test_codex_rootfs -v
+          for t in codex.tgz bubblewrap.tar.xz; do
+            PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins "$t" "$RUNNER_TEMP/$t"
+          done
+          sudo GUEST_BASE="$RUNNER_TEMP/guest-base" GUEST_SHIPPED="$RUNNER_TEMP/guest-shipped" AGENTOS_CODEX_DOWNLOAD=1 \
+            CODEX_TARBALL="$RUNNER_TEMP/codex.tgz" BWRAP_TARBALL="$RUNNER_TEMP/bubblewrap.tar.xz" python3 -m unittest tests.test_codex_rootfs -v
       - name: Traceability (markers cite known IDs; checked on a regenerated TRACE.md)
         run: python tools/trace.py && python tools/trace.py --check
       - name: Old core only shrinks (D-139 ratchet; markers, lines and imports against the base)
@@ -362,6 +377,12 @@ jobs:
         # which runs the base copy on pull_request_target so a PR cannot edit it away.
         if: github.event_name == 'pull_request'
         run: python tools/risk_tier.py --markdown --git HEAD^1 HEAD^2 >> "$GITHUB_STEP_SUMMARY"
+      - name: Pinned download cache upload (main only; #6515)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+        with:
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
   broker-race:
     # The broker's race tests, split by package across the shards (tools/ci_split.py). Each
     # shard first checks the split covers `go list ./...` with no gap and no duplicate. Main
@@ -550,11 +571,6 @@ jobs:
     defaults:
       run:
         working-directory: broker
-    env:
-      # The headless shell the browser step runs: the one Playwright's pinned wheel names in its
-      # browsers.json (tests/test_s5_executor.py ShellPin fails when only one pin moves, #6064).
-      CFT_SHELL_URL: https://storage.googleapis.com/chrome-for-testing-public/153.0.8010.12/linux64/chrome-headless-shell-linux64.zip
-      CFT_SHELL_SHA256: a9da028861a0cf789ff25c2fed45f5f1aaf969ed9247835b6a7821a4f7af9d1d
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -692,38 +708,32 @@ jobs:
             $p.FuzzH264Feed < "$RUNNER_TEMP/camdecode.json" || exit 1
           [ "$status" -eq 0 ]
           python3 ../tools/fuzzrun.py --pkg ./cmd/agentos-camdecode/camdecode --target FuzzH264Feed --budget 20s
-      - name: Headless shell download cache (BROWSER-fixture-ci-fu, #6064)
-        # Keyed on the runner image and the shell's pin, so a new pin never restores an old zip.
-        # Restore only here: the upload after the browser step runs on a push to main alone (D29), so
-        # no PR writes what main restores, and the browser step hash-checks whatever this restores.
-        id: cft
+      - name: Pinned download cache (CI-pin-liveness-sites, #6515)
+        # Each download tools/pins.py verified, named by its sha256 and hash-checked again on every use,
+        # so an entry is never an authority and a source outage after one good fetch costs nothing.
+        # Restore only here; saved on a push to main alone (D29), so no PR writes what main restores.
+        id: pins
         uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
         with:
-          path: ~/.cache/agentos-cft/shell.zip
-          key: cft-headless-shell-${{ steps.image.outputs.os }}-${{ env.CFT_SHELL_SHA256 }}
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
+          restore-keys: pins-${{ github.job }}-
       - name: The browser gate through a real driver, and S5's executor on its fixture site (BROWSER-fixture-ci, #5952, K4)
         # go test ./... skips both Go fixture tests without Python Playwright and a headless shell, so
         # they run here on the pinned Playwright (tests/requirements-browser.txt, by hash) and the
         # Chrome for Testing headless shell Playwright 1.63 names (browsers.json revision 1243,
-        # 153.0.8010.12), downloaded from Google and refused unless it hashes to its pin. A skip fails:
-        # require_ran.py for the Go tests; for the Python ones, AGENTOS_REQUIRE_BROWSER=1 and the
-        # script run, which exits 1 on any skip. The zip may come from the cache step before; one
-        # that fails the hash is fetched afresh and checked again (#6175), so a bad cache entry can
-        # neither supply another binary nor fail every run; a second mismatch still fails. The warning
-        # names the delete command for the entry the restore read: CFT_KEY is that step's key (#6188).
-        env:
-          CFT_KEY: cft-headless-shell-${{ steps.image.outputs.os }}-${{ env.CFT_SHELL_SHA256 }}
+        # 153.0.8010.12; tests/test_s5_executor.py ShellPin fails when only one pin moves, #6064),
+        # fetched through tools/pins.py from its pin in tools/fetch.pins: from the cache when an entry
+        # there hashes to the pin, else from Google, and refused unless it hashes to the pin (#6515
+        # took over #6175's heal: a cached entry off the pin is dropped and fetched afresh). A skip
+        # fails: require_ran.py for the Go tests; for the Python ones, AGENTOS_REQUIRE_BROWSER=1 and
+        # the script run, which exits 1 on any skip.
         run: |
           python3 -m venv "$RUNNER_TEMP/pw"
           "$RUNNER_TEMP/pw/bin/python" -m pip install -q --no-deps --only-binary=:all: --require-hashes \
             -r ../tests/requirements-browser.txt
-          zip="$HOME/.cache/agentos-cft/shell.zip"
-          if ! { [ -f "$zip" ] && echo "$CFT_SHELL_SHA256  $zip" | sha256sum -c -; }; then
-            [ ! -f "$zip" ] || echo "::warning::The cached headless shell fails its pin; fetching it afresh. Delete the bad entry so main saves a good one (#6175): gh api -X DELETE \"repos/$GITHUB_REPOSITORY/actions/caches?key=$CFT_KEY\""
-            mkdir -p "${zip%/*}"
-            curl -fsSL --retry 3 -o "$zip" "$CFT_SHELL_URL"
-          fi
-          echo "$CFT_SHELL_SHA256  $zip" | sha256sum -c -
+          zip="$RUNNER_TEMP/shell.zip"
+          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I ../tools/pins.py fetch ../tools/fetch.pins chrome-headless-shell-linux64.zip "$zip"
           unzip -q "$zip" -d "$RUNNER_TEMP/shell"
           export PATH="$RUNNER_TEMP/pw/bin:$PATH" AGENTOS_REQUIRE_BROWSER=1 \
             S5_CHROME="$RUNNER_TEMP/shell/chrome-headless-shell-linux64/chrome-headless-shell"
@@ -734,13 +744,12 @@ jobs:
             < "$RUNNER_TEMP/browser.json" || exit 1
           [ "$status" -eq 0 ]
           (cd .. && python3 tests/test_s5_executor.py -v)
-      - name: Headless shell cache upload (main only; #6064)
-        # Saves the zip the browser step just hash-checked, once per pin.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cft.outputs.cache-hit != 'true'
+      - name: Pinned download cache upload (main only; #6515)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pins.outputs.cache-hit != 'true'
         uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
         with:
-          path: ~/.cache/agentos-cft/shell.zip
-          key: cft-headless-shell-${{ steps.image.outputs.os }}-${{ env.CFT_SHELL_SHA256 }}
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
       - name: Drop the fuzz corpus before the cache save (main only; CI-PATHS)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: rm -rf "$(go env GOCACHE)/fuzz"
@@ -832,11 +841,19 @@ jobs:
           # entry is this run's if it is newer than an hour (and a minute) before now.
           touch -d "@$(( $(date +%s) - 3660 ))" "$RUNNER_TEMP/gocache.mark"
           [ "$free_gb" -ge "$DISK_FLOOR_GB" ] || { echo "::error title=runner disk::$cloud runner: / has $free_gb GB free after restoring $cache_mb MB of Go build cache, under the $DISK_FLOOR_GB GB floor; rerun the job, and if the cache is the bulk, see CI-disk-cause in tools/ASSUMPTIONS.md"; exit 1; }
-      - name: Install gVisor release-20260928.0 (checksum pinned)
+      - name: Pinned download cache (CI-pin-liveness-sites, #6515)
+        # Each download tools/pins.py verified, named by its sha256 and hash-checked again on every use,
+        # so an entry is never an authority and a source outage after one good fetch costs nothing.
+        # Restore only here; saved on a push to main alone (D29), so no PR writes what main restores.
+        id: pins
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+        with:
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
+          restore-keys: pins-${{ github.job }}-
+      - name: Install gVisor release-20260928.0 (pinned in tools/fetch.pins)
         run: |
-          B=https://storage.googleapis.com/gvisor/releases/release/20260928.0/x86_64
-          curl -fsSLo /tmp/gvisor.tar.bz2 "$B/gvisor.tar.bz2"
-          echo "c8d3a9fd4d4c4f5b8ff213caa4517356be128d18659ec4cde37828fe797f61a9725a602a846c81a8ed19c057a996515d31c081eba343ed4613a89951ba32ed59  /tmp/gvisor.tar.bz2" | sha512sum -c
+          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins gvisor.tar.bz2 /tmp/gvisor.tar.bz2
           mkdir /tmp/gv && tar -xjf /tmp/gvisor.tar.bz2 -C /tmp/gv
           sudo install -m 0755 /tmp/gv/runsc /usr/local/bin/runsc
           sudo mkdir -p /usr/local/bin/gvisor-bin
@@ -1052,7 +1069,11 @@ jobs:
         # Built as root, as the rootfs test builds it: inside the CLI's user namespace root keeps no override
         # on a workspace owned by an unmapped uid, and bwrap cannot create the .git mount point.
         run: |
+          for t in codex.tgz bubblewrap.tar.xz; do
+            PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins "$t" "$RUNNER_TEMP/$t"
+          done
           sudo env "PATH=$PATH" GOTOOLCHAIN=local GOWORK=off HOME=/root GOCACHE=/tmp/gocache GUEST_BASE=/tmp/guest-base \
+            CODEX_TARBALL="$RUNNER_TEMP/codex.tgz" BWRAP_TARBALL="$RUNNER_TEMP/bubblewrap.tar.xz" \
             GUEST_SHIPPED=/tmp/guest-shipped-codex sh guest/codex/build-rootfs.sh /tmp/cxroot
           cd broker
           rc=0
@@ -1110,6 +1131,12 @@ jobs:
         with:
           path: /tmp/gocache
           key: go-build-machines-${{ steps.image.outputs.os }}-${{ hashFiles('broker/go.mod', 'broker/go.sum') }}-${{ github.sha }}
+      - name: Pinned download cache upload (main only; #6515)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+        with:
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
 
   hostcheck:
     # The host-untouched check (HOST-1e; A1, HW-8) on a QEMU/OVMF/swtpm host
@@ -1157,38 +1184,26 @@ jobs:
       # CI-hostcheck-guest-kernel (#4994): the stand-in guest boots one exact Ubuntu kernel from a
       # dated snapshot, checked by SHA-256, never the runner's archive, whose kernel moves about weekly
       # (EFI stub writes, #4794; built-in virtio-blk/tpm_crb/efivarfs: the stand-in initrd loads no
-      # modules, so a Debian kernel does not fit). Moving it = new URL + hash in one reviewed PR.
-      # CI-hostcheck-fetch-retry (#5321): the snapshot answers 503/504 or times out for minutes at
-      # a time. The fetch retries a timeout, a refused connect, 408, 429, 500, 502, 503 or 504 up to
-      # 8 times, waiting 1 s doubling (255 s in all), starts no retry after 600 s, gives each try 180 s
-      # (30 s to connect), then fails with the host's last status. Any other 4xx or 5xx fails at once.
-      # CI-hostcheck-kernel-mirror (#5463): the same file is a release asset of this repository, fetched
-      # first; the snapshot is the second source, for an outage of either host. The hash decides, not
-      # the host: bytes from either that miss the pin fail the step, with no further source tried.
-      # CI-hostcheck-mirror-bound (#5470): the mirror gets 3 tries (waits 1 s, 2 s), starts no retry
-      # after 20 s and gives each try 60 s, so a 5xx mirror falls through to the snapshot in seconds
-      # and a slow or hung one within about 80 s (a retry started near 20 s may run its full 60 s); the
-      # full #5321 schedule is the snapshot's, the last source. CI-hostcheck-mirror-wording (#5525):
-      # curl's first argument is -q, so it reads no .curlrc (CURL_HOME, XDG_CONFIG_HOME, HOME).
+      # modules, so a Debian kernel does not fit). Moving it = new URLs and hash in tools/fetch.pins in
+      # one reviewed PR. Its two sources there (#5463: this repository's release asset, then the
+      # snapshot) and their retry bounds (#5321, #5470: the mirror falls through in seconds, the
+      # snapshot, the last source, keeps the full schedule) are tools/pins.py's (#6515).
+      - name: Pinned download cache (CI-pin-liveness-sites, #6515)
+        # Each download tools/pins.py verified, named by its sha256 and hash-checked again on every use,
+        # so an entry is never an authority and a source outage after one good fetch costs nothing.
+        # Restore only here; saved on a push to main alone (D29), so no PR writes what main restores.
+        id: pins
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+        with:
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
+          restore-keys: pins-${{ github.job }}-
       - name: Stand-in guest kernel (one pinned Ubuntu kernel, from a release asset or a dated snapshot)
         env:
-          KERNEL_MIRROR_URL: https://github.com/ghbmrk/agentOS/releases/download/guest-kernel-6.8.0-149.149/linux-image-6.8.0-149-generic_6.8.0-149.149_amd64.deb
-          KERNEL_URL: https://snapshot.ubuntu.com/ubuntu/20261107T000000Z/pool/main/l/linux-signed/linux-image-6.8.0-149-generic_6.8.0-149.149_amd64.deb
-          KERNEL_SHA256: b8757670b7ec8aead358d4fba420064b9f31d344c3393548105aca2b3956d2ab
           KERNEL_VMLINUZ: boot/vmlinuz-6.8.0-149-generic
         run: |
           deb="$RUNNER_TEMP/guest-kernel.deb"
-          src=
-          bound=(--retry 2 --retry-max-time 20 --max-time 60)
-          for url in "$KERNEL_MIRROR_URL" "$KERNEL_URL"; do
-            curl -q --proto '=https' -fsSL "${bound[@]}" --retry-connrefused --connect-timeout 30 -o "$deb" "$url" && { src=$url; break; }
-            echo "::warning::the guest kernel did not download from $url"
-            bound=(--retry 8 --retry-max-time 600 --max-time 180)
-          done
-          [ -n "$src" ] || { echo "::error::the guest kernel did not download from either source"; exit 1; }
-          got=$(sha256sum "$deb" | cut -d' ' -f1)
-          echo "guest kernel: $src sha256 $got (pinned: $KERNEL_SHA256)"
-          [ "$got" = "$KERNEL_SHA256" ] || { echo "::error::the guest kernel hashes to $got, pinned $KERNEL_SHA256"; exit 1; }
+          PINS_CACHE="$HOME/.cache/agentos-pins" python3 -I tools/pins.py fetch tools/fetch.pins guest-kernel.deb "$deb"
           dpkg-deb -x "$deb" "$RUNNER_TEMP/k"
           test -f "$RUNNER_TEMP/k/$KERNEL_VMLINUZ"
           echo "HOSTCHECK_KERNEL=$RUNNER_TEMP/k/$KERNEL_VMLINUZ" >> "$GITHUB_ENV"
@@ -1197,6 +1212,12 @@ jobs:
           HOSTCHECK_QEMU: "1"
           HOSTCHECK_TOOLS_ROOT: ${{ runner.temp }}/hostcheck-tools
         run: python -m unittest tests.test_hostcheck -v
+      - name: Pinned download cache upload (main only; #6515)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+        with:
+          path: ~/.cache/agentos-pins
+          key: pins-${{ github.job }}-${{ hashFiles('tools/fetch.pins') }}
   # CI-mutgate-after-ci (#6569): the mutation gate runs only once every other job here passed on this head, so a
   # head whose ci fails takes no mutgate runner. A pull request only, as mutgate.yml's own trigger was. Its jobs
   # are `mutgate / <job>` in this run; main's ruleset does not require them, so tools/premerge.py holds the merge

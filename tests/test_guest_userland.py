@@ -375,11 +375,12 @@ class WiringTest(unittest.TestCase):
     def test_ci_guest_builds_name_a_base(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         unit = 'sudo sh image/guest-base.sh "$RUNNER_TEMP/guest-base" "$RUNNER_TEMP/guest-base.manifest"'
-        rootfs = 'sudo GUEST_BASE="$RUNNER_TEMP/guest-base" GUEST_SHIPPED="$RUNNER_TEMP/guest-shipped" AGENTOS_CODEX_DOWNLOAD=1 python3 -m unittest tests.test_codex_rootfs'
+        rootfs = 'sudo GUEST_BASE="$RUNNER_TEMP/guest-base" GUEST_SHIPPED="$RUNNER_TEMP/guest-shipped" AGENTOS_CODEX_DOWNLOAD=1 \\\n'
         self.assertLess(ci.index(unit), ci.index(rootfs))
         self.assertIn("sudo sh image/guest-base.sh /tmp/guest-base /tmp/guest-base.manifest", ci)
         self.assertIn("GUEST_BASE=/tmp/guest-base GUEST_SHIPPED=/tmp/guest-shipped sh guest/openclaw/build-rootfs.sh /tmp/ocroot", ci)
-        self.assertIn("GUEST_BASE=/tmp/guest-base \\\n            GUEST_SHIPPED=/tmp/guest-shipped-codex sh guest/codex/build-rootfs.sh /tmp/cxroot", ci)
+        self.assertIn("GUEST_BASE=/tmp/guest-base \\\n            CODEX_TARBALL=\"$RUNNER_TEMP/codex.tgz\" BWRAP_TARBALL=\"$RUNNER_TEMP/bubblewrap.tar.xz\" \\\n"
+                      "            GUEST_SHIPPED=/tmp/guest-shipped-codex sh guest/codex/build-rootfs.sh /tmp/cxroot", ci)
         self.assertLess(ci.index("sudo sh image/guest-base.sh"), ci.index("sh guest/openclaw/build-rootfs.sh"))
 
     def test_every_libc_build_in_the_guest_lockfile_names_its_libc(self):
