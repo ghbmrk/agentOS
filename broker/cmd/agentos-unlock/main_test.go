@@ -766,15 +766,15 @@ func TestTheUnlockStepFailsClosed(t *testing.T) {
 	}
 	wrong := bytes.Clone(r.anchor)
 	wrong[0] ^= 1
-	if _, err := unlock(c, r.role(&r.policy.PublicKey, wrong).pins); !errors.Is(err, seal.ErrTampered) {
+	if _, err := unlockWiped(t, c, r.role(&r.policy.PublicKey, wrong).pins); !errors.Is(err, seal.ErrTampered) {
 		t.Fatalf("wrong anchor: got %v, want ErrTampered", err)
 	}
 	other, err := tpmseal.NewPolicyKey()
 	must(t, err)
-	if _, err := unlock(c, r.role(&other.PublicKey, r.anchor).pins); !errors.Is(err, seal.ErrNoSlot) {
+	if _, err := unlockWiped(t, c, r.role(&other.PublicKey, r.anchor).pins); !errors.Is(err, seal.ErrNoSlot) {
 		t.Fatalf("another policy key: got %v, want ErrNoSlot", err)
 	}
-	if b, err := unlock(c, r.role(&r.policy.PublicKey, r.anchor).pins); err != nil {
+	if b, err := unlockWiped(t, c, r.role(&r.policy.PublicKey, r.anchor).pins); err != nil {
 		t.Fatalf("the right pins: %v", err)
 	} else {
 		clear(b)
@@ -786,7 +786,7 @@ func TestTheUnlockStepFailsClosed(t *testing.T) {
 	// not read is refused.
 	bare := newRig(t, false)
 	bc := bare.role(&bare.policy.PublicKey, bare.anchor)
-	b, err := unlock(bc.Config(), bc.pins)
+	b, err := unlockWiped(t, bc.Config(), bc.pins)
 	if err != nil {
 		t.Fatalf("no owner's anchors: got %v, want a setup-only hand-off", err)
 	}
@@ -804,7 +804,7 @@ func TestTheUnlockStepFailsClosed(t *testing.T) {
 	must(t, st.Put(handoff.AnchorsEntry, []byte("short")))
 	st.Close()
 	bare.reboot() // the first unlock capped the slot (#2977)
-	if _, err := unlock(bc.Config(), bc.pins); err == nil || !strings.Contains(err.Error(), "hardware keys") {
+	if _, err := unlockWiped(t, bc.Config(), bc.pins); err == nil || !strings.Contains(err.Error(), "hardware keys") {
 		t.Fatalf("anchors that do not read: got %v", err)
 	}
 
@@ -821,7 +821,7 @@ func TestTheUnlockStepFailsClosed(t *testing.T) {
 		}
 		st.Close()
 		r.reboot()
-		if _, err := unlock(c, r.role(&r.policy.PublicKey, r.anchor).pins); err == nil || !strings.Contains(err.Error(), "counter") {
+		if _, err := unlockWiped(t, c, r.role(&r.policy.PublicKey, r.anchor).pins); err == nil || !strings.Contains(err.Error(), "counter") {
 			t.Errorf("%s counter: got %v", name, err)
 		}
 	}
@@ -854,7 +854,7 @@ func TestUnlockHandsTheRecipient(t *testing.T) {
 		t.Helper()
 		r.reboot()
 		role := r.role(&r.policy.PublicKey, r.anchor)
-		b, err := unlock(role.Config(), role.pins)
+		b, err := unlockWiped(t, role.Config(), role.pins)
 		must(t, err)
 		pr, pw, err := os.Pipe()
 		must(t, err)
@@ -892,7 +892,7 @@ func TestUnlockHandsTheRecipient(t *testing.T) {
 		put(bad)
 		r.reboot()
 		role := r.role(&r.policy.PublicKey, r.anchor)
-		if _, err := unlock(role.Config(), role.pins); err == nil || !strings.Contains(err.Error(), "backup recipient") {
+		if _, err := unlockWiped(t, role.Config(), role.pins); err == nil || !strings.Contains(err.Error(), "backup recipient") {
 			t.Errorf("%s entry: got %v", name, err)
 		}
 	}
@@ -937,7 +937,7 @@ func TestTheProductionPinSourceReadsTheTPM(t *testing.T) {
 	srk, err := tpmseal.Identity(r.sw.TPM())
 	must(t, err)
 	must(t, tpmseal.WritePins(r.sw.TPM(), srk, id, tpmseal.Pins{PolicyKey: &r.policy.PublicKey, Anchor: r.anchor}))
-	b, err := unlock(c, storePins(r.store))
+	b, err := unlockWiped(t, c, storePins(r.store))
 	must(t, err)
 	want, err := handoff.KernelKeys{Log: r.keys.Log, Head: r.keys.Head, ClerkRoot: r.keys.ClerkRoot, Counter: r.keys.Counter, Anchors: []key.PublicKey{key.Ed25519(gen(1)), key.Ed25519(gen(2))}, Slot: handoff.SlotTPM}.Marshal()
 	must(t, err)
@@ -950,7 +950,7 @@ func TestTheProductionPinSourceReadsTheTPM(t *testing.T) {
 	r.reboot()
 	must(t, tpmseal.FreePins(r.sw.TPM(), srk, id))
 	must(t, tpmseal.WritePins(r.sw.TPM(), srk, id, tpmseal.Pins{PolicyKey: &r.policy.PublicKey, Anchor: wrong}))
-	if _, err := unlock(c, storePins(r.store)); !errors.Is(err, seal.ErrTampered) {
+	if _, err := unlockWiped(t, c, storePins(r.store)); !errors.Is(err, seal.ErrTampered) {
 		t.Fatalf("pins with another anchor: got %v, want ErrTampered", err)
 	}
 }
@@ -965,10 +965,10 @@ func TestTheSlotIsLockedAfterUnlock(t *testing.T) {
 	r := newRig(t, true)
 	c := r.role(&r.policy.PublicKey, r.anchor).Config()
 	pins := r.role(&r.policy.PublicKey, r.anchor).pins
-	b, err := unlock(c, pins)
+	b, err := unlockWiped(t, c, pins)
 	must(t, err)
 	clear(b)
-	if _, err := unlock(c, pins); !errors.Is(err, tpmseal.ErrNoPolicy) {
+	if _, err := unlockWiped(t, c, pins); !errors.Is(err, tpmseal.ErrNoPolicy) {
 		t.Fatalf("a second unlock in the same boot: got %v, want ErrNoPolicy", err)
 	}
 	tpmOpens := func() error {
@@ -1001,7 +1001,7 @@ func TestAnUncappableSlotUnlocksNothing(t *testing.T) {
 	must(t, err)
 	st.Close()
 	c := r.role(&r.policy.PublicKey, r.anchor).Config()
-	if b, err := unlock(c, r.role(&r.policy.PublicKey, r.anchor).pins); err == nil || !strings.Contains(err.Error(), "cannot be capped") {
+	if b, err := unlockWiped(t, c, r.role(&r.policy.PublicKey, r.anchor).pins); err == nil || !strings.Contains(err.Error(), "cannot be capped") {
 		clear(b)
 		t.Fatalf("an uncappable slot: got %v", err)
 	}
@@ -1089,7 +1089,7 @@ func TestUnlockHandsThePageCA(t *testing.T) {
 		t.Helper()
 		r.reboot()
 		role := r.role(&r.policy.PublicKey, r.anchor)
-		b, err := unlock(role.Config(), role.pins)
+		b, err := unlockWiped(t, role.Config(), role.pins)
 		must(t, err)
 		pr, pw, err := os.Pipe()
 		must(t, err)
@@ -1129,7 +1129,7 @@ func TestUnlockHandsThePageCA(t *testing.T) {
 		put(e)
 		r.reboot()
 		role := r.role(&r.policy.PublicKey, r.anchor)
-		if _, err := unlock(role.Config(), role.pins); err == nil || !strings.Contains(err.Error(), "page authority") {
+		if _, err := unlockWiped(t, role.Config(), role.pins); err == nil || !strings.Contains(err.Error(), "page authority") {
 			t.Errorf("%s entry: got %v", name, err)
 		}
 	}
@@ -1162,7 +1162,7 @@ func TestUnlockHandsTheSlot(t *testing.T) {
 		role := r.role(&r.policy.PublicKey, r.anchor)
 		c := role.Config()
 		c.passphrase = secret.Hide(pass)
-		b, err := unlock(c, role.pins)
+		b, err := unlockWiped(t, c, role.pins)
 		if err != nil {
 			return handoff.KernelKeys{}, err
 		}
@@ -1238,7 +1238,7 @@ func TestUnlockWritesTheClerksAnchors(t *testing.T) {
 		role := r.role(&r.policy.PublicKey, r.anchor)
 		c := role.Config()
 		c.clerkAnchors, c.log = path, r.mainConfig().Log
-		b, err := unlock(c, role.pins)
+		b, err := unlockWiped(t, c, role.pins)
 		must(t, err)
 		pr, pw, err := os.Pipe()
 		must(t, err)
@@ -1441,7 +1441,7 @@ func (r *rig) unlockOnce(pass []byte) (handoff.KernelKeys, string, error) {
 	os.Stderr = pw
 	said := make(chan string)
 	go func() { b, _ := io.ReadAll(pr); said <- string(b) }()
-	b, err := unlock(c, role.pins)
+	b, err := unlockWiped(r.t, c, role.pins)
 	os.Stderr = saved
 	pw.Close()
 	out := <-said
@@ -1815,7 +1815,7 @@ func TestUnlockHandsTheCheckerItsSeed(t *testing.T) {
 		role := r.role(&r.policy.PublicKey, r.anchor)
 		c := role.Config()
 		c.checkerSeed = path
-		b, err := unlock(c, role.pins)
+		b, err := unlockWiped(t, c, role.pins)
 		must(t, err)
 		defer clear(b)
 		for i := 0; i+8 <= len(seed); i++ {

@@ -1401,6 +1401,8 @@ class StandinTest(unittest.TestCase):
 
 
 IMAGE_DIR = ROOT / "tools" / "hostcheck_image"
+# The systemctl calls the responder's diagnosis and its seccomp check make (#6881), which read and change nothing.
+SECCOMP_READS = ("show ", "is-system-running ", "list-units ")
 RESPONDER = "hostcheck-responder.service"
 # HOST-1e2: what the image boots with on the QEMU host, as SMBIOS credentials: the responder unit and its
 # script, its start, and the serial login kept off its console.
@@ -1461,6 +1463,7 @@ def stub_journal(d):
 class ResponderTest(unittest.TestCase):
     """The image's responder (HOST-1e2, HOST-1h part 2) answers until systemd stops it, and its unit is
     ordered so that stop comes before agentos-mor.service's MOR clear."""
+    # Each run's HOSTCHECK_SECCOMP_ROOT is its stub directory, so its seccomp check's end mark stays there.
 
     def setUp(self):
         self.unit = (IMAGE_DIR / RESPONDER).read_text()
@@ -1500,14 +1503,14 @@ class ResponderTest(unittest.TestCase):
             path = pathlib.Path(d, "responder.sh")
             path.write_text(script or (IMAGE_DIR / "responder.sh").read_text())
             p = subprocess.run(["/bin/sh", str(path)], input=cmds, capture_output=True, text=True, timeout=30,
-                               env={"PATH": f"{d}:/usr/bin:/bin"})
+                               env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": d})
             calls = pathlib.Path(d, "calls")
-            out = [ln for ln in p.stdout.splitlines() if not ln.startswith("HOSTCHECK-DIAG ")]
+            out = [ln for ln in p.stdout.splitlines() if not ln.startswith(("HOSTCHECK-DIAG ", "HOSTCHECK-SECCOMP "))]
             calls = calls.read_text().splitlines() if calls.exists() else []
             # Every answer reaches the journal too, and nothing else does (HOST-1h part 2).
             self.assertEqual(pathlib.Path(d, "journal").read_text().splitlines(),
                              [x for x in out if x.startswith("HOSTCHECK-ALIVE ")])
-            return out, [c for c in calls if not c.startswith("show ")]  # the diagnosis's reads
+            return out, [c for c in calls if not c.startswith(SECCOMP_READS)]  # the diagnosis's and seccomp's reads
 
     def test_the_responder_answers_and_keeps_answering_after_an_exit(self):
         for exit_ in ("poweroff", "reboot"):
@@ -1530,13 +1533,14 @@ class ResponderTest(unittest.TestCase):
         def run(script):
             with tempfile.TemporaryDirectory() as d:
                 stub = pathlib.Path(d, "systemctl")
-                stub.write_text(f'#!/bin/sh\n[ "$1" = show ] && exit 0\nkill -TERM 0\necho "$*" >> {d}/calls\n')
+                stub.write_text(f'#!/bin/sh\ncase $1 in show | is-system-running | list-units) exit 0 ;; esac\n'
+                                f'kill -TERM 0\necho "$*" >> {d}/calls\n')
                 stub.chmod(0o755)
                 stub_journal(d)
                 path = pathlib.Path(d, "responder.sh")
                 path.write_text(script)
                 p = subprocess.run(["/bin/sh", str(path)], input="reboot\nalive B\n", capture_output=True, text=True,
-                                   timeout=30, env={"PATH": f"{d}:/usr/bin:/bin"}, start_new_session=True)
+                                   timeout=30, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": d}, start_new_session=True)
                 calls = pathlib.Path(d, "calls")
                 return p, calls.read_text().splitlines() if calls.exists() else []
 
@@ -1561,11 +1565,13 @@ class ResponderTest(unittest.TestCase):
                 pathlib.Path(d, tool).chmod(0o755)
             stub_journal(d)
             p = subprocess.Popen(["/bin/sh", str(IMAGE_DIR / "responder.sh")], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, text=True, env={"PATH": f"{d}:/usr/bin:/bin"})
+                                 stdout=subprocess.PIPE, text=True, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": d})
             try:
-                lines = [p.stdout.readline()]  # the start's diagnosis, then READY
+                lines = [p.stdout.readline()]  # the start's diagnosis and seccomp's line, then READY
                 while lines[-1] not in ("HOSTCHECK-READY\n", ""):
                     lines.append(p.stdout.readline())
+                # The stub's is-system-running answers its own command line, no state, so nothing is checked.
+                self.assertEqual(lines.pop(-2), "HOSTCHECK-SECCOMP skipped: system systemctl is-system-running --wait\n")
                 self.assertEqual(lines[-1], "HOSTCHECK-READY\n", lines)
                 p.stdin.write("alive A\n")
                 p.stdin.flush()
@@ -1593,9 +1599,153 @@ class ResponderTest(unittest.TestCase):
             pathlib.Path(d, "systemctl").chmod(0o755)
             stub_journal(d)
             p = subprocess.run(["/bin/sh", str(IMAGE_DIR / "responder.sh")], input="poweroff\n", capture_output=True,
-                               text=True, timeout=30, env={"PATH": f"{d}:/usr/bin:/bin"})
+                               text=True, timeout=30, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": d})
         self.assertEqual(hostcheck.guest_errors(p.stdout.encode()), ["HOSTCHECK-EXIT-FAILED poweroff"])
 
+
+
+class SeccompCheckTest(unittest.TestCase):
+    """IMG-seccomp-at-boot (#6881): before HOSTCHECK-READY the responder checks that every process of
+    agentosd.service and of every other running service shows Seccomp: 2 (the image's type-wide drop-in gives
+    every service a filter, #6836); anything else prints a HOSTCHECK-SECCOMP-FAILED line, which fails the phase
+    (hostcheck.guest_errors)."""
+    # REQ: KRN-2
+
+    def check(self, units, state="running", nested=None, settles=(), after=None):
+        """The responder's HOSTCHECK-SECCOMP lines and its guest errors on a box whose systemctl reports STATE
+        and UNITS ({name: (filter, control group or "", {pid: Seccomp value, "hidden" for a process whose status
+        cannot be read, or None for one gone})}), those with a process running, in that order. The first
+        sleep the check makes loads a filter in each of SETTLES' processes (a process still in systemd-executor).
+        Each unit's InvocationID is inv-<name> and its SubState running, or, read after its processes, AFTER's
+        {name: (InvocationID, SubState)}. The filter is not read: every service is checked."""
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d, "root")
+            (root / "run").mkdir(parents=True)
+            (root / "run/hostcheck-seccomp.done").write_text("")  # a last check's mark, which this one removes first
+            show = []
+            for name, (filt, cg, procs) in units.items():
+                inv, sub = (after or {}).get(name, (f"inv-{name}", "running"))
+                show.append(f'"-p ControlGroup --value {name}") echo "{cg}" ; : >{d}/read-{name} ;;')
+                show.append(f'"-p InvocationID --value {name}") if [ -e {d}/read-{name} ]; then echo {inv}; '
+                            f'else echo inv-{name}; fi ;;')
+                show.append(f'"-p SubState --value {name}") echo {sub} ;;')
+                if cg:
+                    g = root / "sys/fs/cgroup" / cg.lstrip("/")
+                    g.mkdir(parents=True)
+                    (g / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in procs))
+                for pid, v in procs.items():
+                    if v is not None:
+                        (root / "proc" / str(pid)).mkdir(parents=True)
+                    if v not in (None, "hidden"):
+                        (root / "proc" / str(pid) / "status").write_text(f"Name:\tx\nSeccomp:\t{v}\nSeccomp_filters:\t1\n")
+            if nested:  # (a control group below a unit's, relative to the root; {pid: Seccomp value})
+                (root / nested[0]).mkdir(parents=True)
+                (root / nested[0] / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in nested[1]))
+                for pid, v in nested[1].items():
+                    (root / "proc" / str(pid)).mkdir(parents=True)
+                    (root / "proc" / str(pid) / "status").write_text(f"Seccomp:\t{v}\n")
+            running = "".join(f"{n} loaded active running x\n" for n, (_, _, procs) in units.items() if procs)
+            stub = pathlib.Path(d, "systemctl")
+            stub.write_text("#!/bin/sh\ncase $1 in\n"
+                            f"is-system-running) [ -e {root}/run/hostcheck-seccomp.done ] && echo stale; echo {state} ;;\n"
+                            f"list-units) printf '{running}' ;;\n"
+                            'show) shift; case "$*" in\n' + "\n".join(show) + "\nesac ;;\nesac\n")
+            stub.chmod(0o755)
+            sleep = pathlib.Path(d, "sleep")
+            sleep.write_text("#!/bin/sh\n" + "".join(f"echo 'Seccomp:\t2' >{root}/proc/{pid}/status\n" for pid in settles)
+                             + f"echo x >>{d}/slept\n")
+            sleep.chmod(0o755)
+            stub_journal(d)
+            p = subprocess.run(["/bin/sh", str(IMAGE_DIR / "responder.sh")], input="", capture_output=True, text=True,
+                               timeout=30, env={"PATH": f"{d}:/usr/bin:/bin", "HOSTCHECK_SECCOMP_ROOT": str(root)})
+            self.slept = len(pathlib.Path(d, "slept").read_text().split()) if pathlib.Path(d, "slept").exists() else 0
+            self.assertTrue((root / "run/hostcheck-seccomp.done").exists(), "no end mark")
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("HOSTCHECK-SECCOMP")]
+        return lines, hostcheck.guest_errors(p.stdout.encode())
+
+    def core(self, procs, filt="~bpf"):
+        return {"agentosd.service": (filt, "/agentos.slice/agentosd.service", procs)}
+
+    def test_filtered_processes_pass_and_each_checked_unit_is_named(self):
+        units = dict(self.core({101: 2, 102: 2}), **{
+            "agentos-link.service": ("@system-service ~@debug", "/system.slice/agentos-link.service", {201: 2}),
+            "dbus.service": ("~bpf", "/system.slice/dbus.service", {303: 2})})
+        self.assertEqual(self.check(units), (["HOSTCHECK-SECCOMP checked agentosd.service:2 agentos-link.service:1 "
+                                              "dbus.service:1"], []))
+        self.assertEqual(self.slept, 0)
+        # A service with no filter (systemctl shows "~") is checked like any other: every service has one.
+        units["getty@tty1.service"] = ("~", "/system.slice/system-getty.slice/getty@tty1.service", {302: 0})
+        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED getty@tty1.service pid 302 Seccomp 0"])
+        # A degraded boot (a unit failed) has finished starting too.
+        self.assertEqual(self.check(units, "degraded"), self.check(units))
+
+    def test_an_unfiltered_process_fails_the_phase(self):
+        # agentosd's filter reset by a drop-in: its loaded filter is empty, and it is checked all the same.
+        for filt in ("~bpf", ""):
+            with self.subTest(filt=filt):
+                lines, errors = self.check(self.core({101: 2, 102: 0}, filt))
+                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 0"])
+                self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked agentosd.service:2")
+        # A child of a filtered unit (its own control group below the unit's), and strict mode (1), fail too.
+        units = dict(self.core({101: 2}), **{"agentos-egress.service": (
+            "~@privileged", "/system.slice/agentos-egress.service", {400: 2})})
+        child = pathlib.Path("sys/fs/cgroup/system.slice/agentos-egress.service/child")
+        lines, errors = self.check(units, nested=(child, {401: 1, 402: 2}))
+        self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 1"])
+        self.assertEqual(lines[-1], "HOSTCHECK-SECCOMP checked agentosd.service:1 agentos-egress.service:3")
+
+    def test_a_process_still_loading_its_filter_is_read_again(self):
+        # A unit restarting as the check runs: its process is in its group before systemd-executor loads the filter.
+        units = self.core({101: 2, 102: 0})
+        self.assertEqual(self.check(units, settles=(102,)), (["HOSTCHECK-SECCOMP checked agentosd.service:2"], []))
+        self.assertEqual(self.slept, 1)
+        # One that never loads one is read 5 more times, a second apart, and fails.
+        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 0"])
+        self.assertEqual(self.slept, 5)
+
+    def test_a_unit_that_restarted_or_left_running_is_reported_not_failed(self):
+        # Its group then holds start, stop or reload commands, and a "+" one runs without the filter.
+        units = dict(self.core({101: 2}), **{"agentos-egress.service": (
+            "~bpf", "/system.slice/agentos-egress.service", {401: 0})})
+        for inv, sub in (("inv-agentos-egress.service", "start-pre"), ("inv-2", "running")):
+            with self.subTest(inv=inv, sub=sub):
+                lines, errors = self.check(units, after={"agentos-egress.service": (inv, sub)})
+                self.assertEqual(errors, [])
+                self.assertIn(f"HOSTCHECK-SECCOMP restarted: agentos-egress.service {inv}/{sub}, not "
+                              "inv-agentos-egress.service/running: 401:0", lines)
+        # Not the core: it runs no "+" command, so its bad processes fail whatever its state.
+        for inv, sub in (("inv-2", "running"), ("inv-agentosd.service", "reloading"), ("inv-2", "start-pre")):
+            with self.subTest(core=(inv, sub)):
+                lines, errors = self.check(self.core({101: 0, 102: 2}), after={"agentosd.service": (inv, sub)})
+                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0"])
+                self.assertFalse([x for x in lines if "restarted" in x], lines)
+        # Still the same run, and still running: the failure stands.
+        self.assertEqual(self.check(units)[1], ["HOSTCHECK-SECCOMP-FAILED agentos-egress.service pid 401 Seccomp 0"])
+        # Each bad process of a unit gets its own line.
+        two = dict(self.core({101: 0, 102: 1}))
+        self.assertEqual(self.check(two)[1], ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 101 Seccomp 0",
+                                              "HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp 1"])
+
+    def test_a_core_that_is_not_running_fails_the_phase(self):
+        for cg, procs in (("", {}), ("/agentos.slice/agentosd.service", {})):
+            with self.subTest(cg=cg):
+                units = {"agentos-link.service": ("~bpf", "/system.slice/agentos-link.service", {201: 2}),
+                         "agentosd.service": ("~bpf", cg, procs)}
+                lines, errors = self.check(units)
+                self.assertEqual(errors, ["HOSTCHECK-SECCOMP-FAILED agentosd.service has no process"])
+
+    def test_a_process_gone_since_its_cgroup_was_read_is_skipped_and_a_hidden_status_is_not(self):
+        lines, errors = self.check(self.core({101: 2, 102: None}))
+        self.assertEqual((lines, errors, self.slept), (["HOSTCHECK-SECCOMP checked agentosd.service:1"], [], 0))
+        self.assertEqual(self.check(self.core({101: 2, 102: "hidden"}))[1],
+                         ["HOSTCHECK-SECCOMP-FAILED agentosd.service pid 102 Seccomp unread"])
+
+    def test_a_boot_that_did_not_finish_starting_checks_nothing(self):
+        for state in ("stopping", "starting", ""):
+            with self.subTest(state=state):
+                lines, errors = self.check(self.core({101: 0}), state)
+                self.assertEqual(lines, ["HOSTCHECK-SECCOMP skipped: system %s" % (state or "unknown")])
+                self.assertEqual(errors, [])
 
 # The tools root step, line for line (blank and comment lines aside): the image's snapshot stanza
 # alone, selected by its snapshot URI, exactly one of it, and the four stack packages from it (#5055).
@@ -2170,7 +2320,7 @@ class ImageTest(unittest.TestCase):
         # The consoles' lines that explain a result, in the job's log beside the uploaded files.
         for log in sorted((self.dir / name).glob("console-*.log")):
             lines = [ln for ln in log.read_bytes().splitlines()
-                     if re.search(rb"agentos-mor|agentos-health|HOSTCHECK-(?:DIAG|[A-Z]+-FAILED)|fallback|Boot[0-9A-F]{4}", ln)]
+                     if re.search(rb"agentos-mor|agentos-health|HOSTCHECK-(?:DIAG|SECCOMP|[A-Z]+-FAILED)|fallback|Boot[0-9A-F]{4}", ln)]
             print(f"--- {log.name}", *(ln.decode(errors="replace")[:300] for ln in lines[-40:]), sep="\n", file=sys.stderr)
         report = self.dir / name / "report.json"
         self.assertTrue(report.exists(), f"no report for {name}")
@@ -2187,6 +2337,34 @@ class ImageTest(unittest.TestCase):
             self.assertEqual((x["phase"], x["guest_errors"], x["rtc_writes"]), (x["phase"], [], []))
         mor = {x["phase"]: "mor" in [d["change_id"] for d in x["disclosed"]] for x in report["phases"]}
         self.assertEqual(mor, {"boot": False, "restart": False, "unclean": True})
+        # IMG-seccomp-at-boot (#6881): every boot checked the core's processes, and found each under seccomp.
+        for phase, boots in (("boot", 1), ("restart", 2), ("unclean", 1)):
+            checked = re.findall(rb"HOSTCHECK-SECCOMP checked([^\r\n]*)",
+                                 (self.dir / "untouched" / f"console-{phase}.log").read_bytes())
+            self.assertEqual(len(checked), boots, (phase, checked))
+            for line in checked:
+                self.assertRegex(line, rb"^ agentosd\.service:[1-9]", (phase, line))
+            self.assertNotIn(b"HOSTCHECK-SECCOMP restarted: agentosd.service",
+                             (self.dir / "untouched" / f"console-{phase}.log").read_bytes(), phase)
+
+    def test_a_core_without_its_filter_fails_the_boot(self):
+        # IMG-seccomp-at-boot (#6881): a drop-in resets agentosd.service's SystemCallFilter=, as a filter that
+        # never loaded would leave it. It is named to sort after every drop-in the image has (the type-wide
+        # 99-agentos-bpf.conf among them), so it is applied last. The boot fails on each of the core's
+        # processes, and on nothing else.
+        d = self.dir / "seccomp-in"
+        d.mkdir(exist_ok=True)
+        (d / "nofilter.conf").write_text("[Service]\nSystemCallFilter=\n")
+        rc = hostcheck.main(self.argv("seccomp", "boot") + [
+            "--credential", f"systemd.unit-dropin.agentosd.service~zz-nofilter={d / 'nofilter.conf'}"])
+        report = self.report("seccomp")
+        self.assertNotEqual(rc, 0)
+        [phase] = report["phases"]
+        errors = phase["guest_errors"]
+        self.assertTrue(errors, phase)
+        for e in errors:
+            self.assertRegex(e, r"^HOSTCHECK-SECCOMP-FAILED agentosd\.service pid \d+ Seccomp 0$", errors)
+        self.assertEqual(phase["flagged"], [], phase["flagged"])
 
     def test_the_image_in_shutdown_does_not_answer(self):
         # HOST-1h part 2 (#5267): the host sends alive every 50 ms from before a poweroff until QEMU
@@ -2304,9 +2482,19 @@ class ImageTest(unittest.TestCase):
         # isolates and after the kexec steps it prints kernel.kexec_load_disabled (1: no process may load a kernel),
         # its value after root writes 0 to it (still 1: the sysctl takes only 1), and /sys/kernel/kexec_loaded (0: nothing is
         # loaded, so logind's reboot never turns into a kexec); #6826: kernel.unprivileged_bpf_disabled the same way.
+        # IMG-usermode-helper-pins (#6897): the same two times it prints each usermode helper's target: the built-in
+        # sysctls, whether kernel.hotplug or /sys/kernel/uevent_helper exists (neither: CONFIG_UEVENT_HELPER is
+        # off), /sbin's link, for each module the image blocks for its helper whether it is loaded after a
+        # modprobe of it, modprobe's dry run of one (its install line: the control that modprobe ran), and whether
+        # the command line carries cgroup_no_v1=all,named and a named cgroup v1 mount is refused.
         d = self.dir / "isolate-in"
         d.mkdir(exist_ok=True)
+        # IMG-seccomp-at-boot (#6881): the probe waits for the responder's seccomp check, which a stop would fail,
+        # before it reboots or isolates, and after each "systemctl default", which starts the responder again.
         (d / "isolate.sh").write_text(
+            "settle() { i=0; until [ -e /run/hostcheck-seccomp.done ] || [ $i -ge 300 ]; do sleep 1; i=$((i + 1)); done\n"
+            "\trm -f /run/hostcheck-seccomp.done; }\n"
+            "settle\n"
             "if [ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then\n"
             "\techo HOSTCHECK-ISOLATE counted; exec systemctl --no-block reboot\nfi\n"
             "MOR=/sys/firmware/efi/efivars/MemoryOverwriteRequestControl-e20939be-32d4-41be-a150-897f85d49829\n"
@@ -2322,12 +2510,21 @@ class ImageTest(unittest.TestCase):
             " loaded $(cat /sys/kernel/kexec_loaded 2>&1)"
             " bpf $(cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)"
             " bpfreset $( (echo 0 >/proc/sys/kernel/unprivileged_bpf_disabled) 2>/dev/null;"
-            " cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)\"; }\n"
+            " cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)\"\n"
+            "\techo \"HOSTCHECK-UMH $1 modprobe $(cat /proc/sys/kernel/modprobe 2>&1)"
+            " poweroff $(cat /proc/sys/kernel/poweroff_cmd 2>&1) core $(cat /proc/sys/kernel/core_pattern 2>&1)"
+            " hotplug $(ls -d /proc/sys/kernel/hotplug /sys/kernel/uevent_helper 2>/dev/null | wc -l)"
+            " sbin $(readlink /sbin) mods $(for m in drbd nfsd ocfs2_stackglue uvesafb binfmt_misc; do"
+            " /usr/sbin/modprobe -q $m 2>/dev/null; [ -e /sys/module/$m ] && printf L || printf -; done)"
+            " dry $(/usr/sbin/modprobe -n -v binfmt_misc 2>&1 | grep -c '^install /bin/false')"
+            " cgv1 $(grep -c 'cgroup_no_v1=all,named' /proc/cmdline) $(mkdir -p /run/agentos-cgv1 &&"
+            " mount -t cgroup -o none,name=agentos cgroup /run/agentos-cgv1 2>/dev/null &&"
+            " { umount /run/agentos-cgv1; echo mounted; } || echo refused)\"; }\n"
             "say before\n"
             "kx before\n"
             "for t in emergency rescue; do\n"
             "\ttimeout 300 systemctl isolate \"$t.target\"; r=$?; say \"$t rc=$r\"\n"
-            "\ttimeout 300 systemctl default; r=$?; say \"default rc=$r\"\n"
+            "\ttimeout 300 systemctl default; r=$?; say \"default rc=$r\"; settle\n"
             "done\n"
             "timeout 300 systemctl soft-reboot; r=$?; say \"soft-reboot rc=$r\"\n"
             "timeout 300 systemctl isolate soft-reboot.target; r=$?; say \"soft-isolate rc=$r\"\n"
@@ -2371,6 +2568,11 @@ class ImageTest(unittest.TestCase):
         # IMG-core-bpf-refuse (#6826): unprivileged bpf() is refused throughout, and root could not allow it again.
         self.assertEqual(kx, [b"before disabled 1 reset 1 loaded 0 bpf 1 bpfreset 1",
                               b"after disabled 1 reset 1 loaded 0 bpf 1 bpfreset 1"])
+        # IMG-usermode-helper-pins (#6897): each helper target held from before the isolates to after the kexec
+        # steps, and no blocked module loaded.
+        umh = re.findall(rb"HOSTCHECK-UMH ([^\r\n]*?) *\r?\n", console)
+        self.assertEqual(umh, [b"%s modprobe /usr/sbin/modprobe poweroff /usr/sbin/poweroff core |/usr/bin/false"
+                               b" hotplug 0 sbin usr/sbin mods ----- dry 1 cgv1 1 refused" % w for w in (b"before", b"after")])
         # MOR is set before the isolates and stays set through every step: the clear's unit is never stopped.
         self.assertNotEqual(steps[0][1], b"0", steps)
         self.assertEqual({x[1] for x in steps}, {steps[0][1]}, steps)

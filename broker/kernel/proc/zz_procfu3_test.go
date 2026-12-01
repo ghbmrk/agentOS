@@ -24,6 +24,10 @@ func TestFileKeysGetRefusesAPlaintextNotAKeyLong(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// No plaintext of a refused file is ever made (KRN-proc-fu4, #6866):
+	// the length is refused before the file is opened.
+	seen := &openSeen{AEAD: f.aead}
+	f.aead = seen
 	var k kernel.SubjectKey
 	for _, n := range []int{0, len(k) - 1, len(k) + 1, 2 * len(k)} {
 		pt := make([]byte, n)
@@ -37,6 +41,9 @@ func TestFileKeysGetRefusesAPlaintextNotAKeyLong(t *testing.T) {
 		if got, ok, err := f.Get(subA); !errors.Is(err, ErrKeyFile) || ok || got != (kernel.SubjectKey{}) {
 			t.Fatalf("get of a sealed %d-byte plaintext: %x %v %v; want ErrKeyFile", n, got, ok, err)
 		}
+		if len(seen.pts) != 0 {
+			t.Fatalf("a sealed %d-byte plaintext was opened: %x", n, seen.pts)
+		}
 	}
 	// The same file at a key's length opens: the refusal above is the
 	// length, not the seal.
@@ -47,6 +54,10 @@ func TestFileKeysGetRefusesAPlaintextNotAKeyLong(t *testing.T) {
 	}
 	if got, ok, err := f.Get(subA); err != nil || !ok || got != (kernel.SubjectKey{9}) {
 		t.Fatalf("get of a sealed key: %x %v %v", got, ok, err)
+	}
+	// Get clears the one plaintext it opened once the key is copied out.
+	if len(seen.pts) != 1 || kernel.SubjectKey(seen.pts[0]) != (kernel.SubjectKey{}) {
+		t.Fatalf("Get left its plaintext: %x", seen.pts)
 	}
 }
 

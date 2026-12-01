@@ -99,8 +99,16 @@ WIFI_COMMAND_DIRS = ("usr/sbin", "usr/bin")
 WIFI_AGENTOS = ("usr/lib/agentos/agentos-ap", "usr/lib/agentos/agentos-netjoin")
 WIFI_UNITS = ("agentos-ap.service", "agentos-netjoin.service", "hostapd.service", "NetworkManager.service",
               "wpa_supplicant.service", "wpa_supplicant@.service")
-# The same chip's Bluetooth half, which nothing uses: these modules must never load (#1415).
-BLOCKED_MODULES = ("btusb", "btmtk")
+# Modules that must never load, with why: the same chip's Bluetooth half, which nothing uses (#1415), and
+# IMG-usermode-helper-pins (#6897): Linux 6.12's modules whose usermode helper root can point anywhere
+# through a module parameter or sysctl (drbd usermode_helper, nfsd cltrack_prog, ocfs2_stackglue
+# hb_ctl_path, uvesafb v86d), and binfmt_misc, whose registered interpreters the kernel
+# runs for every exec they match (image/ASSUMPTIONS.md IMG-usermode-helper-pins-1 lists the whole class).
+BT_WHY = "the image ships no Bluetooth"
+HELPER_WHY = "its kernel usermode helper's path is a root-writable parameter (#6897)"
+BLOCKED_MODULES = {"btusb": BT_WHY, "btmtk": BT_WHY, "drbd": HELPER_WHY, "nfsd": HELPER_WHY,
+                   "ocfs2_stackglue": HELPER_WHY, "uvesafb": HELPER_WHY,
+                   "binfmt_misc": "a registered interpreter would run for every exec it matches (#6897)"}
 # kmod 34's modprobe.d directories (default_config_paths in libkmod/libkmod.c), highest precedence
 # first, without /run (a tmpfs on the box).
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/local/lib/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d")
@@ -586,7 +594,7 @@ def _violations(root):
             + noexec_violations(root)
             + keeper_violations(root) + isolate_violations(root) + ram_kept_violations(root)
             + kexec_loader_violations(root) + kexec_sysctl_violations(root) + bpf_violations(root)
-            + clerk_key_violations(root)
+            + umh_violations(root) + clerk_key_violations(root)
             + assembly_violations(root) + driver_violations(root) + e2e_violations(root) + package_file_violations(root))
 
 
@@ -1510,6 +1518,8 @@ def journal_flush_violations(root):
     if not wanted:
         out.append("%s: not in sysinit.target.wants; %s" % (JOURNAL_FLUSH, why))
     for f in unit_dropins(root, JOURNAL_FLUSH):  # its name's, each "-" prefix's and service.d (Security on #6128)
+        if bpf_only(f):
+            continue  # #6836: bpf() denied, which journalctl --flush never calls; the unit is otherwise unchanged
         out.append("%s: a drop-in for %s; the tree check does not model a change to it (remove it)" % (f.rel, JOURNAL_FLUSH))
     return out + alias_violations(root, dirs, (JOURNAL_FLUSH,))
 
@@ -3233,48 +3243,337 @@ def kexec_sysctl_violations(root):
 # IMG-core-bpf-refuse (#6826): no process loads an eBPF program the image did not mean to. BPF_SYSCTL sets
 # kernel.unprivileged_bpf_disabled=1 at sysinit: Linux 6.12's bpf() (kernel/bpf/syscall.c) then refuses every
 # caller without CAP_BPF or CAP_SYS_ADMIN, and bpf_unpriv_handler takes no other value once it is 1, so root
-# cannot set it back until the next boot. The core keeps CAP_SYS_ADMIN (its machines' overlay mounts and runsc
-# as root need it), so BPF_UNIT's seccomp filter refuses it bpf() itself, and every child it starts inherits
-# the filter. The filter is read as systemd 257's config_parse_syscall_filter builds it across the unit and its
-# drop-ins: an empty assignment resets it, and its first assignment after that sets the mode. The check holds a
-# deny list naming bpf, and refuses any allow-list word after the reset, which could take bpf out of it.
+# cannot set it back until the next boot.
+# IMG-bpf-deny-by-class (#6836): those that keep CAP_SYS_ADMIN or CAP_BPF (the core, journald, logind, udevd,
+# networkd, every root oneshot) are refused bpf() by seccomp, for every service at once: BPF_DROPIN, a
+# type-wide drop-in systemd 257 applies to every service, transient and generated ones included, after the
+# unit's own file. Every service the tree holds (each file, template, alias or drop-in directory name of a
+# unit directory, and a stand-in for each "-" prefix and type-wide directory), with every drop-in systemd
+# applies to it, must take BPF_DROPIN's line as its last SystemCallFilter= assignment, which proves it only
+# narrows the unit's own filter (bpf_last_why), and may run no command outside it: a "+" command and, with
+# PermissionsStartOnly=, every command but ExecStart= skip the unit's sandbox, seccomp included (exec-invoke.c
+# needs_sandboxing). A socket's commands run in the socket's own context, so a socket with any Exec line must
+# deny bpf() in [Socket] itself, as config_parse_syscall_filter and seccomp_parse_syscall_filter build the
+# filter (bpf_filter_why), and run no "+" command. A unit or command named in BPF_ALLOWED, with its reason,
+# is not held.
 BPF_SYSCTL = "usr/lib/sysctl.d/99-agentos-bpf.conf"
-BPF_UNIT = "agentosd.service"
+BPF_DROPIN = "usr/lib/systemd/system/service.d/99-agentos-bpf.conf"
+BPF_LINES = (("Service", "SystemCallFilter", "~bpf:EPERM"),)
+# systemd 257.13's syscall groups (src/shared/seccomp-util.c syscall_filter_sets), and the two that hold bpf:
+# @privileged names it, and @known is every syscall the kernel declares.
+SYSCALL_GROUPS = frozenset((
+    "@aio", "@basic-io", "@chown", "@clock", "@cpu-emulation", "@debug", "@default", "@file-system", "@io-event",
+    "@ipc", "@keyring", "@known", "@memlock", "@module", "@mount", "@network-io", "@obsolete", "@pkey",
+    "@privileged", "@process", "@raw-io", "@reboot", "@resources", "@sandbox", "@setuid", "@signal", "@swap",
+    "@sync", "@system-service", "@timer"))
+BPF_NAMES = ("bpf", "@privileged", "@known")
+# The errno or action an inverted bpf word may carry: each one seccomp_parse_errno_or_action takes.
+BPF_ERRNOS = ("EPERM", "EACCES", "ENOSYS", "kill")
+# A SystemCallFilter= value this check reads: systemd splits words at " \t\n\r" with extract_first_word(0),
+# which takes a backslash as an escape, so any other byte is refused.
+BPF_VALUE = re.compile(r"~?[A-Za-z0-9_@:\- \t]*\Z")
+EXEC_PRIVILEGED = re.compile(r"[-@:!|]*\+")
+# "<unit>" (it may call bpf()) or "<unit> <Key>=<value>" (that command runs outside the unit's filter): why.
+BPF_ALLOWED = {
+    "agentos-egress.service ExecStartPre=+/usr/lib/agentos/drive-id check": (
+        "drive-id, a fixed root shell script, reads the disks' partition tables and the boot loader's ESP GUID "
+        "before the vault process starts; none of the programs it runs calls bpf()"),
+    "agentos-egress.service ExecStartPre=+/usr/lib/agentos/egress-setup": (
+        "egress-setup, a fixed root shell script, runs before the vault process starts; the one step that reads "
+        "input (agentos-egress init on the page's claim) runs as agentos-egress with no capabilities, which "
+        "kernel.unprivileged_bpf_disabled=1 refuses bpf()"),
+    "agentos-link.service ExecStartPre=+/usr/sbin/nft 'flush set inet agentos_inbound link; add element inet "
+    "agentos_inbound link { \"agentos-link\" }'": (
+        "nft with this fixed rule, as root before the link process starts (its bound lacks CAP_NET_ADMIN); nft "
+        "never calls bpf()"),
+    "agentos-link.service ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound link": (
+        "nft with this fixed rule, as root after the link process stops; nft never calls bpf()"),
+    "agentos-keeper-link-capture.service ExecStartPre=+/usr/sbin/nft 'flush set inet agentos_inbound link; add "
+    "element inet agentos_inbound link { \"agentos-link\" }'": (
+        "nft with this fixed rule, as root before the capture process starts (its bound lacks CAP_NET_ADMIN); nft "
+        "never calls bpf()"),
+    "agentos-keeper-link-capture.service ExecStopPost=+/usr/bin/sh -c '[ -e /var/lib/agentos-store/store ] || "
+    "exec /usr/sbin/nft flush set inet agentos_inbound link'": (
+        "a fixed root shell line after the capture process stops, which sees the store the unit hides: a file "
+        "test, then nft with a fixed rule; neither calls bpf()"),
+    "agentos-localui.service ExecStartPre=+/usr/lib/agentos/agentos-port1 -port1-file /run/agentos-localui/port1": (
+        "agentos-port1, the page's root step (#5678), picks port 1 from the links and runs nft with fixed rules "
+        "before the page starts; it imports nothing that calls bpf() (broker/netguard/port1 and the standard "
+        "library) and nft never calls it"),
+    "agentos-localui.service ExecStopPost=+/usr/sbin/nft flush set inet agentos_inbound page": (
+        "nft with this fixed rule, as root after the page stops; nft never calls bpf()"),
+}
 
 
-def bpf_filter_why(files):
-    """Why FILES' SystemCallFilter= does not deny bpf(), or None (BPF_UNIT's rule above)."""
-    if not files:
-        return "missing"
+def bpf_only(f):
+    """Whether drop-in F holds BPF_LINES and nothing else (#6836): it changes a unit only by denying bpf()."""
     try:
-        values = ini_assignments(files, "Service", "SystemCallFilter")
+        return tuple(config_lines(f.content())) == BPF_LINES
+    except (OSError, Unparsable):
+        return False
+
+
+def bpf_filter_why(files, section="Service"):
+    """Why FILES' SECTION SystemCallFilter= lets bpf() through, or None, as systemd 257.13 builds the filter
+    (config_parse_syscall_filter, seccomp_parse_syscall_filter): an empty value resets it; the first value
+    after that makes it a deny list ("~") or an allow list (with @default, which lacks bpf); then each word
+    naming bpf (BPF_NAMES) is added to the list or, with the other sign, taken off it, but an inverted word
+    with an errno is added to an allow list too, to fail with that errno. A word with an errno and no "~" is
+    skipped. bpf() is denied when a deny list holds it or an allow list lacks it or holds it with an errno."""
+    try:
+        values = ini_assignments(files, section, "SystemCallFilter")
     except ValueError as e:
         return str(e)
-    allow, denied = None, set()
-    for v in (x.strip() for x in values):
+    mode, held, errno_held = None, False, False
+    for raw in values:
+        v = raw.strip()
         if not v:
-            allow, denied = None, set()
-        elif v.startswith("~"):
-            denied |= {w.split(":", 1)[0] for w in v[1:].split()}
-        else:
-            allow = allow or v
-    if allow is not None:
-        return "allow-list SystemCallFilter=%s" % allow
-    return None if "bpf" in denied else "no SystemCallFilter=~... bpf"
+            mode, held, errno_held = None, False, False
+            continue
+        if not BPF_VALUE.match(v):
+            return "SystemCallFilter=%s holds a byte this check does not read" % v
+        invert = v.startswith("~")
+        if mode is None:
+            mode = "deny" if invert else "allow"
+        for w in re.split(r"[ \t]+", v[1:] if invert else v):
+            name, colon, err = w.partition(":")
+            if name.startswith("@") and name not in SYSCALL_GROUPS:
+                return "SystemCallFilter=%s names %s, not one of systemd 257's groups" % (v, name)
+            if name not in BPF_NAMES or (colon and not invert):
+                continue
+            if colon and err not in BPF_ERRNOS:
+                return "SystemCallFilter=%s gives %s an errno this check does not read" % (v, name)
+            # As seccomp_parse_syscall_filter: an inverted word with an errno is put on an allow list too (on an
+            # allow list, held with an errno and not held both deny; the C code's two cases are kept apart).
+            if invert == (mode == "deny") or colon:
+                held, errno_held = True, bool(colon)
+            else:
+                held, errno_held = False, False
+    if mode is None:
+        return "no SystemCallFilter="
+    if mode == "deny" and held or mode == "allow" and (not held or errno_held):
+        return None
+    return "SystemCallFilter= lets bpf() through"
+
+
+def bpf_last_why(files):
+    """Why FILES' [Service] filter is not the unit's own with bpf() denied, or None: the unit's last
+    SystemCallFilter= assignment must be BPF_DROPIN's one line (#6836 L3 1). systemd parses assignments in
+    order and the first after a reset sets the mode, so the drop-in only narrows when nothing follows it:
+    after the unit's allow list it puts bpf on it with EPERM, after a deny list it adds bpf, and with no
+    filter it makes one denying bpf alone. Read before a later allow list, it would turn that into a deny
+    list and lose it."""
+    last = None
+    for f in files:
+        for s, k, _ in config_lines(f.content()):
+            if (s, k) == ("Service", "SystemCallFilter"):
+                last = f
+    if last is None:
+        return "no SystemCallFilter=; %s must reach it" % BPF_DROPIN
+    if last.name != BPF_DROPIN.rsplit("/", 1)[1] or not bpf_only(last):
+        return ("%s assigns SystemCallFilter= after the image's bpf drop-in, or hides it; its SystemCallFilter=~bpf:EPERM "
+                "must be the unit's last assignment, so it only narrows the unit's own filter (move the line into "
+                "a drop-in that sorts before %s, or into the unit's file)" % (last.rel, BPF_DROPIN.rsplit("/", 1)[1]))
+    return None
+
+
+def bpf_unprivileged_why(files, section="Service"):
+    """Every command line of FILES' SECTION that runs outside the unit's filter, as "Key=value": a "+" command
+    (a socket's too: socket.c runs them with EXEC_APPLY_SANDBOXING, which "+" clears), or, in a service, any
+    command but ExecStart= under PermissionsStartOnly=."""
+    on = False
+    for v in ini_assignments(files, section, "PermissionsStartOnly") if section == "Service" else ():
+        on = v.strip().lower() not in FALSE_WORDS
+    out = []
+    for f in files:
+        for s, k, v in config_lines(f.content()):
+            if s != section or not k.startswith("Exec") or k in ("ExecPaths", "ExecSearchPath") or not v:
+                continue
+            words = v.split()
+            starts = [words[0]] + [words[i + 1] for i, w in enumerate(words[:-1]) if w == ";"]
+            if any(EXEC_PRIVILEGED.match(w) for w in starts) or on and k != "ExecStart":
+                out.append("%s=%s" % (k, v))
+    return out
+
+
+# The name a unit no file holds is read under, for each "-" prefix and type-wide drop-in directory (#6836
+# Security 2): any transient or generated unit it reaches, such as systemd-run's run-u1.service, sees it so.
+BPF_STANDIN = "bpf0"
+
+
+def bpf_unit_names(root, dirs):
+    """Every service and socket name the unit directories DIRS hold, as a file, link or drop-in directory; for
+    a type-wide or "-" prefix directory, which names no unit, a name it reaches (BPF_STANDIN after the prefix),
+    so every drop-in directory of either type is read."""
+    names = set()
+    for d in dirs:
+        try:
+            listed = tree_listdir(str(root), d)
+        except OSError:
+            continue
+        for n in listed:
+            n = n[:-2] if n.endswith(".d") else n
+            stem, _, typ = n.rpartition(".")
+            if n in ("service", "socket"):
+                names.add(BPF_STANDIN + "." + n)
+            elif typ in ("service", "socket") and stem:
+                names.add(stem + BPF_STANDIN + "." + typ if stem.split("@", 1)[0].endswith("-") else n)
+    return sorted(names)
+
+
+def bpf_dropin_names(name):
+    """The names whose .d directories hold drop-ins for NAME (dropin.c unit_file_find_dirs): NAME, its
+    template's for an instance, and each "-" prefix of the part before "@"."""
+    stem, typ = name.rsplit(".", 1)
+    names = [name]
+    if "@" in stem and not stem.endswith("@"):
+        names.append(stem.split("@", 1)[0] + "@." + typ)
+    prefix = stem.split("@", 1)[0]
+    while True:
+        chopped = False
+        while True:
+            dash = prefix.rfind("-")
+            if dash <= 0:
+                return names
+            if dash + 1 < len(prefix) or chopped:
+                prefix = prefix[:dash + 1]
+                break
+            prefix, chopped = prefix[:dash], True
+        names.append(prefix + "." + typ)
+
+
+def bpf_dropins(root, name, aliases=()):
+    """Every drop-in systemd 257.13 applies to unit NAME, also named ALIASES: each name's directories
+    (bpf_dropin_names) and the type-wide one, in one list sorted by file name (unit_file_find_dropin_paths
+    reads every name of the unit)."""
+    typ = name.rsplit(".", 1)[1]
+    names = list(dict.fromkeys(n for a in (name,) + tuple(aliases) for n in bpf_dropin_names(a)))
+    return conf_files(root, ["%s/%s.d" % (d, n) for d in UNIT_PATHS for n in names]
+                      + ["%s/%s.d" % (d, typ) for d in UNIT_PATHS])
+
+
+def bpf_aliases(root, dirs):
+    """{alias: unit name} for each unit-directory link to another unit file of the same type inside the unit
+    search path: systemd loads the target under both names, so the alias is read with its unit, never alone (a
+    mask is not one). A chain follows only such links, so one that ends at a link out of the path ends at that
+    link's name, which is read (and refused) as its own unit."""
+    out = {}
+    for d in dirs:
+        try:
+            listed = tree_listdir(str(root), d)
+        except OSError:
+            continue
+        for n in listed:
+            rel = d + "/" + n
+            try:
+                st = tree_lstat(str(root), rel)
+                target = tree_readlink(str(root), rel) if st is not None and stat.S_ISLNK(st.st_mode) else None
+            except OSError:
+                continue
+            if target is None or target == MASK:
+                continue
+            # unit_file_resolve_symlink (src/shared/unit-file.c): only a target inside the search path makes an
+            # alias; a link out of it is a linked unit file, loaded under the link's own name and read so here
+            # (the tree check then refuses the link as unreadable).
+            path = os.path.normpath(target.lstrip("/") if target.startswith("/") else os.path.join(d, target))
+            if not any(path.startswith(u + "/") for u in UNIT_PATHS):
+                continue
+            t = path.rsplit("/", 1)[-1]
+            if t != n and t.rsplit(".", 1)[-1] == n.rsplit(".", 1)[-1] and n.endswith((".service", ".socket")):
+                out.setdefault(n, t)
+    chain = dict(out)
+    for n in list(out):  # an alias of an alias names the unit at the end of the chain
+        seen = {n}
+        while out[n] in chain and out[n] not in seen:
+            seen.add(out[n])
+            out[n] = chain[out[n]]
+
+    def read(t):  # a regular file of that name in a unit directory: a unit the check reads
+        for d in dirs:
+            try:
+                st = tree_lstat(str(root), d + "/" + t)
+            except OSError:
+                continue
+            if st is not None:
+                return stat.S_ISREG(st.st_mode)
+        return False
+    # A chain that ends at a missing name or at a link out of the path names no unit read here, so its links are
+    # read under their own names (Security on #6896).
+    return {n: t for n, t in out.items() if read(t)}
 
 
 def bpf_violations(root):
-    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file, and
-    BPF_UNIT, with every drop-in systemd applies to it, denies bpf() (SystemCallFilter=~... bpf)."""
+    """IMG-core-bpf-refuse (#6826): kernel.unprivileged_bpf_disabled ends up 1 after every sysctl.d file.
+    IMG-bpf-deny-by-class (#6836): every service the tree holds, with every drop-in systemd applies to it,
+    denies bpf() and runs no command outside its filter, and every socket with a command denies it too, but
+    for what BPF_ALLOWED names."""
     out = []
     v = sysctl(str(root), "kernel.unprivileged_bpf_disabled")
     if v != "1":
         out.append("%s: kernel.unprivileged_bpf_disabled is %s; must be 1, so no unprivileged process loads an "
                    "eBPF program and root cannot allow one again (#6826)" % (BPF_SYSCTL.rsplit("/", 1)[-1], v))
-    why = bpf_filter_why(unit_with_dropins(str(root), unit_dirs(str(root))[0], BPF_UNIT))
-    if why:
-        out.append("%s: %s; the core keeps CAP_SYS_ADMIN, so its filter must deny bpf() to it and every child "
-                   "(#6826)" % (BPF_UNIT, why))
+    dirs = unit_dirs(str(root))[0]
+    aliases = bpf_aliases(root, dirs)
+    for name in bpf_unit_names(root, dirs):
+        if name in aliases:
+            continue  # read with the unit it names
+        stem, typ = name.rsplit(".", 1)
+        own = name if "@" not in stem or stem.endswith("@") else stem.split("@", 1)[0] + "@." + typ
+        unit = next((Conf(str(root), d + "/" + n) for n in (name, own) for d in dirs
+                     if tree_lstat(str(root), d + "/" + n)), None)
+        if unit is not None and unit.is_link() and tree_readlink(str(root), unit.rel) == MASK:
+            continue
+        files = ([] if unit is None else [unit]) + bpf_dropins(root, name, [a for a, t in aliases.items() if t == name])
+        try:
+            section = "Socket" if typ == "socket" else "Service"
+            for line in bpf_unprivileged_why(files, section):
+                if "%s %s" % (name, line) not in BPF_ALLOWED:
+                    out.append("%s: %s runs outside the unit's seccomp filter, so it may call bpf(); drop the \"+\" "
+                               "or PermissionsStartOnly=, or list it in BPF_ALLOWED with why (#6836)" % (name, line))
+            if typ == "socket":
+                if not any(k.startswith("Exec") for f in files for s, k, _ in config_lines(f.content())
+                           if s == "Socket"):
+                    continue
+                why = bpf_filter_why(files, "Socket")
+                why = why and why + "; a socket's commands run under its own filter, so it denies bpf() in [Socket]"
+            else:
+                why = bpf_last_why(files)
+        except (OSError, Unparsable, ValueError) as e:
+            why = "unreadable (%s)" % (e.strerror if isinstance(e, OSError) else e)
+        if why and name not in BPF_ALLOWED:
+            out.append("%s: %s; or list the unit in BPF_ALLOWED with why (#6836)" % (name, why))
+    return out
+
+
+# IMG-usermode-helper-pins (#6897): the kernel runs a usermode helper as root with every capability, in the
+# init namespaces, outside any unit's confinement. Linux 6.12 (Debian 6.12.107's config) names its targets
+# three ways: built-in sysctls (UMH_SYSCTLS here, and kernel.core_pattern, which dump_violations pins to
+# CORE_PATTERN), fixed /sbin paths (reboot, request-key, bridge-stp, nfsd-recall-failed, TOMOYO's tomoyo-init), and parameters of
+# the modules BLOCKED_MODULES keeps from loading. Each sysctl must end, after every sysctl.d file, naming its
+# program on the verified /usr, and the tree's /sbin must be the merged-/usr link, so every fixed path
+# resolves into /usr too. CONFIG_UEVENT_HELPER (kernel.hotplug) is off in that kernel; the boot check reads
+# that it is absent. A cgroup v1 release_agent is refused by the command line (finish_image.py CGROUP_NO_V1).
+UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
+UMH_SYSCTLS = (("kernel.modprobe", "/usr/sbin/modprobe"), ("kernel.poweroff_cmd", "/usr/sbin/poweroff"))
+UMH_SBIN = ("usr/sbin", "/usr/sbin")
+
+
+def umh_violations(root):
+    """IMG-usermode-helper-pins (#6897): each UMH_SYSCTLS key ends up its value after every sysctl.d file,
+    and /sbin is a link to usr/sbin."""
+    out = []
+    for key, want in UMH_SYSCTLS:
+        v = sysctl(str(root), key)
+        if v != want:
+            out.append("%s: %s is %s; must be %s, so the kernel runs only the program on the verified /usr "
+                       "(#6897)" % (UMH_SYSCTL.rsplit("/", 1)[-1], key, v, want))
+    try:
+        to = tree_readlink(str(root), "sbin")
+    except OSError:
+        to = None
+    if to not in UMH_SBIN:
+        out.append("/sbin: not a link to usr/sbin (%s); the kernel's fixed helper paths (/sbin/reboot, "
+                   "/sbin/request-key, /sbin/tomoyo-init) must resolve into the verified /usr (#6897)" % (to or "not a link"))
     return out
 
 
@@ -4017,6 +4316,31 @@ def kmod_underscores(name):
     return bytes(out)
 
 
+# #6897 (Security on #6903): kmod matches install, remove and softdep names with glibc's fnmatch(pattern, name, 0);
+# the check models them with Python's fnmatchcase. The two provably agree only on this alphabet: * is any run of
+# bytes and ? any one (no FNM_PATHNAME or FNM_PERIOD; module names are ASCII), every other byte is itself. Without
+# [ there are no sets or classes, without \ no escapes, and no byte is locale-dependent. Any other name is refused,
+# never modelled (fail closed). blacklist lines need no gate: kmod compares them with streq.
+KMOD_PATTERN = re.compile(rb"[A-Za-z0-9_*?-]+")
+
+
+def kmod_pattern_refusals(rel, data, kinds):
+    """Each line of DATA, read as kmod_lines and kmod_token read it (before kmod_underscores, so a line kmod would
+    drop as a syntax error is refused too), whose KINDS name is outside KMOD_PATTERN."""
+    out = []
+    for ln in kmod_lines(data):
+        if ln[:1] in (b"", b"#"):
+            continue
+        cmd, pos = kmod_token(ln, 0)
+        if cmd not in kinds:
+            continue
+        name = kmod_token(ln, pos)[0]
+        if name is not None and not KMOD_PATTERN.fullmatch(name):
+            out.append("%s: %s %s: a pattern outside [A-Za-z0-9_*?-] is not modelled (glibc's fnmatch and Python's "
+                       "differ there); name the module" % (rel, cmd.decode(), name.decode(errors="backslashreplace")))
+    return out
+
+
 def kmod_installs(data, kinds=(b"install",)):
     """(module pattern, command) of each install line kmod 34's kmod_config_parse takes from DATA,
     in order. Words split on space and tab only; a line whose first byte is # is a comment; the
@@ -4060,8 +4384,9 @@ def bypass_reason(command):
 def bluetooth_violations(root):
     """#1415: firmware-mediatek also lets the MT7922's Bluetooth half come up. kmod uses the first
     install line whose pattern fnmatch()es the module, reading the files conf_files(kmod=True) lists
-    as kmod_installs does (#1528); that line must refuse the load. glibc's fnmatch differs from
-    Python's for [...] and \\, so a pattern holding either is refused rather than modelled."""
+    as kmod_installs does (#1528); that line must refuse the load. glibc's fnmatch, which kmod uses, agrees
+    with Python's only on KMOD_PATTERN's alphabet, so any other install or remove name is refused rather
+    than modelled (kmod_pattern_refusals, #6897)."""
     first, out = {}, []
     for f in conf_files(root, MODPROBE_DIRS, kmod=True):
         try:
@@ -4069,21 +4394,74 @@ def bluetooth_violations(root):
         except OSError as e:
             out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e.strerror))
             continue
+        out += kmod_pattern_refusals(f.rel, data, (b"install", b"remove"))
         for name, command in kmod_installs(data, (b"install", b"remove")):
             why = bypass_reason(command)
             if why:
-                out.append("%s: install/remove %s runs %s; it could load Bluetooth past its install line (#1528)"
+                out.append("%s: install/remove %s runs %s; it could load a blocked module past its install line (#1528)"
                            % (f.rel, name.decode(errors="backslashreplace"), why))
         for name, command in kmod_installs(data):
-            if b"[" in name or b"\\" in name:
-                out.append("%s: install %s: a pattern with [ or \\ is not modelled; name the module"
-                           % (f.rel, name.decode(errors="backslashreplace")))
-                continue
+            if not KMOD_PATTERN.fullmatch(name):
+                continue  # refused above
             for m in BLOCKED_MODULES:
                 if fnmatch.fnmatchcase(m.encode(), name):
                     first.setdefault(m, command.strip(b"\t ").decode(errors="replace"))
-    return out + ["modprobe.d: %s is not blocked (install %s %s); the image ships no Bluetooth"
-                  % (m, m, REFUSE[0]) for m in BLOCKED_MODULES if first.get(m) not in REFUSE]
+    return out + ["modprobe.d: %s is not blocked (install %s %s); %s"
+                  % (m, m, REFUSE[0], why) for m, why in BLOCKED_MODULES.items() if first.get(m) not in REFUSE] \
+        + softdep_violations(root)
+
+
+def softdep_count(rest):
+    """How many modules a softdep line's text after its module names, as kmod 34's kmod_config_add_softdep
+    counts them: words split on whitespace; "pre:" and "post:" set the mode; any other word after one counts."""
+    mode, n = False, 0
+    for w in rest.split():
+        if w in (b"pre:", b"post:"):
+            mode = True
+        elif mode:
+            n += 1
+    return n
+
+
+def softdep_violations(root):
+    """#6897 (hostcheck on #6903): kmod 34 ignores a module's install line when the first softdep entry
+    matching it names any module (__kmod_module_fill_softdep sets ignorecmd), so a blocked module with a
+    softdep loads past its block, as nfsd (softdep=pre: crypto-md5) did. kmod reads softdep lines from
+    modprobe.d and from each kernel's modules.softdep (depmod's copy of every module's own softdeps),
+    all sorted by file name (conf_files_insert_sorted), and takes the first entry that fnmatch()es the
+    module (kmod_module_get_softdeps). That entry must name none: "softdep <module> pre:" before
+    modules.softdep holds it. A modprobe.d name outside KMOD_PATTERN is refused (kmod_pattern_refusals)."""
+    confs = [(f.name.encode(), f) for f in conf_files(root, MODPROBE_DIRS, kmod=True)]
+    kernels, out = [], []
+    st = tree_lstat(str(root), "usr/lib/modules")
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        kernels = sorted(tree_listdir(str(root), "usr/lib/modules"))
+    for ver in kernels or [None]:
+        files = list(confs)
+        if ver is not None and tree_lstat(str(root), "usr/lib/modules/%s/modules.softdep" % ver) is not None:
+            files.append((b"modules.softdep", Conf(str(root), "usr/lib/modules/%s/modules.softdep" % ver)))
+        first = {}
+        for _, f in sorted(files, key=lambda x: x[0]):
+            try:
+                data = f.content()
+            except OSError as e:
+                if f.name == "modules.softdep":
+                    out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e))
+                continue  # bluetooth_violations refuses an unreadable modprobe.d file
+            out += kmod_pattern_refusals(f.rel, data, (b"softdep",))
+            for name, rest in kmod_installs(data, (b"softdep",)):
+                if not KMOD_PATTERN.fullmatch(name):
+                    continue  # refused above
+                for m in BLOCKED_MODULES:
+                    if m not in first and fnmatch.fnmatchcase(m.encode(), name):
+                        first[m] = (f.rel, softdep_count(rest))
+        for m in BLOCKED_MODULES:
+            rel, n = first.get(m, (None, 0))
+            if n:
+                out.append("%s: softdep %s names %d module(s), so kmod ignores its install line and loads it; add "
+                           "\"softdep %s pre:\" to a modprobe.d file sorted before modules.softdep (#6897)"
+                           % (rel, m, n, m))
+    return out
 
 
 # tmpfiles.d as systemd-tmpfiles 257.13 lists it (conf_files, highest precedence first), with a

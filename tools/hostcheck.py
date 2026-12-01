@@ -850,7 +850,9 @@ def standin_phases(plant):
 # HOST-1e2: what the image needs only on this host (its responder, tools/hostcheck_image/) rides as
 # systemd credentials in SMBIOS type 11 strings, which systemd honours only in a VM, so the image under
 # test is the shipped one. They go to the OS boots alone: the firmware-only boots have no OS to read them.
-CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9_.@-]+")
+# "~" names a unit drop-in's file (systemd.unit-dropin.UNIT~NAME writes NAME.conf),
+# so one can sort after the image's own (#6881).
+CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9_.@~-]+")
 
 
 def smbios_credentials(specs):
@@ -859,7 +861,7 @@ def smbios_credentials(specs):
     for spec in specs:
         name, sep, path = spec.partition("=")
         if not sep or not CREDENTIAL_NAME.fullmatch(name):
-            raise HostcheckError(f"bad --credential {spec!r}: want NAME=FILE, NAME of [A-Za-z0-9_.@-]")
+            raise HostcheckError(f"bad --credential {spec!r}: want NAME=FILE, NAME of [A-Za-z0-9_.@~-]")
         try:
             data = pathlib.Path(path).read_bytes()
         except OSError as e:

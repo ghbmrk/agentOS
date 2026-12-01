@@ -37,12 +37,67 @@ diag() {
 	journalctl -q -b -1 -o short-monotonic -t hostcheck-responder -t agentos-mor 2>&1 | tail -n 4 |
 		sed "s/^/HOSTCHECK-DIAG $1 order: /"
 }
+# IMG-seccomp-at-boot (#6881): every process of every running service runs under a seccomp filter (Seccomp:
+# 2); every service carries one, since the image's type-wide drop-in denies bpf() to all of them (#6836,
+# service.d/99-agentos-bpf.conf), so a unit whose filter silently failed to load, or that a drop-in took away,
+# fails the phase. Read once startup has finished, so every unit the boot starts has started; a boot already
+# stopping says so and checks nothing. agentosd.service is checked first, and with no process it fails. A
+# process gone between its cgroup's list and its status is skipped. One not yet at 2 is read again each
+# second, up to 5 times: PID 1 puts a unit's process in its group before systemd-executor loads the filter and
+# execs the unit's command, and the filter, once loaded, never goes. A unit's processes are judged only while it
+# runs: one that restarted (another InvocationID) or left the running state since is reported as such, since
+# its group then holds start, stop or reload commands, and a "+" one runs without the filter by design (the
+# build check lists each, #6836). Not agentosd.service: it runs no "+" command, so nothing in its group may lack
+# the filter, and its bad processes fail whatever its state. /run/hostcheck-seccomp.done is made at the end and removed at the start,
+# for a probe that stops units (the image test's isolate).
+# HOSTCHECK_SECCOMP_ROOT is for tests/test_hostcheck.py.
+mode() { sed -n 's/^Seccomp:[[:space:]]*//p' "$r/proc/$1/status" 2>/dev/null; }
+seccomp() {
+	r=${HOSTCHECK_SECCOMP_ROOT:-}
+	rm -f "$r/run/hostcheck-seccomp.done"
+	state=$(systemctl is-system-running --wait 2>/dev/null)
+	case $state in
+	running | degraded) ;;
+	*) echo "HOSTCHECK-SECCOMP skipped: system ${state:-unknown}"; true 2>/dev/null >"$r/run/hostcheck-seccomp.done"; return ;;
+	esac
+	checked=
+	for u in agentosd.service $(systemctl list-units --type=service --state=running --plain --no-legend | cut -d' ' -f1); do
+		case "$checked " in *" $u:"*) continue ;; esac
+		inv=$(systemctl show -p InvocationID --value "$u")
+		cg=$(systemctl show -p ControlGroup --value "$u")
+		n=0 bad=
+		for pid in $([ -n "$cg" ] && find "$r/sys/fs/cgroup$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
+			s=$(mode "$pid")
+			try=0
+			while [ -n "$s" ] && [ "$s" != 2 ] && [ $try -lt 5 ]; do
+				sleep 1
+				s=$(mode "$pid") try=$((try + 1))
+			done
+			[ -n "$s" ] || [ -e "$r/proc/$pid" ] || continue
+			n=$((n + 1))
+			[ "$s" = 2 ] || bad="$bad $pid:${s:-unread}"
+		done
+		[ "$n" -gt 0 ] || echo "HOSTCHECK-SECCOMP-FAILED $u has no process"
+		if [ -n "$bad" ]; then
+			now=$(systemctl show -p InvocationID --value "$u")/$(systemctl show -p SubState --value "$u")
+			if [ "$u" = agentosd.service ] || [ "$now" = "$inv/running" ]; then
+				for b in $bad; do echo "HOSTCHECK-SECCOMP-FAILED $u pid ${b%%:*} Seccomp ${b#*:}"; done
+			else
+				echo "HOSTCHECK-SECCOMP restarted: $u $now, not $inv/running:$bad"
+			fi
+		fi
+		checked="$checked $u:$n"
+	done
+	echo "HOSTCHECK-SECCOMP checked$checked"
+	true 2>/dev/null >"$r/run/hostcheck-seccomp.done"
+}
 # A trapped SIGTERM ends a pending read, so the loop below resumes reading after one; only end of
 # input with no SIGTERM since ends it.
 stopping=
 trap 'stopping=1; diag stop' TERM
 stty -echo 2>/dev/null
 diag start
+seccomp
 echo HOSTCHECK-READY
 while :; do
 	while read -r cmd arg; do
