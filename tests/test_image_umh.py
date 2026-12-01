@@ -77,11 +77,13 @@ class UsermodeHelperTest(unittest.TestCase):
         self.assertEqual(check.umh_violations(self.root), [])
 
     def link_refusal(self, n, got):
-        return "/%s: not a link to usr/%s (%s); %s" % (n, n, got, LINK_WHY)
+        return "/%s: not a link to %s (%s); %s" % (n, check.ROOT_LINKS[n], got, LINK_WHY)
 
     def test_each_root_link_must_be_its_merged_usr_link(self):
         # #6907 d: the class is every link at the top of the writable root, not /sbin alone.
-        self.assertEqual(check.ROOT_LINKS, {"bin": "usr/bin", "sbin": "usr/sbin", "lib": "usr/lib", "lib64": "usr/lib64"})
+        self.assertEqual(check.ROOT_LINKS, {"bin": "usr/bin", "sbin": "usr/sbin", "lib": "usr/lib", "lib32": "usr/lib32",
+                                            "lib64": "usr/lib64", "libx32": "usr/libx32",
+                                            "init": "usr/lib/systemd/systemd"})
         for n in check.ROOT_LINKS:
             with self.subTest(n=n):
                 link = self.root / n
@@ -95,12 +97,12 @@ class UsermodeHelperTest(unittest.TestCase):
                 link.symlink_to("var/" + n)
                 self.assertEqual(check.umh_violations(self.root), [self.link_refusal(n, "var/" + n)])
                 link.unlink()
-                link.symlink_to("/usr/" + n)
+                link.symlink_to("/" + check.ROOT_LINKS[n])
                 self.assertEqual(check.umh_violations(self.root), [])
                 link.unlink()
 
     def test_any_other_link_on_the_writable_root_is_refused(self):
-        for n, to in (("lib32", "usr/lib32"), ("libx32", "usr/libx32"), ("linuxrc", "usr/lib/systemd/systemd"),
+        for n, to in (("libo32", "usr/libo32"), ("lib64x", "usr/lib64"), ("linuxrc", "usr/lib/systemd/systemd"),
                       ("x", "/var/tmp")):
             with self.subTest(n=n):
                 (self.root / n).symlink_to(to)
@@ -125,8 +127,10 @@ class UsermodeHelperTest(unittest.TestCase):
         extra = MK / "initrd" / "mkosi.extra"
         conf = extra / check.ROOT_LINKS_CONF
         self.assertEqual(conf.read_text(), check.root_links_conf())
-        self.assertEqual(check.root_links_conf(), "L+ /bin - - - - usr/bin\nL+ /lib - - - - usr/lib\n"
-                                                  "L+ /lib64 - - - - usr/lib64\nL+ /sbin - - - - usr/sbin\n")
+        self.assertEqual(check.root_links_conf(), "L+ /bin - - - - usr/bin\nL+ /init - - - - usr/lib/systemd/systemd\n"
+                                                  "L+ /lib - - - - usr/lib\nL+ /lib32 - - - - usr/lib32\n"
+                                                  "L+ /lib64 - - - - usr/lib64\nL+ /libx32 - - - - usr/libx32\n"
+                                                  "L+ /sbin - - - - usr/sbin\n")
         unit = (extra / "usr/lib/systemd/system" / check.ROOT_LINKS_UNIT).read_text()
         self.assertIn("\nExecStart=/usr/bin/systemd-tmpfiles --root=/sysroot --create /%s\n" % check.ROOT_LINKS_CONF, unit)
         self.assertIn("\nAfter=initrd-root-fs.target\n", unit)

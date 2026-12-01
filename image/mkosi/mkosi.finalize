@@ -3563,7 +3563,11 @@ UMH_FIXED = ("/sbin/reboot", "/sbin/request-key", "/sbin/bridge-stp", "/sbin/nfs
 # (initrd/mkosi.extra ROOT_LINKS_CONF, read by systemd-tmpfiles --root=/sysroot with L+ lines, which replace
 # whatever is there, a directory included). Every UMH_FIXED path's first step is one of them, so it resolves into
 # the verified /usr.
-ROOT_LINKS = {"bin": "usr/bin", "sbin": "usr/sbin", "lib": "usr/lib", "lib64": "usr/lib64"}
+# mkosi v24.3 makes these: the merged-/usr links debootstrap makes on amd64 (distributions/debian.py install(), lib32
+# and libx32 included, which dangle here) and /init, for booting the tree as an initrd (configure_initrd(); the
+# kernel runs /init only from an initramfs).
+ROOT_LINKS = {"bin": "usr/bin", "sbin": "usr/sbin", "lib": "usr/lib", "lib32": "usr/lib32", "lib64": "usr/lib64",
+              "libx32": "usr/libx32", "init": "usr/lib/systemd/systemd"}
 ROOT_LINKS_UNIT = "agentos-root-links.service"
 ROOT_LINKS_CONF = "usr/lib/agentos/root-links.conf"
 # #6907 e: the kernel versions whose helper sites the class above was read from (gregkh/linux tags, grepped
