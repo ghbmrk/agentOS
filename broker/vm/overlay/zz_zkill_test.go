@@ -1006,3 +1006,20 @@ func TestCopyAtRefusesWhatItWillNotMake(t *testing.T) {
 		os.Remove(filepath.Join(dst, "fromdir"))
 	})
 }
+
+func TestWriteNewAllWritesEveryFileAndStopsAtAFailure(t *testing.T) {
+	root := t.TempDir()
+	files := map[string][]byte{"a": []byte("1"), "b/c": []byte("2"), "b/d/e": []byte("3")}
+	must(t, WriteNewAll(root, files))
+	for rel, want := range files {
+		if b, err := os.ReadFile(filepath.Join(root, rel)); err != nil || string(b) != string(want) {
+			t.Errorf("%s = %q, %v; want %q", rel, b, err, want)
+		}
+	}
+	if err := WriteNewAll(root, map[string][]byte{"a": nil}); err == nil {
+		t.Error("WriteNewAll replaced a file")
+	}
+	if err := WriteNewAll(root, map[string][]byte{"../x": nil}); !errors.Is(err, ErrUnsafe) {
+		t.Errorf("WriteNewAll of a .. path = %v", err)
+	}
+}

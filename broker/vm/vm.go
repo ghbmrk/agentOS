@@ -1118,7 +1118,7 @@ func (m *Manager) writeLayer(l Launch, mc *machine, s *Snapshot) error {
 	if err := os.Mkdir(l.Upper, 0o755); err != nil {
 		return err
 	}
-	return writeSeed(l.Upper, mc.seed)
+	return overlay.WriteNewAll(l.Upper, mc.seed)
 }
 
 // reserveSeed reserves the disk for writing mc's seed into a fresh layer,
@@ -1133,17 +1133,6 @@ func (m *Manager) reserveSeed(mc *machine) (*diskHold, error) {
 		return nil, fmt.Errorf("%s: seed: %w", mc.ID, err)
 	}
 	return h, nil
-}
-
-// writeSeed writes seed files into a fresh layer, beneath it: no
-// symlink in it is followed and no file replaced (#6834).
-func writeSeed(upper string, seed map[string][]byte) error {
-	for p, b := range seed {
-		if err := overlay.WriteNew(upper, p, b); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // stopRuntime kills the machine and waits until its memory is released.

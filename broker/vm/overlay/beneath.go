@@ -222,3 +222,14 @@ func WriteNew(root, rel string, b []byte) error {
 	}
 	return err
 }
+
+// WriteNewAll writes each of files, by path rel to root, as WriteNew
+// does, and stops at the first it cannot write.
+func WriteNewAll(root string, files map[string][]byte) error {
+	for rel, b := range files {
+		if err := WriteNew(root, rel, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
