@@ -3,6 +3,7 @@ package question
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,38 +12,102 @@ import (
 // REQ: TIM-1, CH-15
 
 // TIM-1-interval-fu-c (#5751): the book reads the clock guard's interval.
-// A plain disagreement no longer holds questions: they are texted with a
-// deadline from the interval's end, and default once its start passes it.
-func TestTIM1DisagreementTextsAndDefaultsAtTheStart(t *testing.T) {
+// A narrow one (at most MaxWidth) dates the deadline from its end, and the
+// default waits until its start passes it.
+func TestTIM1NarrowIntervalDefaultsAtTheStart(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
-	r.set(func() { r.early = 3 * time.Hour }) // carrier 3 hours behind the box
+	r.set(func() { r.early = DefaultMaxWidth }) // carrier 10 minutes behind the box
 	st := r.ask("lin1", "q1", slot())
 	if st.State != Waiting || !st.Deadline.Equal(r.clock.Add(30*time.Minute)) {
-		t.Fatalf("asked under a disagreement: %+v, want waiting with a deadline from the interval's end", st)
+		t.Fatalf("asked on a narrow interval: %+v, want waiting with a deadline from the interval's end", st)
 	}
 	if got := r.texts(); len(got) != 1 || !strings.Contains(got[0], "by 13:30") {
 		t.Fatalf("texts %q, want the deadline from the interval's end", got)
 	}
-	// The wait has run on both the box clock and the monotonic clock, but
-	// not by the interval's start: a default is a widening.
-	r.advance(31 * time.Minute)
+	r.advance(40*time.Minute - time.Second)
 	r.b.Tick(context.Background())
 	if st := r.status("lin1", "q1"); st.State != Waiting {
 		t.Fatalf("defaulted before the interval's start passed the deadline: %+v", st)
 	}
-	if reply, ok := r.answer("Q100 9:00"); !ok || !strings.Contains(reply, "Got it") {
-		t.Fatalf("answer inside the interval: %q %v", reply, ok)
-	}
-	r.ask("lin1", "q2", slot())
-	r.advance(3*time.Hour + 30*time.Minute - time.Second)
+	r.advance(time.Second)
 	r.b.Tick(context.Background())
-	if st := r.status("lin1", "q2"); st.State != Waiting {
-		t.Fatalf("defaulted a second before the start passed: %+v", st)
+	if st := r.status("lin1", "q1"); st.State != Defaulted {
+		t.Fatalf("not defaulted once the start passed the deadline: %+v", st)
+	}
+}
+
+// A plain disagreement wider than MaxWidth dates nothing: questions still
+// go out, with their wait, and default on the monotonic clock (Q15). The
+// issue's failure path, every question held while the carrier disagrees,
+// does not happen.
+func TestTIM1WideDisagreementTextsAndDefaultsOnTheWait(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Quiet = nil })
+	r.set(func() { r.early = 3 * time.Hour })
+	if st := r.ask("lin1", "q1", slot()); st.State != Waiting || !st.Deadline.IsZero() {
+		t.Fatalf("asked under a wide disagreement: %+v", st)
+	}
+	if got := r.texts(); len(got) != 1 || !strings.Contains(got[0], "within 30 minutes") {
+		t.Fatalf("texts %q, want the wait", got)
+	}
+	r.advance(30 * time.Minute)
+	r.b.Tick(context.Background())
+	if st := r.status("lin1", "q1"); st.State != Defaulted {
+		t.Fatalf("not defaulted once the wait ran on the monotonic clock: %+v", st)
+	}
+}
+
+// Security 1 on #7001: one forged far-future carrier reading dates no
+// record. Once the carrier agrees again, every question texted in the
+// window has defaulted on its wait and the asker can ask again.
+func TestTIM1FarFutureCarrierPoisonsNothing(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Quiet = nil })
+	r.set(func() { r.late = 50 * 365 * 24 * time.Hour }) // a two-digit-year NITZ in 2076
+	for i := range 6 {
+		r.ask("a"+strconv.Itoa(i), "q", slot())
+		r.advance(time.Minute)
+		r.b.Tick(context.Background())
+	}
+	if n := len(r.texts()); n == 0 {
+		t.Fatal("nothing texted under the far-future reading")
+	}
+	for _, x := range r.texts() {
+		if strings.Contains(x, "2076") || !strings.Contains(x, "within") {
+			t.Fatalf("text dated from the forged time: %q", x)
+		}
+	}
+	r.set(func() { r.late = 0 })
+	r.advance(3 * time.Hour)
+	r.b.Tick(context.Background())
+	if st := r.status("a0", "q"); st.State != Defaulted || st.Deadline.Year() > 2026 {
+		t.Fatalf("a0 after recovery: %+v", st)
+	}
+	for i := range 6 {
+		if st := r.status("a"+strconv.Itoa(i), "q"); st.Deadline.Year() > 2026 {
+			t.Fatalf("a%d dated from the forged time: %+v", i, st)
+		}
+	}
+	if _, err := r.b.Ask(context.Background(), "a0", "again", slot()); err != nil {
+		t.Fatalf("a0 cannot ask after recovery: %v", err)
+	}
+}
+
+// Security R1 on #7001: a question dated from a reading lapses on the
+// monotonic clock, once the interval loses its start, only after its wait
+// plus that reading's width, never before the time its text gave.
+func TestTIM1DatedQuestionLapsesAfterItsTextsTime(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Quiet = nil })
+	r.set(func() { r.late = 5 * time.Minute })
+	r.ask("lin1", "q1", slot()) // "by 13:35"
+	r.set(func() { r.noStart = true })
+	r.advance(35*time.Minute - time.Second)
+	r.b.Tick(context.Background())
+	if st := r.status("lin1", "q1"); st.State != Waiting {
+		t.Fatalf("lapsed before the time its text gave: %+v", st)
 	}
 	r.advance(time.Second)
 	r.b.Tick(context.Background())
-	if st := r.status("lin1", "q2"); st.State != Defaulted {
-		t.Fatalf("not defaulted once the start passed the deadline: %+v", st)
+	if st := r.status("lin1", "q1"); st.State != Defaulted {
+		t.Fatalf("not lapsed after wait and width: %+v", st)
 	}
 }
 
@@ -50,14 +115,14 @@ func TestTIM1DisagreementTextsAndDefaultsAtTheStart(t *testing.T) {
 // the question before it is read, as the tick would.
 func TestTIM1AnswerAfterTheStartPassedIsLate(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
-	r.set(func() { r.late = time.Hour })
-	r.ask("lin1", "q1", slot()) // deadline 14:30, from the interval's end
-	r.advance(90*time.Minute - time.Second)
+	r.set(func() { r.late = 10 * time.Minute })
+	r.ask("lin1", "q1", slot()) // deadline 13:40, from the interval's end
+	r.advance(40*time.Minute - time.Second)
 	if reply, _ := r.answer("Q100 9:00"); !strings.Contains(reply, "Got it") {
 		t.Fatalf("answer before the start passed: %q", reply)
 	}
-	r.ask("lin1", "q2", slot()) // deadline 30 minutes after this interval's end
-	r.advance(90 * time.Minute)
+	r.ask("lin1", "q2", slot()) // deadline 40 minutes after this reading's start
+	r.advance(40 * time.Minute)
 	if reply, _ := r.answer("Q101 9:00"); !strings.HasPrefix(reply, "Too late for Q101") {
 		t.Fatalf("answer after the start passed: %q", reply)
 	}
@@ -67,9 +132,9 @@ func TestTIM1AnswerAfterTheStartPassedIsLate(t *testing.T) {
 // counted from the interval's start at the ask.
 func TestTIM1AskByFiresAtTheEnd(t *testing.T) {
 	r := newRig(t, nil)
-	r.set(func() { r.quiet, r.late = true, 25*time.Minute })
+	r.set(func() { r.quiet, r.late = true, 10*time.Minute })
 	s := slot()
-	s.AskWithin = 20 * time.Minute
+	s.AskWithin = 5 * time.Minute
 	r.ask("lin1", "q1", s)
 	r.b.Tick(context.Background())
 	if st := r.status("lin1", "q1"); st.State != NotAsked {
@@ -130,13 +195,13 @@ func TestTIM1QuietHoursAndADayWideInterval(t *testing.T) {
 // send, dated from the interval's end.
 func TestTIM1HourOfPacingEndsAtTheStart(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet, c.SendsPerHour, c.MaxSendsPerHour = nil, 1, 1 })
-	r.set(func() { r.late = time.Hour })
+	r.set(func() { r.late = 10 * time.Minute })
 	r.ask("lin1", "q1", slot())
 	r.ask("lin2", "q2", slot())
 	if n := len(r.texts()); n != 1 {
 		t.Fatalf("texts %q, want one", r.texts())
 	}
-	r.advance(2*time.Hour - time.Minute)
+	r.advance(70*time.Minute - time.Minute)
 	r.b.Tick(context.Background())
 	if n := len(r.texts()); n != 1 {
 		t.Fatalf("second text before the start was an hour past the first's end: %q", r.texts())
@@ -153,10 +218,10 @@ func TestTIM1HourOfPacingEndsAtTheStart(t *testing.T) {
 // the owner may still answer it.
 func TestTIM1TagKeptUntilTheStartPassesKeep(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
-	r.set(func() { r.late = time.Hour })
+	r.set(func() { r.late = 10 * time.Minute })
 	r.ask("lin1", "q1", slot())
 	r.answer("Q100 9:00")
-	r.advance(DefaultKeep + time.Hour)
+	r.advance(DefaultKeep + 10*time.Minute)
 	r.b.Tick(context.Background())
 	if _, err := r.b.Status(context.Background(), "lin1", "q1", "m1"); err != nil {
 		t.Fatalf("dropped before the start was Keep past the close: %v", err)

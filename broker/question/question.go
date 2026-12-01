@@ -56,6 +56,11 @@ const (
 	// text may go ahead of a waiting approval batch (PQ5; Config.Reserve).
 	DefaultAgedAfter = time.Hour
 
+	// DefaultMaxWidth is the widest interval the book dates records from:
+	// twice the clock guard's agreeing tolerance (clock.DefaultTolerance).
+	// Wider, the book runs on the monotonic clock (Q9).
+	DefaultMaxWidth = 10 * time.Minute
+
 	MaxText = 200 // runes
 	// MaxRendered is the longest owner text a question may render to, in
 	// bytes: control.MaxText (459), since Notify adds no label (CH-21),
@@ -149,8 +154,8 @@ type Config struct {
 	// end of a restart grace, of an hour's pacing, of quiet hours, or of a
 	// closed question's tag) waits until earliest passes it; one that
 	// narrows (an ask-by) fires once latest does (reading). A zero
-	// earliest (no known start) or an error runs the book on the
-	// monotonic clock instead (Q15). Required.
+	// earliest (no known start), an interval wider than MaxWidth or an
+	// error runs the book on the monotonic clock instead (Q15). Required.
 	Interval func(context.Context) (earliest, latest time.Time, err error)
 	// Reveal raises the reading machine's label to private before it is
 	// given text the owner wrote (REV-5). An error withholds the answer.
@@ -221,6 +226,8 @@ type Config struct {
 	// AgedAfter: a question held this long since it was asked leads the
 	// next text and may go ahead of a waiting approval batch (PQ5).
 	AgedAfter time.Duration
+	// MaxWidth: an interval wider than this dates nothing (Q9).
+	MaxWidth time.Duration
 }
 
 type entry struct {
@@ -257,6 +264,10 @@ type entry struct {
 	// askLoaded: askedMono is the time of loading, which understates the
 	// age, so with no known start the book cannot tell the ask-by (PQ2).
 	askLoaded bool
+	// span is the width of the reading Deadline was dated from, by this
+	// process (spanSet); a loaded deadline's is up to MaxWidth.
+	span    time.Duration
+	spanSet bool
 }
 
 // texted reports whether e's text went out (Sent, from files written
@@ -286,20 +297,27 @@ func (b *Book) Open() bool {
 // grace from hi, so a lapse, the hour's end and a tag's release (each a
 // widening) are never early. The owner is told the deadline from hi too,
 // so a clock the owner reads anywhere in the interval never shows a
-// deadline before the lapse. The zero reading (no known start) runs the
-// book on the monotonic clock (Q15).
-type reading struct{ lo, hi time.Time }
+// deadline before the lapse. Only a reading at most MaxWidth wide is
+// dated (ok): a wider one, or one with no known start, runs the book on
+// the monotonic clock (Q15), so a forged far-off carrier time never dates
+// a record that outlives it by more than MaxWidth (Security 1 on #7001).
+// Quiet hours still read a wider span (waitsQuiet).
+type reading struct {
+	lo, hi time.Time
+	dated  bool
+}
 
-func (r reading) ok() bool { return !r.lo.IsZero() }
+func (r reading) ok() bool { return r.dated }
 
 // read takes one reading. An error, a zero end or an inverted interval
-// reads as no known start.
+// reads as no reading at all; a zero start, or a width past MaxWidth, as
+// undated.
 func (b *Book) read(ctx context.Context) reading {
 	lo, hi, err := b.cfg.Interval(ctx)
-	if err != nil || lo.IsZero() || hi.IsZero() || hi.Before(lo) {
+	if err != nil || hi.IsZero() || !lo.IsZero() && hi.Before(lo) {
 		return reading{}
 	}
-	return reading{lo, hi}
+	return reading{lo: lo, hi: hi, dated: !lo.IsZero() && hi.Sub(lo) <= b.cfg.MaxWidth}
 }
 
 // dueLocked reports whether e may be texted: held, never sent, and not
@@ -371,6 +389,8 @@ type send struct {
 	// with no known start (PQ4).
 	mono    time.Duration
 	monoSet bool
+	// span is the width of the reading At came from.
+	span time.Duration
 }
 
 // Book holds the box's questions.
@@ -423,6 +443,7 @@ func New(cfg Config) (*Book, error) {
 	def(&cfg.RestartGrace, DefaultRestartGrace)
 	def(&cfg.Keep, DefaultKeep)
 	def(&cfg.AgedAfter, DefaultAgedAfter)
+	def(&cfg.MaxWidth, DefaultMaxWidth)
 	defi(&cfg.PerAsker, DefaultPerAsker)
 	defi(&cfg.MaxOpen, DefaultMaxOpen)
 	defi(&cfg.SendsPerHour, DefaultSendsPerHour)
@@ -1094,7 +1115,7 @@ func (b *Book) sendDue(ctx context.Context) {
 		batch = batch[:n]
 		s := send{Asker: batch[0].Asker, Chat: chat, mono: m, monoSet: true}
 		if now.ok() {
-			s.At = now.hi
+			s.At, s.span = now.hi, now.hi.Sub(now.lo)
 		}
 		var ids []string
 		for _, e := range batch {
@@ -1156,6 +1177,7 @@ func (b *Book) textedLocked(batch []*entry, s send) {
 			e.State = Waiting
 			if !s.At.IsZero() {
 				e.Deadline = s.At.Add(e.Wait)
+				e.span, e.spanSet = s.span, true
 			}
 		}
 		e.Texted, e.sentMono, e.monoSet = true, s.mono, true
@@ -1184,7 +1206,7 @@ func (b *Book) waitsQuiet(now reading) bool {
 	if b.cfg.Quiet == nil {
 		return false
 	}
-	if !now.ok() || now.hi.Sub(now.lo) >= 24*time.Hour {
+	if now.lo.IsZero() || now.hi.Sub(now.lo) >= 24*time.Hour {
 		return b.cfg.QuietHours == nil || b.cfg.QuietHours()
 	}
 	if b.cfg.Quiet(now.lo) || b.cfg.Quiet(now.hi) {
@@ -1347,8 +1369,21 @@ func (b *Book) lapsedLocked(e *entry, now reading) bool {
 // queued while the box was down, or it was texted with no known start before
 // a restart and its reading is the time of loading, so its whole wait,
 // at least MinWait and longer than the grace, runs again from there.
+//
+// A question dated from a reading was told a deadline up to that
+// reading's width past its true send plus wait (MaxWidth for a loaded
+// one), so it lapses this way only that much later, never before the time
+// its text gave (Security R1 on #7001).
 func (b *Book) monoLapsedLocked(e *entry, m time.Duration) bool {
-	return e.State == Waiting && e.monoSet && m-e.sentMono >= e.Wait
+	wait := e.Wait
+	switch {
+	case e.Deadline.IsZero():
+	case e.spanSet:
+		wait += e.span
+	default:
+		wait += b.cfg.MaxWidth
+	}
+	return e.State == Waiting && e.monoSet && m-e.sentMono >= wait
 }
 
 // tickNoStart lapses, on the monotonic clock, the questions whose wait
@@ -1385,6 +1420,7 @@ func (b *Book) dateLocked(e *entry, now reading, m time.Duration) bool {
 	}
 	e.Sent = now.hi.Add(-(m - e.sentMono))
 	e.Deadline = e.Sent.Add(e.Wait)
+	e.span, e.spanSet = now.hi.Sub(now.lo), true
 	return true
 }
 

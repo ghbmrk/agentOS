@@ -201,7 +201,8 @@ func (q *questions) open(ctx context.Context, d *daemon.Daemon, pre *preempter, 
 // interval (TIM-1), so a default on timeout waits for its start and an
 // ask-by fires at its end. It fails only when ctx ends, which the book
 // never reads as a time (#1564); a lost state file's interval has no
-// start, and the book then runs on the monotonic clock (question Q15).
+// start, and an unverified boot's or a forged carrier's is wide, and the
+// book then runs on the monotonic clock (question Q9, Q15).
 func questionClock(g *clock.Guard) func(context.Context) (time.Time, time.Time, error) {
 	return func(ctx context.Context) (time.Time, time.Time, error) {
 		lo, hi, _ := g.Interval(ctx)

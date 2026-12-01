@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -199,5 +201,82 @@ func tim1QuestionClockIsTheInterval(t *testing.T) {
 	cancel()
 	if lo, hi, err := read(ctx); err == nil || !lo.IsZero() || !hi.IsZero() {
 		t.Fatalf("ended ctx: %v to %v, %v", lo, hi, err)
+	}
+}
+
+// L3 blocker 1 on #7001: on an offline reboot with the hardware clock 5
+// hours ahead of the floor, the guard pins the interval's start at the
+// floor. The question book reads that reading as undated, so a question
+// still goes out with its wait and defaults once the wait has run, and an
+// ask-by is not closed at once.
+func tim1UnverifiedBootStillDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	var mu sync.Mutex
+	wall, mono, boot, synced := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), time.Duration(0), "b0", true
+	rtc := wall
+	guard := func() *clock.Guard {
+		g, err := clock.New(clock.Config{
+			StatePath: path,
+			Now:       func() time.Time { mu.Lock(); defer mu.Unlock(); return wall.Add(mono) },
+			Elapsed:   func() time.Duration { mu.Lock(); defer mu.Unlock(); return mono },
+			BootID:    func() string { mu.Lock(); defer mu.Unlock(); return boot },
+			RTC:       func() (time.Time, error) { mu.Lock(); defer mu.Unlock(); return rtc, nil },
+			HostID:    func() string { return "0a1b2c3d-0000-4000-8000-000000000001" },
+			Sync: func() (clock.SyncKind, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if synced {
+					return clock.SyncedNTS, nil
+				}
+				return clock.NotSynced, nil
+			},
+			Carrier: func(context.Context) (time.Time, error) { return time.Time{}, clock.ErrNoNetworkTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := guard()
+	if s := g.Check(context.Background()); !s.Verified {
+		t.Fatalf("first boot not verified: %+v", s)
+	}
+	g.Flush()
+	mu.Lock()
+	wall, mono, boot, synced, rtc = wall.Add(5*time.Hour), 0, "b1", false, wall.Add(5*time.Hour)
+	mu.Unlock()
+	g = guard()
+	if s := g.Check(context.Background()); s.Verified {
+		t.Fatalf("offline boot verified: %+v", s)
+	}
+	var texts []string
+	b, err := question.New(question.Config{
+		Send:     func(s string) error { texts = append(texts, s); return nil },
+		Interval: questionClock(g),
+		Mono:     func() time.Duration { mu.Lock(); defer mu.Unlock(); return mono },
+		Location: time.UTC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	spec := question.Spec{Text: "Book the 9:30 slot?", Default: "yes", Wait: 30 * time.Minute}
+	if _, err := b.Ask(ctx, "lin1", "q1", spec); err != nil {
+		t.Fatal(err)
+	}
+	spec.AskWithin = 30 * time.Minute
+	if _, err := b.Ask(ctx, "lin2", "q2", spec); err != nil {
+		t.Fatal(err)
+	}
+	b.Tick(ctx)
+	if st, _ := b.Status(ctx, "lin2", "q2", ""); st.State == question.NotAsked {
+		t.Fatalf("ask-by closed at once on an unverified boot: %+v", st)
+	}
+	mu.Lock()
+	mono += 31 * time.Minute
+	mu.Unlock()
+	b.Tick(ctx)
+	if st, _ := b.Status(ctx, "lin1", "q1", ""); st.State != question.Defaulted {
+		t.Fatalf("no default on an unverified boot: %+v, texts %q", st, texts)
 	}
 }

@@ -16,21 +16,21 @@ import (
 
 // rig is a question book on a fake clock and a fake owner channel.
 type rig struct {
-	t          *testing.T
-	mu         sync.Mutex
-	clock      time.Time
-	mono       time.Duration // the monotonic clock; advance moves it with clock
-	noStart    bool          // the interval has no known start (Q15)
-	early      time.Duration // the interval starts this far before clock
-	late       time.Duration // and ends this far after it (TIM-1)
-	quiet      bool
-	approvals  bool // an approval request is open on the channel
-	sendErr    error
-	sent       []string
-	raised     []string
-	raiseErr   error
-	cfg        Config
-	b          *Book
+	t         *testing.T
+	mu        sync.Mutex
+	clock     time.Time
+	mono      time.Duration // the monotonic clock; advance moves it with clock
+	noStart   bool          // the interval has no known start (Q15)
+	early     time.Duration // the interval starts this far before clock
+	late      time.Duration // and ends this far after it (TIM-1)
+	quiet     bool
+	approvals bool // an approval request is open on the channel
+	sendErr   error
+	sent      []string
+	raised    []string
+	raiseErr  error
+	cfg       Config
+	b         *Book
 }
 
 func newRig(t *testing.T, edit func(*Config)) *rig {
