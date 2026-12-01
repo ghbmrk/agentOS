@@ -95,13 +95,20 @@ func (f *FileKeys) Get(subject string) (kernel.SubjectKey, bool, error) {
 	if err := privfile.CheckFile(fd); err != nil {
 		return k, false, err
 	}
-	// A read that fails is a file that does not open, its error kept.
+	// A read that fails is a file that does not open, its error kept. A
+	// file not a sealed key's length is refused before it is opened, so no
+	// plaintext of another length is ever made; the one plaintext opened
+	// is a key's length, copied into k and cleared.
 	b, rerr := io.ReadAll(io.LimitReader(fd, 256))
-	pt, err := f.aead.Open(nil, nil, b, keyAAD(subject))
-	if rerr != nil || err != nil || len(pt) != len(k) {
+	if rerr != nil || len(b) != len(k)+f.aead.Overhead() {
 		return k, false, errors.Join(ErrKeyFile, rerr)
 	}
+	pt, err := f.aead.Open(nil, nil, b, keyAAD(subject))
+	if err != nil {
+		return k, false, ErrKeyFile
+	}
 	copy(k[:], pt)
+	clear(pt)
 	return k, true, nil
 }
 
