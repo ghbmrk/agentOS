@@ -71,7 +71,7 @@ var exempt = map[string]string{
 var within = map[string]string{
 	"enforcer/nft/load":      "enforcer =cmd/agentos-enforcer",
 	"enforcer/dns/run":       "=cmd/agentos-enforcer",
-	"enforcer/radio/confine": "enforcer",
+	"enforcer/radio/confine": "enforcer =cmd/agentos-enforcer",
 }
 
 // inPlace names the packages, by the same key as exempt, that may name
