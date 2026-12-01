@@ -32,7 +32,7 @@ func TestTIM1StepWithNoCarrierIsHeld(t *testing.T) {
 	t0 := r.wall
 	r.advance(time.Minute)
 	r.step(-24 * time.Hour) // spoofed NTP step, nothing to cross-check
-	now, err := g.Now(bg)
+	now, err := boxNow(g, bg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestTIM1StepWithNoCarrierIsHeld(t *testing.T) {
 		t.Fatalf("Now = %v, want the held %v", now, want)
 	}
 	s := g.Status()
-	if s.State != Held || s.Restricted() || s.Skew != -24*time.Hour {
+	if s.State != Held || restricted(s) || s.Skew != -24*time.Hour {
 		t.Fatalf("status = %+v", s)
 	}
 	if latest, _ := g.Latest(bg); !latest.Equal(t0.Add(time.Minute)) {
@@ -49,12 +49,12 @@ func TestTIM1StepWithNoCarrierIsHeld(t *testing.T) {
 	if len(r.sent()) != 1 || !strings.Contains(r.sent()[0], "jumped by about 1 day") {
 		t.Fatalf("texts = %q", r.sent())
 	}
-	if !strings.Contains(s.Line(time.UTC), "held since") {
-		t.Fatalf("line = %q", s.Line(time.UTC))
+	if !strings.Contains(s.IntervalLine(time.UTC), "held since") {
+		t.Fatalf("line = %q", s.IntervalLine(time.UTC))
 	}
 	// Held time keeps counting on the monotonic clock.
 	r.advance(time.Hour)
-	if now, _ := g.Now(bg); !now.Equal(t0.Add(61 * time.Minute)) {
+	if now, _ := boxNow(g, bg); !now.Equal(t0.Add(61 * time.Minute)) {
 		t.Fatalf("Now = %v", now)
 	}
 	if len(r.sent()) != 1 {
@@ -74,7 +74,7 @@ func TestTIM1SmallStepsThatAddUpAreHeld(t *testing.T) {
 		r.advance(DefaultInterval)
 		r.step(4 * time.Minute)
 		var err error
-		if last, err = g.Now(bg); err != nil {
+		if last, err = boxNow(g, bg); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -120,7 +120,7 @@ func TestTIM1AgreeingCarrierReanchors(t *testing.T) {
 	if s := g.Check(bg); s.State != Agreed {
 		t.Fatalf("status = %+v", s)
 	}
-	if now, err := g.Now(bg); err != nil || !now.Equal(r.wall) {
+	if now, err := boxNow(g, bg); err != nil || !now.Equal(r.wall) {
 		t.Fatalf("Now = %v, %v", now, err)
 	}
 	r.advance(AgreeAfter)
@@ -141,7 +141,7 @@ func TestTIM1HeldThenCarrierDisagreesEscalates(t *testing.T) {
 	r.carrier = t0 // the carrier sides with the anchor
 	r.mu.Unlock()
 	g.Check(bg)
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("err = %v", err)
 	}
 	if len(r.sent()) != 2 || !strings.Contains(r.sent()[1], "playing safe") {
@@ -205,7 +205,7 @@ func TestTIM1RestrictionSurvivesRestart(t *testing.T) {
 	r.carrier = time.Time{}
 	r.mu.Unlock()
 	g = r.guard(t, func(c *Config) { c.StatePath = path })
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("after restart: %v", err)
 	}
 	if len(r.sent()) != 1 {
@@ -222,7 +222,7 @@ func TestTIM1RestrictionSurvivesRestart(t *testing.T) {
 	r.mu.Lock()
 	r.carrier = time.Time{}
 	r.mu.Unlock()
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatalf("after lifting and restart: %v", err)
 	}
 }
@@ -234,7 +234,7 @@ func TestTIM1UnreadableStateFailsClosed(t *testing.T) {
 	}
 	r := noCarrier()
 	g := r.guard(t, func(c *Config) { c.StatePath = path })
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -251,7 +251,7 @@ func TestTIM1AnchorSurvivesRestartWithinBoot(t *testing.T) {
 	// still holds the clock.
 	r.step(-6 * time.Hour)
 	g = r.guard(t, mod)
-	if now, err := g.Now(bg); err != nil || !now.Equal(t0) {
+	if now, err := boxNow(g, bg); err != nil || !now.Equal(t0) {
 		t.Fatalf("Now = %v, %v; want held %v", now, err, t0)
 	}
 	// After a reboot the old anchor means nothing; the first synced check
@@ -283,7 +283,7 @@ func TestTIM1WallStepsAreSeenWithRealTime(t *testing.T) {
 	}
 	// Elapsed stands still for an hour of wall time: a wall step of an hour.
 	g.cfg.Now = func() time.Time { return time.Now().Round(0).Add(time.Hour) }
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -330,7 +330,7 @@ func TestTIM1NotifyMayCheckAgain(t *testing.T) {
 	slow := make(chan struct{})
 	g = r.guard(t, func(c *Config) {
 		c.Notify = func(string) {
-			_, _ = g.Now(bg)
+			_, _ = boxNow(g, bg)
 			<-slow
 		}
 		c.OnChange = func(Status) { g.Check(bg) }
@@ -341,7 +341,7 @@ func TestTIM1NotifyMayCheckAgain(t *testing.T) {
 	go func() { got <- g.Check(bg) }()
 	select {
 	case st := <-got:
-		if !st.Restricted() {
+		if !restricted(st) {
 			t.Fatalf("status = %+v", st)
 		}
 	case <-time.After(2 * time.Second):
@@ -413,7 +413,7 @@ func TestTIM1JoinedCallersDoNotWaitForTexts(t *testing.T) {
 	close(release)
 	select {
 	case s := <-joined:
-		if !s.Restricted() {
+		if !restricted(s) {
 			t.Fatalf("status = %+v", s)
 		}
 	case <-time.After(2 * time.Second):
@@ -430,7 +430,7 @@ func TestTIM1EarliestForMinimumAges(t *testing.T) {
 	// a hold period early: Earliest answers from the carrier reading.
 	r.step(3 * time.Minute)
 	got, s := g.Earliest(bg)
-	if s.Restricted() || !got.Equal(time.Date(2026, 10, 5, 4, 10, 0, 0, time.UTC)) {
+	if restricted(s) || !got.Equal(time.Date(2026, 10, 5, 4, 10, 0, 0, time.UTC)) {
 		t.Fatalf("Earliest = %v, %+v", got, s)
 	}
 	if late, _ := g.Latest(bg); !late.Equal(r.wall) {
@@ -607,7 +607,7 @@ func TestTIM1StateLostHasFixedText(t *testing.T) {
 	if len(r.sent()) != 1 || r.sent()[0] != StateLostText {
 		t.Fatalf("texts = %q", r.sent())
 	}
-	if line := g.Status().Line(time.UTC); strings.Contains(line, "about 0") {
+	if line := g.Status().IntervalLine(time.UTC); strings.Contains(line, "about 0") {
 		t.Fatalf("line = %q", line)
 	}
 	if len(logged) == 0 {
@@ -634,7 +634,7 @@ func TestTIM1AgreementReanchors(t *testing.T) {
 	if s := g.Check(bg); s.State != NetworkOnly {
 		t.Fatalf("status = %+v", s)
 	}
-	if now, _ := g.Now(bg); !now.Equal(r.wall) {
+	if now, _ := boxNow(g, bg); !now.Equal(r.wall) {
 		t.Fatalf("Now = %v, want %v", now, r.wall)
 	}
 }
@@ -655,11 +655,11 @@ func TestTIM1DriftFromAnchorChecksWithRunLive(t *testing.T) {
 	g.Check(bg)
 	t0 := r.wall
 	r.step(4 * time.Minute)
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatal(err)
 	}
 	r.step(4 * time.Minute)
-	now, err := g.Now(bg)
+	now, err := boxNow(g, bg)
 	if err != nil || !now.Equal(t0) {
 		t.Fatalf("Now = %v, %v; want held %v", now, err, t0)
 	}
@@ -880,7 +880,7 @@ func TestTIM1HungNotifierHoldsNoCaller(t *testing.T) {
 	go func() { done <- g.Check(bg) }()
 	select {
 	case s := <-done:
-		if !s.Restricted() {
+		if !restricted(s) {
 			t.Fatalf("status = %+v", s)
 		}
 	case <-time.After(2 * time.Second):
@@ -931,7 +931,7 @@ func TestTIM1RefreshSeesAFarAnchor(t *testing.T) {
 		g.mu.Lock()
 		g.anchorWall = g.anchorWall.AddDate(years, 0, 0)
 		g.mu.Unlock()
-		if _, err := g.Now(bg); err != nil {
+		if _, err := boxNow(g, bg); err != nil {
 			t.Fatal(err)
 		}
 		if s := g.Status(); s.State != Held {

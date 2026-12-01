@@ -56,6 +56,11 @@ const (
 	// text may go ahead of a waiting approval batch (PQ5; Config.Reserve).
 	DefaultAgedAfter = time.Hour
 
+	// DefaultMaxWidth is the widest interval the book dates records from:
+	// twice the clock guard's agreeing tolerance (clock.DefaultTolerance).
+	// Wider, the book runs on the monotonic clock (Q9).
+	DefaultMaxWidth = 10 * time.Minute
+
 	MaxText = 200 // runes
 	// MaxRendered is the longest owner text a question may render to, in
 	// bytes: control.MaxText (459), since Notify adds no label (CH-21),
@@ -85,9 +90,9 @@ var ErrConflict error = guesterr.New("question: request ID already used for a di
 type State string
 
 const (
-	// Held: not texted yet (pacing, quiet hours, no modem, or the clock is
-	// restricted), or texted but the clock is restricted, so the deadline
-	// is not running.
+	// Held: not texted yet (pacing, quiet hours, no modem, or the clock
+	// interval has no known start), or texted but the interval has no
+	// known start, so the deadline is not running.
 	Held State = "held"
 	// Waiting: texted; the deadline is running.
 	Waiting State = "waiting"
@@ -143,11 +148,15 @@ type Config struct {
 	// counted toward the hour, its questions waiting, never texted twice
 	// (#2363, D-116). Required.
 	Send func(text string) error
-	// Now is the time for deadlines: clock.Guard.Now once P2-9 lands. An
-	// error (the guard's ErrRestricted) holds every question: nothing is
-	// texted and nothing lapses until time can be trusted again (TIM-1).
-	// Required.
-	Now func(context.Context) (time.Time, error)
+	// Interval is the time for deadlines: the clock guard's credible
+	// interval (clock.Guard.Interval), true time lying between earliest
+	// and latest (TIM-1). A move that widens (a default on timeout, the
+	// end of a restart grace, of an hour's pacing, of quiet hours, or of a
+	// closed question's tag) waits until earliest passes it; one that
+	// narrows (an ask-by) fires once latest does (reading). A zero
+	// earliest (no known start), an interval wider than MaxWidth or an
+	// error runs the book on the monotonic clock instead (Q15). Required.
+	Interval func(context.Context) (earliest, latest time.Time, err error)
 	// Reveal raises the reading machine's label to private before it is
 	// given text the owner wrote (REV-5). An error withholds the answer.
 	// Nil withholds every owner answer.
@@ -155,10 +164,6 @@ type Config struct {
 	// Quiet reports the owner's quiet hours: questions wait to be texted
 	// until they end (CH-15). Nil: never quiet.
 	Quiet func(time.Time) bool
-	// QuietHours reports whether the owner set quiet hours at all. While
-	// Now is restricted, questions wait only if so (PQ4). Nil, with Quiet
-	// set: assume set.
-	QuietHours func() bool
 	// Path keeps questions and pending digest lines across restarts
 	// (0600). Empty keeps nothing.
 	Path string
@@ -196,9 +201,9 @@ type Config struct {
 	// Converse texts the owner as conversation (owner.Channel.Converse),
 	// not counted toward the hour. Nil: Send.
 	Converse func(text string) error
-	// Mono reads a monotonic clock (any origin). While Now is restricted,
-	// a texted question's wait is counted on it, so a restriction never
-	// stretches a deadline the owner was given (PQ4). Nil: the process's
+	// Mono reads a monotonic clock (any origin). While the interval has
+	// no known start, a texted question's wait is counted on it, so a
+	// missing start never stretches a deadline the owner was given (PQ4). Nil: the process's
 	// monotonic clock.
 	Mono func() time.Duration
 	// Logf records store failures. Nil: discarded.
@@ -217,6 +222,8 @@ type Config struct {
 	// AgedAfter: a question held this long since it was asked leads the
 	// next text and may go ahead of a waiting approval batch (PQ5).
 	AgedAfter time.Duration
+	// MaxWidth: an interval wider than this dates nothing (Q9).
+	MaxWidth time.Duration
 }
 
 type entry struct {
@@ -227,15 +234,15 @@ type entry struct {
 	Default string        `json:"default"`
 	Choices []string      `json:"choices,omitempty"`
 	Wait    time.Duration `json:"wait"`
-	// AskWithin is the asker's ask-by, counted from Asked: the first
-	// trusted time after the question was asked (PQ2).
+	// AskWithin is the asker's ask-by, counted from Asked: the start of
+	// the first interval with one after the question was asked (PQ2).
 	AskWithin time.Duration `json:"ask_within,omitempty"`
 	Asked     time.Time     `json:"asked,omitempty"`
 
 	State State `json:"state"`
 	// Texted is set when the question's text went out; Sent and Deadline
-	// stay zero for a text sent while the clock was restricted until the
-	// next trusted tick dates them (PQ4).
+	// stay zero for a text sent with no known start until the next
+	// tick with one dates them (PQ4).
 	Texted    bool      `json:"texted,omitempty"`
 	Sent      time.Time `json:"sent,omitempty"`
 	Deadline  time.Time `json:"deadline,omitempty"`
@@ -251,8 +258,12 @@ type entry struct {
 	sentMono, askedMono time.Duration
 	monoSet, askMono    bool
 	// askLoaded: askedMono is the time of loading, which understates the
-	// age, so a restricted clock cannot tell the ask-by (PQ2).
+	// age, so with no known start the book cannot tell the ask-by (PQ2).
 	askLoaded bool
+	// span is the width of the reading Deadline was dated from, by this
+	// process (spanSet); a loaded deadline's is up to MaxWidth.
+	span    time.Duration
+	spanSet bool
 }
 
 // texted reports whether e's text went out (Sent, from files written
@@ -274,27 +285,61 @@ func (b *Book) Open() bool {
 	return false
 }
 
+// reading is one answer of Config.Interval: true time lies in [lo, hi]
+// (TIM-1). A move that widens waits until lo passes it, and one that
+// narrows fires once hi does. The times the book records are the bound
+// that keeps each move safe: an ask is dated from lo, so its ask-by (a
+// narrowing) is never late; a send, a deadline, a close and a restart
+// grace from hi, so a lapse, the hour's end and a tag's release (each a
+// widening) are never early. The owner is told the deadline from hi too,
+// so a clock the owner reads anywhere in the interval never shows a
+// deadline before the lapse. Only a reading at most MaxWidth wide is
+// dated (ok): a wider one, or one with no known start, runs the book on
+// the monotonic clock (Q15), so a forged far-off carrier time never dates
+// a record that outlives it by more than MaxWidth (Security 1 on #7001).
+// Quiet hours still read a wider span (waitsQuiet).
+type reading struct {
+	lo, hi time.Time
+	dated  bool
+}
+
+func (r reading) ok() bool { return r.dated }
+
+// read takes one reading. An error, a zero end or an inverted interval
+// reads as no reading at all; a zero start, or a width past MaxWidth, as
+// undated.
+func (b *Book) read(ctx context.Context) reading {
+	lo, hi, err := b.cfg.Interval(ctx)
+	if err != nil || hi.IsZero() || !lo.IsZero() && hi.Before(lo) {
+		return reading{}
+	}
+	return reading{lo: lo, hi: hi, dated: !lo.IsZero() && hi.Sub(lo) <= b.cfg.MaxWidth}
+}
+
 // dueLocked reports whether e may be texted: held, never sent, and not
-// past its ask-by. While the clock is restricted the ask-by is read on the
+// past its ask-by. With no known start the ask-by is read on the
 // monotonic clock, and a question whose ask-by cannot be read that way
-// (asked before a restart) waits for trusted time (L3 MUST on #125).
-func (b *Book) dueLocked(e *entry, now time.Time, trusted bool, m time.Duration) bool {
-	if e.State != Held || e.texted() || b.askByPassed(e, now, trusted, m) {
+// (asked before a restart) waits for a known start (L3 MUST on #125).
+func (b *Book) dueLocked(e *entry, r reading, m time.Duration) bool {
+	if e.State != Held || e.texted() || b.askByPassed(e, r, m) {
 		return false
 	}
-	return trusted || e.AskWithin == 0 || e.askMono && !e.askLoaded
+	// Any reading's end bounds true time from above, so an ask-by it has
+	// not passed has not passed (Potency 1 on #7001).
+	return r.ok() || e.AskWithin == 0 || e.askMono && !e.askLoaded || !r.hi.IsZero() && !e.Asked.IsZero()
 }
 
 // askByPassed reports whether e, unsent, is past its ask-by: on the
-// monotonic clock from the ask, or on trusted time from Asked.
-func (b *Book) askByPassed(e *entry, now time.Time, trusted bool, m time.Duration) bool {
+// monotonic clock from the ask, or once the interval's end passes it from
+// Asked (a narrowing, TIM-1).
+func (b *Book) askByPassed(e *entry, r reading, m time.Duration) bool {
 	if e.AskWithin == 0 {
 		return false
 	}
 	if e.askMono && !e.askLoaded && m-e.askedMono >= e.AskWithin {
 		return true
 	}
-	return trusted && e.pastAskBy(now)
+	return !r.hi.IsZero() && e.pastAskBy(r.hi) // any reading's end, dated or wide (Potency 1 on #7001)
 }
 
 func (e *entry) pastAskBy(now time.Time) bool {
@@ -332,16 +377,18 @@ type sending struct {
 // send is one owner text, kept an hour for pacing (CH-15). Others are
 // the askers of further questions that shared it (PQ1).
 type send struct {
-	At     time.Time `json:"at"` // zero for a text sent while restricted
+	At     time.Time `json:"at"` // zero for a text sent with no known start; else the interval's end
 	Asker  string    `json:"asker"`
 	Others []string  `json:"others,omitempty"`
 	// Chat marks a text sent in an open task chat: conversation, so it
 	// counts only toward MaxSendsPerHour (CH-15, #2363).
 	Chat bool `json:"chat,omitempty"`
 	// mono is Mono at the text, or at loading (monoSet), so pacing holds
-	// while the clock is restricted (PQ4).
+	// with no known start (PQ4).
 	mono    time.Duration
 	monoSet bool
+	// span is the width of the reading At came from.
+	span time.Duration
 }
 
 // Book holds the box's questions.
@@ -363,7 +410,7 @@ type Book struct {
 	sends                       []send
 	sending                     *sending
 	// loaded is set when questions came from disk; grace, set at the first
-	// trusted tick after that, is when lapsing resumes, so owner replies
+	// tick with a known start after that, is when lapsing resumes, so owner replies
 	// the carrier queued while the box was down arrive first.
 	loaded bool
 	grace  time.Time
@@ -376,8 +423,8 @@ type Book struct {
 
 // New opens a Book, loading Config.Path if it exists.
 func New(cfg Config) (*Book, error) {
-	if cfg.Send == nil || cfg.Now == nil {
-		return nil, errors.New("question: Send and Now are required")
+	if cfg.Send == nil || cfg.Interval == nil {
+		return nil, errors.New("question: Send and Interval are required")
 	}
 	def := func(d *time.Duration, v time.Duration) {
 		if *d <= 0 {
@@ -394,6 +441,7 @@ func New(cfg Config) (*Book, error) {
 	def(&cfg.RestartGrace, DefaultRestartGrace)
 	def(&cfg.Keep, DefaultKeep)
 	def(&cfg.AgedAfter, DefaultAgedAfter)
+	def(&cfg.MaxWidth, DefaultMaxWidth)
 	defi(&cfg.PerAsker, DefaultPerAsker)
 	defi(&cfg.MaxOpen, DefaultMaxOpen)
 	defi(&cfg.SendsPerHour, DefaultSendsPerHour)
@@ -444,8 +492,12 @@ func New(cfg Config) (*Book, error) {
 			if e.State == Held && !e.texted() {
 				e.askedMono, e.askMono, e.askLoaded = m, true, true
 			}
-			if e.State == Waiting && e.Deadline.IsZero() {
-				e.sentMono, e.monoSet = m, true // texted while restricted
+			if e.State == Waiting {
+				// Every waiting question, dated or not, runs its wait again
+				// on the monotonic clock from loading, so one dated before a
+				// reboot still defaults if no reading is dated this boot
+				// (L3 delta on #7001); its span is unknown (MaxWidth).
+				e.sentMono, e.monoSet, e.spanSet = m, true, false
 			}
 		}
 		for i := range b.sends {
@@ -790,7 +842,7 @@ func (b *Book) Ask(ctx context.Context, asker, req string, s Spec) (Status, erro
 	if err != nil {
 		return Status{}, err
 	}
-	now, clockErr := b.cfg.Now(ctx)
+	now := b.read(ctx)
 	b.mu.Lock()
 	if e := b.findLocked(asker, req); e != nil {
 		b.mu.Unlock()
@@ -819,8 +871,8 @@ func (b *Book) Ask(ctx context.Context, asker, req string, s Spec) (Status, erro
 	}
 	e := &entry{ID: id, Asker: asker, Req: req, Text: s.Text, Default: s.Default, Choices: s.Choices, Wait: s.Wait,
 		AskWithin: s.AskWithin, State: Held}
-	if clockErr == nil {
-		e.Asked = now // else the first trusted tick sets it
+	if now.ok() {
+		e.Asked = now.lo // else the first tick with a known start sets it
 	}
 	e.askedMono, e.askMono = b.cfg.Mono(), true
 	b.qs = append(b.qs, e)
@@ -917,7 +969,8 @@ func (b *Book) byIDLocked(id string) *entry {
 // Status reports asker's question by request ID. Before it returns text
 // the owner wrote, it raises machine's label (Config.Reveal).
 func (b *Book) Status(ctx context.Context, asker, req, machine string) (Status, error) {
-	now, clockErr := b.cfg.Now(ctx)
+	now := b.read(ctx)
+	clockErr := !now.ok()
 	b.mu.Lock()
 	e := b.findLocked(asker, req)
 	if e == nil {
@@ -925,14 +978,14 @@ func (b *Book) Status(ctx context.Context, asker, req, machine string) (Status, 
 		return Status{}, ErrNotFound
 	}
 	st := Status{ID: e.ID, State: e.State, Default: e.Default, Late: e.Late}
-	counting := e.State == Waiting && e.monoSet // the wait runs on while restricted (PQ4)
+	counting := e.State == Waiting && e.monoSet // the wait runs on with no known start (PQ4)
 	switch e.State {
 	case Held:
 		st.Reason = "not texted yet (pacing, quiet hours, or too many recent questions: it waits for older ones to clear); the deadline starts when the owner is texted"
 	case Waiting:
 		st.Deadline = e.Deadline
-		if st.Deadline.IsZero() && clockErr == nil {
-			st.Deadline = now.Add(e.Wait - (b.cfg.Mono() - e.sentMono)) // texted while restricted (PQ4)
+		if st.Deadline.IsZero() && !clockErr {
+			st.Deadline = now.hi.Add(e.Wait - (b.cfg.Mono() - e.sentMono)) // texted with no known start (PQ4)
 		}
 	case Answered:
 		st.Answer, st.FromOwner = e.Answer, true
@@ -943,9 +996,9 @@ func (b *Book) Status(ctx context.Context, asker, req, machine string) (Status, 
 	}
 	b.mu.Unlock()
 	switch {
-	case clockErr != nil && counting:
+	case clockErr && counting:
 		st.Reason = "the clock is being checked; the wait the owner was given still runs"
-	case clockErr != nil && (st.State == Held || st.State == Waiting):
+	case clockErr && (st.State == Held || st.State == Waiting):
 		st.State, st.Deadline = Held, time.Time{}
 		st.Reason = "the clock is being checked; the default waits until it is"
 	}
@@ -969,7 +1022,7 @@ func (b *Book) Status(ctx context.Context, asker, req, machine string) (Status, 
 // and the hourly budget allows (CH-15). One text carries up to MaxPerText
 // questions that fit in it together (PQ1), so the budget counts texts,
 // not questions. A question's wait starts when its text is sent; a failed
-// text leaves them all held. While the clock is restricted, texts still
+// text leaves them all held. With no known start, texts still
 // go out, giving the wait ("within 2 hours") instead of a clock time, and
 // pacing and the wait run on the monotonic clock (PQ4); with quiet hours
 // configured nothing is texted then, since they cannot be told.
@@ -977,21 +1030,20 @@ func (b *Book) sendDue(ctx context.Context) {
 	b.sendMu.Lock()
 	defer b.sendMu.Unlock()
 	for {
-		// A cancelled ctx is not a restricted clock: Now fails with
+		// A cancelled ctx is not a missing start: Interval fails with
 		// ctx.Err, and texting then would give no deadline (#1564). The
-		// ctx can end during Now, so it is checked again after.
+		// ctx can end during Interval, so it is checked again after.
 		if ctx.Err() != nil {
 			return
 		}
-		now, err := b.cfg.Now(ctx)
+		now := b.read(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		trusted := err == nil
 		// In an open task chat a question is conversation: neither quiet
 		// hours nor the hour's limit hold it (CH-15, #2363).
 		chat := b.cfg.Chat != nil && b.cfg.Chat()
-		if !chat && b.waitsQuiet(now, trusted) {
+		if !chat && b.waitsQuiet(now) {
 			return
 		}
 		m := b.cfg.Mono()
@@ -1000,7 +1052,7 @@ func (b *Book) sendDue(ctx context.Context) {
 		recent := map[string]bool{}
 		counted := 0
 		for _, t := range b.sends {
-			if b.withinHour(t, now, trusted, m) {
+			if b.withinHour(t, now, m) {
 				keep = append(keep, t)
 				if !t.Chat {
 					counted++
@@ -1019,12 +1071,12 @@ func (b *Book) sendDue(ctx context.Context) {
 		if len(b.sends) < b.cfg.MaxSendsPerHour && (chat || counted < b.perHour()) {
 			for tier := range 3 {
 				for _, q := range b.qs {
-					if !b.dueLocked(q, now, trusted, m) || !b.mayTextLocked(q.Asker, nil) {
+					if !b.dueLocked(q, now, m) || !b.mayTextLocked(q.Asker, nil) {
 						continue
 					}
 					t := 2
 					switch {
-					case b.heldFor(q, now, trusted, m) >= b.cfg.AgedAfter:
+					case b.heldFor(q, now, m) >= b.cfg.AgedAfter:
 						t = 0
 					case !recent[q.Asker]:
 						t = 1
@@ -1040,12 +1092,12 @@ func (b *Book) sendDue(ctx context.Context) {
 			return
 		}
 		by := func(q *entry) string {
-			if trusted {
-				return "by " + b.clock(now, now.Add(q.Wait))
+			if now.ok() {
+				return "by " + b.clock(now.hi, now.hi.Add(q.Wait))
 			}
 			return "within " + waitWords(q.Wait)
 		}
-		aged := b.heldFor(batch[0], now, trusted, m) >= b.cfg.AgedAfter
+		aged := b.heldFor(batch[0], now, m) >= b.cfg.AgedAfter
 		// The first goes alone if need be; the rest join while the text
 		// still fits and is not withheld as secret-shaped (CH-19).
 		text := b.renderBy(batch[0], by(batch[0]))
@@ -1064,8 +1116,8 @@ func (b *Book) sendDue(ctx context.Context) {
 		}
 		batch = batch[:n]
 		s := send{Asker: batch[0].Asker, Chat: chat, mono: m, monoSet: true}
-		if trusted {
-			s.At = now
+		if now.ok() {
+			s.At, s.span = now.hi, now.hi.Sub(now.lo)
 		}
 		var ids []string
 		for _, e := range batch {
@@ -1108,7 +1160,7 @@ func (b *Book) sendDue(ctx context.Context) {
 		b.mu.Lock()
 		for _, e := range batch {
 			// How long questions wait for a text, to tune AgedAfter (PQ5).
-			b.cfg.Logf("question %s texted after %s held", e.ID, b.heldFor(e, now, trusted, m).Round(time.Minute))
+			b.cfg.Logf("question %s texted after %s held", e.ID, b.heldFor(e, now, m).Round(time.Minute))
 		}
 		b.sending = nil
 		b.textedLocked(batch, s)
@@ -1118,15 +1170,16 @@ func (b *Book) sendDue(ctx context.Context) {
 	}
 }
 
-// textedLocked books batch as texted by s: at s.At when the clock was
-// trusted, else on the monotonic clock until a trusted tick dates it
-// (PQ4).
+// textedLocked books batch as texted by s: at s.At, the interval's end,
+// when it had a known start, else on the monotonic clock until a tick
+// with one dates it (PQ4).
 func (b *Book) textedLocked(batch []*entry, s send) {
 	for _, e := range batch {
 		if e.State == Held { // the owner may have answered meanwhile
 			e.State = Waiting
 			if !s.At.IsZero() {
 				e.Deadline = s.At.Add(e.Wait)
+				e.span, e.spanSet = s.span, true
 			}
 		}
 		e.Texted, e.sentMono, e.monoSet = true, s.mono, true
@@ -1146,43 +1199,55 @@ func (b *Book) perHour() int {
 }
 
 // waitsQuiet reports whether questions wait for quiet hours to end
-// (CH-15): at a trusted now, inside them; while restricted, whenever the
-// owner set any, since the time cannot tell (PQ4). Needs only sendMu.
-func (b *Book) waitsQuiet(now time.Time, trusted bool) bool {
-	if b.cfg.Quiet == nil {
+// (CH-15): while any minute of the interval is inside them, since their
+// end is a widening and their start a narrowing (TIM-1). Quiet hours are
+// whole minutes (owner Pacing), so a reading each minute sees every
+// window. A reading with no known start, or a day or more wide, cannot
+// place quiet hours at all, and waits for none: a question channel held
+// until the clocks agree is worse than a text in quiet hours (#7001 round
+// cap; question Q9). Needs only sendMu.
+func (b *Book) waitsQuiet(now reading) bool {
+	if b.cfg.Quiet == nil || now.lo.IsZero() || now.hi.Sub(now.lo) >= 24*time.Hour {
 		return false
 	}
-	if trusted {
-		return b.cfg.Quiet(now)
+	if b.cfg.Quiet(now.lo) || b.cfg.Quiet(now.hi) {
+		return true
 	}
-	return b.cfg.QuietHours == nil || b.cfg.QuietHours()
+	for t := now.lo.Truncate(time.Minute).Add(time.Minute); t.Before(now.hi); t = t.Add(time.Minute) {
+		if b.cfg.Quiet(t) {
+			return true
+		}
+	}
+	return false
 }
 
-// withinHour reports whether t counts against this hour's texts: on
-// trusted time when both have one, else on the monotonic clock. A loaded
-// send reads as sent at loading, so while restricted it counts for the
-// hour after a restart.
-func (b *Book) withinHour(t send, now time.Time, trusted bool, m time.Duration) bool {
-	if trusted && !t.At.IsZero() {
-		return now.Sub(t.At) < time.Hour
+// withinHour reports whether t counts against this hour's texts: until
+// the interval's start is an hour past t.At (the end of the hour is a
+// widening) when both have a time, else on the monotonic clock. A loaded
+// send reads as sent at loading, so with no known start it counts for
+// the hour after a restart.
+func (b *Book) withinHour(t send, now reading, m time.Duration) bool {
+	if now.ok() && !t.At.IsZero() {
+		return now.lo.Sub(t.At) < time.Hour
 	}
 	return !t.monoSet || m-t.mono < time.Hour
 }
 
 // heldFor is how long q has waited since it was asked: the longer of the
-// monotonic reading and, with a trusted clock, Asked.
-func (b *Book) heldFor(q *entry, now time.Time, trusted bool, m time.Duration) time.Duration {
+// monotonic reading and, with a known start, the interval's start less
+// Asked.
+func (b *Book) heldFor(q *entry, now reading, m time.Duration) time.Duration {
 	var d time.Duration
 	if q.askMono {
 		d = m - q.askedMono
 	}
-	if trusted && !q.Asked.IsZero() {
-		d = max(d, now.Sub(q.Asked))
+	if now.ok() && !q.Asked.IsZero() {
+		d = max(d, now.lo.Sub(q.Asked))
 	}
 	return d
 }
 
-// waitWords renders a wait for a text sent while the clock is restricted:
+// waitWords renders a wait for a text sent with no known start:
 // "2 hours", "1 hour 30 minutes", "45 minutes". Seconds are dropped, so
 // the owner is never given longer than the wait.
 func waitWords(d time.Duration) string {
@@ -1219,7 +1284,7 @@ func (b *Book) clock(now, t time.Time) string {
 }
 
 // renderBy is the owner's text for a question, by being "by 14:30" or,
-// while the clock is restricted, "within 2 hours" (PQ4). It is sent
+// with no known start, "within 2 hours" (PQ4). It is sent
 // through NotifyNow as agent text, whose CH-21 check holds a line that
 // opens with a request ID and ":", so it opens with a word ("Question
 // Q101: ...", #2189).
@@ -1246,13 +1311,17 @@ func clip(s string, n int) string {
 }
 
 // lapseLocked closes e on its default and queues its digest line.
-// A question texted while the clock was restricted and lapsed before it
-// was trusted again has no deadline, so its line gives the wait (PQ4).
+// A question texted with no known start and lapsed before one has no
+// deadline, so its line gives the wait (PQ4).
 func (b *Book) lapseLocked(e *entry, now time.Time) {
 	e.State, e.Closed = Defaulted, now
 	by := "within " + waitWords(e.Wait)
 	if !e.Deadline.IsZero() {
-		by = "by " + b.clock(now, e.Deadline)
+		ref := now
+		if ref.IsZero() { // closed on the monotonic clock, dated later
+			ref = e.Deadline
+		}
+		by = "by " + b.clock(ref, e.Deadline)
 	}
 	b.digest = append(b.digest, fmt.Sprintf(`%s "%s": no reply %s, so I went ahead with "%s".`,
 		e.ID, clip(e.Text, 60), by, e.Default))
@@ -1276,7 +1345,7 @@ func (b *Book) notAskedLocked(e *entry, now time.Time) {
 		return
 	}
 	b.notAskedLines++
-	by := "its ask-by time" // closed while restricted, or asked then
+	by := "its ask-by time" // closed with no known start, or asked then
 	if !now.IsZero() && !e.Asked.IsZero() {
 		by = b.clock(now, e.Asked.Add(e.AskWithin))
 	}
@@ -1284,40 +1353,63 @@ func (b *Book) notAskedLocked(e *entry, now time.Time) {
 		clip(e.Text, 60), by))
 }
 
-// startGraceLocked starts the restart grace at the first trusted time
-// after questions were loaded from disk.
-func (b *Book) startGraceLocked(now time.Time) {
+// startGraceLocked starts the restart grace at the first reading with a known
+// start after questions were loaded from disk.
+func (b *Book) startGraceLocked(now reading) {
 	if b.loaded && b.grace.IsZero() {
-		b.grace = now.Add(b.cfg.RestartGrace)
+		b.grace = now.hi.Add(b.cfg.RestartGrace)
 	}
 }
 
-// monoLapsedLocked reports whether e's wait has run out on the monotonic
-// clock (PQ4). Only a restricted clock relies on it. It needs no restart
-// grace: either e was texted by this process, so no reply to it was
-// queued while the box was down, or it was texted while restricted before
-// a restart and its reading is the time of loading, so its whole wait,
-// at least MinWait and longer than the grace, runs again from there.
-func (b *Book) monoLapsedLocked(e *entry, m time.Duration) bool {
-	return e.State == Waiting && e.monoSet && m-e.sentMono >= e.Wait
+// lapsedLocked reports whether e's deadline and any restart grace have
+// passed by the interval's start: a default on timeout is a widening, so
+// it waits until the earliest true time is past both (TIM-1).
+func (b *Book) lapsedLocked(e *entry, now reading) bool {
+	return now.ok() && !e.Deadline.IsZero() && !now.lo.Before(e.Deadline) && !now.lo.Before(b.grace)
 }
 
-// tickRestricted lapses, on the monotonic clock, the questions whose wait
-// ran out while Now is restricted (PQ4). A deadline set from a trusted
-// time dates the lapse; one texted while restricted has none, and the
-// next trusted tick dates its close.
-func (b *Book) tickRestricted() {
+// monoLapsedLocked reports whether e's wait has run out on the monotonic
+// clock (PQ4). Only a reading with no known start relies on it. It needs no restart
+// grace: either e was texted by this process, so no reply to it was
+// queued while the box was down, or it was texted with no known start before
+// a restart and its reading is the time of loading, so its whole wait,
+// at least MinWait and longer than the grace, runs again from there.
+//
+// A question dated from a reading was told a deadline up to that
+// reading's width past its true send plus wait (MaxWidth for a loaded
+// one), so it lapses this way only that much later, never before the time
+// its text gave (Security R1 on #7001).
+func (b *Book) monoLapsedLocked(e *entry, m time.Duration) bool {
+	wait := e.Wait
+	switch {
+	case e.Deadline.IsZero():
+	case e.spanSet:
+		wait += e.span
+	default:
+		wait += b.cfg.MaxWidth
+	}
+	return e.State == Waiting && e.monoSet && m-e.sentMono >= wait
+}
+
+// tickNoStart lapses, on the monotonic clock, the questions whose wait
+// ran out while the interval has no known start (PQ4). A deadline set
+// from a known start dates the lapse; one texted with none has none, and
+// the next tick with a known start dates its close.
+func (b *Book) tickNoStart(now reading) {
 	m := b.cfg.Mono()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	changed := false
 	for _, e := range b.qs {
 		if b.monoLapsedLocked(e, m) {
-			b.lapseLocked(e, e.Deadline)
+			// Closed undated: the next dated tick dates it, so a late reply
+			// never names the old deadline as when it went ahead (UX 2 on
+			// #7001).
+			b.lapseLocked(e, time.Time{})
 			changed = true
 		}
-		if e.State == Held && !e.texted() && b.askByPassed(e, time.Time{}, false, m) {
-			b.notAskedLocked(e, time.Time{}) // the next trusted tick dates its close
+		if e.State == Held && !e.texted() && b.askByPassed(e, now, m) {
+			b.notAskedLocked(e, time.Time{}) // the next tick with a known start dates its close
 			changed = true
 		}
 	}
@@ -1327,29 +1419,30 @@ func (b *Book) tickRestricted() {
 	}
 }
 
-// dateLocked gives a question texted while Now was restricted, so with no
-// deadline, its Sent and Deadline from the monotonic clock, now that now
-// is trusted (PQ4). It reports whether it changed e.
-func (b *Book) dateLocked(e *entry, now time.Time, m time.Duration) bool {
+// dateLocked gives a question texted with no known start, so with no
+// deadline, its Sent and Deadline from the monotonic clock back from the
+// interval's end, now that it has a start (PQ4). It reports whether it changed e.
+func (b *Book) dateLocked(e *entry, now reading, m time.Duration) bool {
 	if e.State != Waiting || !e.Deadline.IsZero() {
 		return false
 	}
-	e.Sent = now.Add(-(m - e.sentMono))
+	e.Sent = now.hi.Add(-(m - e.sentMono))
 	e.Deadline = e.Sent.Add(e.Wait)
+	e.span, e.spanSet = now.hi.Sub(now.lo), true
 	return true
 }
 
 // Tick lapses questions past their deadline, drops old closed ones, and
-// texts held ones. With the clock restricted it lapses only texted
+// texts held ones. With no known start it lapses only texted
 // questions whose wait ran out on the monotonic clock, and texts held
 // ones with their wait instead of a time (PQ4).
 func (b *Book) Tick(ctx context.Context) {
-	now, err := b.cfg.Now(ctx)
-	if ctx.Err() != nil { // a cancelled ctx is not a restricted clock (#1564)
+	now := b.read(ctx)
+	if ctx.Err() != nil { // a cancelled ctx is not a missing start (#1564)
 		return
 	}
-	if err != nil {
-		b.tickRestricted()
+	if !now.ok() {
+		b.tickNoStart(now)
 		b.sendDue(ctx)
 		return
 	}
@@ -1362,26 +1455,26 @@ func (b *Book) Tick(ctx context.Context) {
 		if b.dateLocked(e, now, m) {
 			changed = true
 		}
-		if e.State == Waiting && !now.Before(e.Deadline) && !now.Before(b.grace) {
-			b.lapseLocked(e, now)
+		if e.State == Waiting && b.lapsedLocked(e, now) {
+			b.lapseLocked(e, now.hi)
 			changed = true
 		}
 		if e.State == Held && !e.texted() {
-			if e.Asked.IsZero() { // asked while the clock was restricted
-				e.Asked, changed = now, true
+			if e.Asked.IsZero() { // asked with no known start
+				e.Asked, changed = now.lo, true
 				if e.askMono && !e.askLoaded {
-					e.Asked = now.Add(-(m - e.askedMono))
+					e.Asked = now.lo.Add(-(m - e.askedMono))
 				}
 			}
-			if b.askByPassed(e, now, true, m) {
-				b.notAskedLocked(e, now)
+			if b.askByPassed(e, now, m) {
+				b.notAskedLocked(e, now.hi)
 				changed = true
 			}
 		}
 		if !e.open() && e.Closed.IsZero() {
-			e.Closed, changed = now, true // answered while the clock was restricted
+			e.Closed, changed = now.hi, true // answered with no known start
 		}
-		if !e.open() && now.Sub(e.Closed) > b.cfg.Keep {
+		if !e.open() && now.lo.Sub(e.Closed) > b.cfg.Keep {
 			changed = true
 			continue
 		}
@@ -1487,7 +1580,7 @@ func (b *Book) Answer(ctx context.Context, text string) (reply string, ok bool) 
 	if len(f) == 0 {
 		return "", false
 	}
-	now, clockErr := b.cfg.Now(ctx)
+	now := b.read(ctx)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var e *entry
@@ -1521,18 +1614,18 @@ func (b *Book) Answer(ctx context.Context, text string) (reply string, ok bool) 
 		b.save("refused answer")
 		return "Codes and keys are only for me, so that answer was not passed on. Write it another way, without codes or keys.", true
 	}
-	if clockErr == nil {
+	if now.ok() {
 		b.startGraceLocked(now)
-		// A question texted while restricted has no deadline until the
-		// next trusted tick; a zero one never reads as passed (#1564).
+		// A question texted with no known start has no deadline until
+		// the next tick with one; a zero one never reads as passed (#1564).
 		if b.dateLocked(e, now, b.cfg.Mono()) {
 			b.save("answer")
 		}
 	}
-	if e.State == Waiting && clockErr == nil && !now.Before(e.Deadline) && !now.Before(b.grace) {
-		b.lapseLocked(e, now) // the deadline passed before the timer ran
-	} else if clockErr != nil && b.monoLapsedLocked(e, b.cfg.Mono()) {
-		b.lapseLocked(e, e.Deadline) // likewise, counted on the monotonic clock
+	if e.State == Waiting && now.ok() && b.lapsedLocked(e, now) {
+		b.lapseLocked(e, now.hi) // the deadline passed before the timer ran
+	} else if !now.ok() && b.monoLapsedLocked(e, b.cfg.Mono()) {
+		b.lapseLocked(e, time.Time{}) // likewise, counted on the monotonic clock; dated later
 	}
 	switch e.State {
 	case Answered:
@@ -1545,7 +1638,11 @@ func (b *Book) Answer(ctx context.Context, text string) (reply string, ok bool) 
 		}
 		at := ""
 		if !e.Closed.IsZero() {
-			at = " at " + b.clock(now, e.Closed)
+			ref := e.Closed
+			if now.ok() {
+				ref = now.hi
+			}
+			at = " at " + b.clock(ref, e.Closed)
 		}
 		return fmt.Sprintf("Too late for %s: I went ahead with \"%s\"%s. Your answer is passed on.",
 			e.ID, e.Default, at), true
@@ -1570,8 +1667,8 @@ func (b *Book) Answer(ctx context.Context, text string) (reply string, ok bool) 
 		ans = pick
 	}
 	e.State, e.Answer, e.FromOwner = Answered, ans, true
-	if clockErr == nil {
-		e.Closed = now
+	if now.ok() {
+		e.Closed = now.hi
 	}
 	if err := b.persist(); err != nil {
 		e.State, e.Answer, e.FromOwner, e.Closed = Held, "", false, time.Time{}

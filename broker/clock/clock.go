@@ -18,8 +18,8 @@
 // confirmed, or, before any carrier time this boot, the first check after
 // NTP synced. A wall clock that has moved from the anchor by more than the
 // tolerance against the boot clock, with no carrier reading to confirm it,
-// is held: Guard.Now answers
-// the anchor carried forward on the monotonic clock, not the moved clock.
+// is held: the interval is built on the anchor carried forward on the
+// monotonic clock, not the moved clock.
 // So a spoofed NTP step, or many small ones, never becomes the answer
 // without the carrier's word.
 //
@@ -27,8 +27,8 @@
 // wall clock has moved against the monotonic clock since then, or when the
 // last check is stale and no Run loop keeps it fresh. With one source or
 // none the box keeps working on its own clock (DEP-2, DEP-4: offline is
-// normal). Guard.Now, which refuses a time while plain sources disagree,
-// stays only for callers not yet on the interval (broker/question).
+// normal). There is no restricted mode: every caller reads the interval
+// (Interval, Earliest, Latest), which answers in every state (TIM-1).
 //
 // The package holds no credential and makes no network call; the carrier
 // source is the modem driver's (at.Modem.NetworkTime).
@@ -119,12 +119,6 @@ type Status struct {
 	Authenticated bool
 }
 
-// Restricted reports that plain sources disagree, for Guard.Now's callers
-// not yet on the interval, and for nothing else: whether a disagreement is
-// in force is State == Disagree (L3 blocker 1 on #5754). A disagreement with authenticated network time
-// is an outlier carrier and restricts nothing.
-func (s Status) Restricted() bool { return s.State == Disagree && !s.Authenticated }
-
 // widthUnknown: the disagreement came from an unreadable state file and no
 // carrier time has been read since (a carrier disagreement always has a skew
 // past the tolerance), and this check has no converged NTS to outrank it.
@@ -134,8 +128,6 @@ func (s Status) widthUnknown() bool {
 }
 
 var (
-	// ErrRestricted is returned by Now while plain sources disagree.
-	ErrRestricted = errors.New("clock: box time and carrier time disagree; time-sensitive checks are held")
 	// ErrNoNetworkTime is what a carrier source returns when the network
 	// has sent no time.
 	ErrNoNetworkTime = errors.New("clock: no carrier network time")
@@ -240,11 +232,11 @@ func zoneLike(skew time.Duration) bool {
 }
 
 // IntervalLine is the status for the owner's STATUS reply, with times in
-// loc: Line, with a disagreement told as the moves its interval delays and
-// how it lifts (LOG-8, TIM-1).
+// loc, a disagreement told as the moves its interval delays and how it
+// lifts (LOG-8, TIM-1).
 func (s Status) IntervalLine(loc *time.Location) string {
 	if s.State != Disagree {
-		return s.Line(loc)
+		return s.otherLine(loc)
 	}
 	since := s.Since.In(loc).Format("15:04")
 	switch {
@@ -258,21 +250,12 @@ func (s Status) IntervalLine(loc *time.Location) string {
 	return fmt.Sprintf("Time check: box and phone network differ by %s since %s, so holds and timeouts end by both clocks and expiries by either, until they agree. Nothing to do.", about(s.Skew), since)
 }
 
-// Line is the restricted mode's STATUS line, kept only until agentosd's
-// STATUS line moves to IntervalLine (#5279).
-func (s Status) Line(loc *time.Location) string {
-	if !s.Verified && s.State != Disagree && s.State != Held {
+// otherLine is IntervalLine for every state but Disagree.
+func (s Status) otherLine(loc *time.Location) string {
+	if !s.Verified && s.State != Held {
 		return fmt.Sprintf("Time check: not confirmed since start at %s (waiting for network or phone-network time). Nothing to do.", s.Start.In(loc).Format("15:04"))
 	}
 	switch s.State {
-	case Disagree:
-		if s.Authenticated {
-			return s.IntervalLine(loc) // never "restricted" while Now answers (UX 1 on #5754)
-		}
-		if s.Skew == 0 {
-			return fmt.Sprintf("Time check: restricted since %s (saved check unreadable; waiting for phone-network time).", s.Since.In(loc).Format("15:04"))
-		}
-		return fmt.Sprintf("Time check: restricted since %s (box and phone network differ by %s).", s.Since.In(loc).Format("15:04"), about(s.Skew))
 	case Held:
 		return fmt.Sprintf("Time check: box clock held since %s (it jumped by %s, unconfirmed).", s.Since.In(loc).Format("15:04"), about(s.Skew))
 	case Agreed:
@@ -673,7 +656,7 @@ func (g *Guard) check(ctx context.Context) Status {
 	// carrier time agreeing (carrier time alone is only a tie-break,
 	// security T4), with a box clock at or after the floor, since either
 	// can be forged on path (security R1, L3 on #177); never while
-	// restricted or held.
+	// plain sources disagree or held.
 	aboveFloor := g.floor.IsZero() || !now.Before(g.floor.Add(-g.cfg.Tolerance))
 	carrierOK := have && (s.State == CarrierOnly || s.State == Agreed) && aboveFloor
 	syncOK := nts || synced && aboveFloor
@@ -792,20 +775,6 @@ func (g *Guard) Status() Status {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.status
-}
-
-// Now is the box clock (the held time while held), or ErrRestricted while
-// plain sources disagree. It stays only for callers not yet on the interval
-// (broker/question); a time-due move reads Earliest or Latest instead.
-func (g *Guard) Now(ctx context.Context) (time.Time, error) {
-	now, s := g.refresh(ctx)
-	if err := ctx.Err(); err != nil {
-		return time.Time{}, err
-	}
-	if s.Restricted() {
-		return time.Time{}, ErrRestricted
-	}
-	return now, nil
 }
 
 // Interval is the credible interval from one check (TIM-1): the box clock

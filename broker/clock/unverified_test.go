@@ -81,7 +81,7 @@ func TestHW8UnverifiedClockIsBoundedByTheFloor(t *testing.T) {
 	if et, _ := g.Earliest(bg); !et.Equal(floor.Add(-5 * time.Hour)) {
 		t.Errorf("Earliest = %v, want the box clock", et)
 	}
-	if now, err := g.Now(bg); err != nil || !now.Equal(floor.Add(-5*time.Hour)) {
+	if now, err := boxNow(g, bg); err != nil || !now.Equal(floor.Add(-5*time.Hour)) {
 		t.Errorf("Now = %v, %v: the floor never steps or restricts the clock", now, err)
 	}
 
@@ -466,24 +466,24 @@ func TestHW8LearnsTheRTCOffset(t *testing.T) {
 }
 
 // UX-H1b-1: STATUS says the clock is not confirmed yet, in the Time check
-// family, until verified; a restriction keeps its own wording.
+// family, until verified; a disagreement keeps its own wording.
 func TestHW8StatusLineWhileUnverified(t *testing.T) {
 	r := newRig()
 	r.synced, r.carrier = false, time.Time{}
 	r.mono = 90 * time.Minute // booted at 02:30 UTC
 	g := r.guard(t, nil)
 	want := "Time check: not confirmed since start at 04:30 (waiting for network or phone-network time). Nothing to do."
-	if got := g.Status().Line(time.FixedZone("x", 2*3600)); got != want {
+	if got := g.Status().IntervalLine(time.FixedZone("x", 2*3600)); got != want {
 		t.Fatalf("before a check: %q", got)
 	}
 	g.Check(bg)
-	if got := g.Status().Line(time.FixedZone("x", 2*3600)); got != want {
+	if got := g.Status().IntervalLine(time.FixedZone("x", 2*3600)); got != want {
 		t.Fatalf("after a check: %q", got)
 	}
 	r.carrier = r.wall.Add(3 * time.Hour)
 	g.Check(bg)
-	if got := g.Status().Line(time.UTC); !strings.HasPrefix(got, "Time check: restricted since") {
-		t.Fatalf("restricted: %q", got)
+	if got := g.Status().IntervalLine(time.UTC); !strings.HasPrefix(got, "Time check: box and phone network differ by") {
+		t.Fatalf("disagreeing: %q", got)
 	}
 }
 
@@ -524,7 +524,7 @@ func TestTIM1FarReferenceIsNotAuthenticated(t *testing.T) {
 		r.setCarrier(r.wall.Add(5 * time.Hour))
 		g = r.guard(t, edit)
 		lo, hi, s := g.Interval(bg)
-		if s.State != Disagree || s.Authenticated || !s.Restricted() {
+		if s.State != Disagree || s.Authenticated || !restricted(s) {
 			t.Fatalf("%d years: status = %+v", years, s)
 		}
 		wantSpan(t, "far reference", lo, hi, r.wall, r.wall.Add(5*time.Hour))

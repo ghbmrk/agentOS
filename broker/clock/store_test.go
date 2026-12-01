@@ -79,7 +79,7 @@ func TestTIM1StaleTempReplaced(t *testing.T) {
 	r.carrier = time.Time{}
 	r.mu.Unlock()
 	g := r.guard(t, func(c *Config) { c.StatePath = path })
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("after restart: %v", err)
 	}
 }
@@ -144,8 +144,8 @@ func TestTIM1SaveCrashLeavesOneWholeForm(t *testing.T) {
 		carrier := r.carrier
 		r.carrier = time.Time{}
 		r.mu.Unlock()
-		_, err = r.guard(t, func(c *Config) { c.StatePath = path }).Now(bg)
-		if got := errors.Is(err, ErrRestricted); got != (step < rename) {
+		_, err = boxNow(r.guard(t, func(c *Config) { c.StatePath = path }), bg)
+		if got := errors.Is(err, errRestricted); got != (step < rename) {
 			t.Fatalf("step %d: restart restricted = %v (%v)", step, got, err)
 		}
 		r.mu.Lock()

@@ -51,7 +51,7 @@ func nonHoldingSend(v ast.Expr, want string) bool {
 // an uncounted question would follow any owner text, not task chat
 // (#2372).
 var selfPacing = map[string]map[string]string{
-	"question.Config": {"Quiet": "questionQuiet", "QuietHours": "questionQuietHours", "Chat": "questionChatting"},
+	"question.Config": {"Quiet": "questionQuiet", "Chat": "questionChatting"},
 }
 
 // ownerSettings names, per config type, the fields that must read an

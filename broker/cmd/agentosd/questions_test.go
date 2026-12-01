@@ -152,6 +152,8 @@ func TestStatusShowsAnUnreadableClockRestriction(t *testing.T) {
 func TestClockLineOnlyForExceptions(t *testing.T) {
 	t.Run("TIM1StatusLineIsTheInterval", tim1StatusLineIsTheInterval)
 	t.Run("TIM1NoGuardLineNamesNoRestrictedMode", tim1NoGuardLineNamesNoRestrictedMode)
+	t.Run("TIM1QuestionClockIsTheInterval", tim1QuestionClockIsTheInterval)
+	t.Run("TIM1UnverifiedBootStillDefaults", tim1UnverifiedBootStillDefaults)
 	if l := clockLine(clock.Status{State: clock.Agreed}, time.UTC); l != "" {
 		t.Fatalf("agreed: %q", l)
 	}

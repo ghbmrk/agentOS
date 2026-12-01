@@ -107,13 +107,13 @@ func TestTIM1NetworkAndCarrierAgree(t *testing.T) {
 	r.carrier = r.carrier.Add(90 * time.Second) // within tolerance
 	g := r.guard(t, nil)
 	s := g.Check(bg)
-	if s.State != Agreed || s.Restricted() {
+	if s.State != Agreed || restricted(s) {
 		t.Fatalf("status = %+v, want agreed", s)
 	}
 	if s.Skew != -90*time.Second {
 		t.Fatalf("skew = %v, want -90s (box behind carrier)", s.Skew)
 	}
-	now, err := g.Now(bg)
+	now, err := boxNow(g, bg)
 	if err != nil || !now.Equal(r.wall) {
 		t.Fatalf("Now = %v, %v", now, err)
 	}
@@ -128,11 +128,11 @@ func TestTIM1LargeDisagreementRestricts(t *testing.T) {
 		r.carrier = r.carrier.Add(skew)
 		g := r.guard(t, nil)
 		s := g.Check(bg)
-		if s.State != Disagree || !s.Restricted() {
+		if s.State != Disagree || !restricted(s) {
 			t.Fatalf("skew %v: status = %+v, want restricted", skew, s)
 		}
-		if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
-			t.Fatalf("skew %v: Now err = %v, want ErrRestricted", skew, err)
+		if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
+			t.Fatalf("skew %v: Now err = %v, want errRestricted", skew, err)
 		}
 		if len(r.sent()) != 1 {
 			t.Fatalf("skew %v: texts = %q, want one", skew, r.sent())
@@ -145,7 +145,7 @@ func TestTIM1RestrictedEvenWhenNTPUnsynced(t *testing.T) {
 	r := newRig()
 	r.synced = false
 	g := r.guard(t, nil)
-	if s := g.Check(bg); s.State != CarrierOnly || s.Restricted() {
+	if s := g.Check(bg); s.State != CarrierOnly || restricted(s) {
 		t.Fatalf("status = %+v, want carrier only", s)
 	}
 	r.step(-2 * time.Hour)
@@ -158,11 +158,11 @@ func TestTIM1OneSourceIsNotRestricted(t *testing.T) {
 	r := newRig()
 	r.carrier = time.Time{} // carrier sends no network time
 	g := r.guard(t, nil)
-	if s := g.Check(bg); s.State != NetworkOnly || s.Restricted() {
+	if s := g.Check(bg); s.State != NetworkOnly || restricted(s) {
 		t.Fatalf("status = %+v, want network only", s)
 	}
 	r.synced = false
-	if s := g.Check(bg); s.State != Unchecked || s.Restricted() {
+	if s := g.Check(bg); s.State != Unchecked || restricted(s) {
 		t.Fatalf("status = %+v, want unchecked", s)
 	}
 	// No modem at all.
@@ -195,7 +195,7 @@ func TestTIM1RecoveryLiftsRestrictionAndTellsOwner(t *testing.T) {
 		t.Fatalf("status = %+v", s)
 	}
 	// The restriction lifts at once; the all-clear waits for AgreeAfter.
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.sent()) != 1 {
@@ -267,13 +267,13 @@ func TestTIM1WallJumpForcesRecheck(t *testing.T) {
 	reads := r.reads
 	// No jump: Now answers from the last check without asking the modem.
 	r.advance(time.Minute)
-	if _, err := g.Now(bg); err != nil || r.reads != reads {
+	if _, err := boxNow(g, bg); err != nil || r.reads != reads {
 		t.Fatalf("err %v, reads %d -> %d", err, reads, r.reads)
 	}
 	// Someone steps the box clock back a day (a spoofed NTP answer, say):
 	// the next time-sensitive answer is refused, not given from the old check.
 	r.step(-24 * time.Hour)
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("after jump: err = %v", err)
 	}
 	if r.reads != reads+1 {
@@ -293,7 +293,7 @@ func TestTIM1NTPFirstSyncStepIsAcceptedWhenCarrierAgrees(t *testing.T) {
 	}
 	r.synced = true
 	r.step(48 * time.Hour)
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatalf("after NTP step: %v", err)
 	}
 	if s := g.Status(); s.State != Agreed {
@@ -305,7 +305,7 @@ func TestTIM1NowChecksFirstWhenNeverChecked(t *testing.T) {
 	r := newRig()
 	r.carrier = r.carrier.Add(-time.Hour)
 	g := r.guard(t, nil)
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -316,7 +316,7 @@ func TestTIM1StaleCheckIsRepeated(t *testing.T) {
 	g.Check(bg)
 	reads := r.reads
 	r.advance(DefaultInterval + time.Second)
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatal(err)
 	}
 	if r.reads != reads+1 {
@@ -400,7 +400,7 @@ func TestTIM1RunTicksWithoutATickChannel(t *testing.T) {
 	<-done
 	reads := r.readCount()
 	r.advance(time.Hour)
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatal(err)
 	}
 	if r.readCount() == reads {
@@ -459,7 +459,7 @@ func TestTIM1LosingTheCarrierDoesNotLiftRestriction(t *testing.T) {
 	if s := g.Check(bg); s.State != Disagree {
 		t.Fatalf("status = %+v, want still restricted", s)
 	}
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("err = %v", err)
 	}
 	if len(r.sent()) != 1 {
@@ -470,19 +470,19 @@ func TestTIM1LosingTheCarrierDoesNotLiftRestriction(t *testing.T) {
 func TestTIM1StatusLine(t *testing.T) {
 	r := newRig()
 	g := r.guard(t, nil)
-	if got := g.Status().Line(time.UTC); !strings.HasPrefix(got, "Time check: not confirmed since start at 04:00") {
+	if got := g.Status().IntervalLine(time.UTC); !strings.HasPrefix(got, "Time check: not confirmed since start at 04:00") {
 		t.Fatalf("line = %q", got)
 	}
 	g.Check(bg)
-	if got := g.Status().Line(time.UTC); !strings.Contains(got, "agree") {
+	if got := g.Status().IntervalLine(time.UTC); !strings.Contains(got, "agree") {
 		t.Fatalf("line = %q", got)
 	}
 	r.carrier = r.carrier.Add(-3 * time.Hour)
 	g.Check(bg) // restricted at 04:00 UTC
 	r.advance(10 * time.Minute)
 	g.Check(bg)
-	got := g.Status().Line(time.FixedZone("x", 2*3600))
-	if got != "Time check: restricted since 06:00 (box and phone network differ by about 3 hours)." {
+	got := g.Status().IntervalLine(time.FixedZone("x", 2*3600))
+	if got != "Time check: box and phone network differ by about 3 hours since 06:00, so holds and timeouts end by both clocks and expiries by either, until they agree. Nothing to do." {
 		t.Fatalf("line = %q", got)
 	}
 	r.mu.Lock()
@@ -491,12 +491,12 @@ func TestTIM1StatusLine(t *testing.T) {
 	r.synced = false
 	g = r.guard(t, nil)
 	g.Check(bg)
-	if got := g.Status().Line(time.UTC); !strings.HasPrefix(got, "Time check: not confirmed since start at 04:00") {
+	if got := g.Status().IntervalLine(time.UTC); !strings.HasPrefix(got, "Time check: not confirmed since start at 04:00") {
 		t.Fatalf("line = %q", got)
 	}
 	r.synced = true
 	g.Check(bg)
-	if got := g.Status().Line(time.UTC); !strings.Contains(got, "network only") {
+	if got := g.Status().IntervalLine(time.UTC); !strings.Contains(got, "network only") {
 		t.Fatalf("line = %q", got)
 	}
 }
@@ -519,7 +519,7 @@ func TestTIM1ConcurrentStaleReadsShareOneModemRead(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := g.Now(bg); err != nil {
+			if _, err := boxNow(g, bg); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -549,7 +549,7 @@ func TestTIM1RunLiveAnswersStaleFromLastCheck(t *testing.T) {
 	g.Check(bg) // joins the tick's check if still in flight
 	reads := r.readCount()
 	r.advance(DefaultInterval + time.Minute)
-	if _, err := g.Now(bg); err != nil {
+	if _, err := boxNow(g, bg); err != nil {
 		t.Fatal(err)
 	}
 	if r.readCount() != reads {
@@ -557,7 +557,7 @@ func TestTIM1RunLiveAnswersStaleFromLastCheck(t *testing.T) {
 	}
 	// A jump is still checked inline.
 	r.step(time.Hour)
-	if _, err := g.Now(bg); !errors.Is(err, ErrRestricted) {
+	if _, err := boxNow(g, bg); !errors.Is(err, errRestricted) {
 		t.Fatalf("jump with Run live: err = %v", err)
 	}
 }
@@ -589,7 +589,7 @@ func TestTIM1LatestCredibleTime(t *testing.T) {
 	// restricted, but Latest still answers from the carrier reading.
 	r.step(-3 * time.Minute)
 	got, s := g.Latest(bg)
-	if s.Restricted() {
+	if restricted(s) {
 		t.Fatalf("status = %+v", s)
 	}
 	want := time.Date(2026, 10, 5, 4, 10, 0, 0, time.UTC)
@@ -604,7 +604,7 @@ func TestTIM1LatestCredibleTime(t *testing.T) {
 	// Restricted: still answers, with the status.
 	r.step(-48 * time.Hour)
 	got, s = g.Latest(bg)
-	if !s.Restricted() || got.Before(want) {
+	if !restricted(s) || got.Before(want) {
 		t.Fatalf("Latest = %v, %+v", got, s)
 	}
 }

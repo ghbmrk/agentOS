@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,8 +71,8 @@ func tim1StatusLineIsTheInterval(t *testing.T) {
 		s    clock.Status
 		want []string
 	}{
-		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, []string{"Time check: clocks differ by 2 hours since 09:30", "holds and timeouts wait", "until they agree"}},
-		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, []string{"unreadable since 09:30", "holds and timeouts wait", "until time is confirmed"}},
+		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, []string{"Time check: clocks differ by 2 hours since 09:30", "holds wait", "until they agree", "questions go on"}},
+		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, []string{"unreadable since 09:30", "holds wait", "until time is confirmed", "questions go on"}},
 		{clock.Status{State: clock.Disagree, Skew: -90 * time.Minute, Since: since, Verified: true, Authenticated: true}, []string{"phone-network time off by 1 hour since 09:30", "authenticated network time stands"}},
 		{clock.Status{State: clock.Held, Skew: 10 * time.Minute, Since: since, Verified: true}, []string{"10 minutes at 09:30", "my own count of time stands"}},
 		{clock.Status{State: clock.Disagree, Skew: 3 * 24 * time.Hour, Since: since, Verified: true}, []string{"3 days"}},
@@ -89,9 +91,9 @@ func tim1StatusLineIsTheInterval(t *testing.T) {
 		want string
 	}{
 		{clock.Status{State: clock.Disagree, Since: since, Verified: true, Authenticated: true}, "Time check: saved check unreadable at 09:30; authenticated network time stands. Nothing to do."},
-		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, "Time check: saved check unreadable since 09:30; holds and timeouts wait until time is confirmed."},
+		{clock.Status{State: clock.Disagree, Since: since, Verified: true}, "Time check: saved check unreadable since 09:30; holds wait until time is confirmed, questions go on."},
 		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true, Authenticated: true}, "Time check: phone-network time off by 2 hours since 09:30; authenticated network time stands."},
-		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, "Time check: clocks differ by 2 hours since 09:30; holds and timeouts wait until they agree."},
+		{clock.Status{State: clock.Disagree, Skew: 2 * time.Hour, Since: since, Verified: true}, "Time check: clocks differ by 2 hours since 09:30; holds wait until they agree, questions go on."},
 		{clock.Status{State: clock.Held, Skew: time.Hour, Since: since, Verified: true}, "Time check: my clock jumped by 1 hour at 09:30, unconfirmed; my own count of time stands."},
 		{clock.Status{State: clock.NetworkOnly, Start: since}, "Time check: not confirmed since start at 09:30 (waiting for network or phone-network time)."},
 		{clock.Status{State: clock.NetworkOnly, Verified: true}, "Time check: network only (no phone-network time)."},
@@ -172,5 +174,109 @@ func bookLoopRuns(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatal("the question book's loop is not running")
 		}
+	}
+}
+
+// TIM-1-interval-fu-c (#5751): the question book reads the guard's
+// interval. A box clock 3 hours ahead of the carrier gives the book both
+// ends, not a refusal, and an ended ctx gives an error, never a time.
+func tim1QuestionClockIsTheInterval(t *testing.T) {
+	box := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	g, err := clock.New(clock.Config{
+		Synced:  func() (bool, error) { return true, nil },
+		Carrier: func(context.Context) (time.Time, error) { return box.Add(-3 * time.Hour), nil },
+		Now:     func() time.Time { return box },
+		Elapsed: func() time.Duration { return time.Hour },
+		BootID:  func() string { return "boot" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := questionClock(g)
+	lo, hi, err := read(context.Background())
+	if err != nil || hi.Before(box) || lo.After(box.Add(-3*time.Hour+time.Minute)) {
+		t.Fatalf("interval %v to %v, %v: want the carrier's time to the box clock's", lo, hi, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if lo, hi, err := read(ctx); err == nil || !lo.IsZero() || !hi.IsZero() {
+		t.Fatalf("ended ctx: %v to %v, %v", lo, hi, err)
+	}
+}
+
+// L3 blocker 1 on #7001: on an offline reboot with the hardware clock 5
+// hours ahead of the floor, the guard pins the interval's start at the
+// floor. The question book reads that reading as undated, so a question
+// still goes out with its wait and defaults once the wait has run, and an
+// ask-by is not closed at once.
+func tim1UnverifiedBootStillDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clock.json")
+	var mu sync.Mutex
+	wall, mono, boot, synced := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), time.Duration(0), "b0", true
+	rtc := wall
+	guard := func() *clock.Guard {
+		g, err := clock.New(clock.Config{
+			StatePath: path,
+			Now:       func() time.Time { mu.Lock(); defer mu.Unlock(); return wall.Add(mono) },
+			Elapsed:   func() time.Duration { mu.Lock(); defer mu.Unlock(); return mono },
+			BootID:    func() string { mu.Lock(); defer mu.Unlock(); return boot },
+			RTC:       func() (time.Time, error) { mu.Lock(); defer mu.Unlock(); return rtc, nil },
+			HostID:    func() string { return "0a1b2c3d-0000-4000-8000-000000000001" },
+			Sync: func() (clock.SyncKind, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if synced {
+					return clock.SyncedNTS, nil
+				}
+				return clock.NotSynced, nil
+			},
+			Carrier: func(context.Context) (time.Time, error) { return time.Time{}, clock.ErrNoNetworkTime },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := guard()
+	if s := g.Check(context.Background()); !s.Verified {
+		t.Fatalf("first boot not verified: %+v", s)
+	}
+	g.Flush()
+	mu.Lock()
+	wall, mono, boot, synced, rtc = wall.Add(5*time.Hour), 0, "b1", false, wall.Add(5*time.Hour)
+	mu.Unlock()
+	g = guard()
+	if s := g.Check(context.Background()); s.Verified {
+		t.Fatalf("offline boot verified: %+v", s)
+	}
+	var texts []string
+	b, err := question.New(question.Config{
+		Send:     func(s string) error { texts = append(texts, s); return nil },
+		Interval: questionClock(g),
+		Mono:     func() time.Duration { mu.Lock(); defer mu.Unlock(); return mono },
+		Location: time.UTC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	spec := question.Spec{Text: "Book the 9:30 slot?", Default: "yes", Wait: 30 * time.Minute}
+	if _, err := b.Ask(ctx, "lin1", "q1", spec); err != nil {
+		t.Fatal(err)
+	}
+	spec.AskWithin = 30 * time.Minute
+	if _, err := b.Ask(ctx, "lin2", "q2", spec); err != nil {
+		t.Fatal(err)
+	}
+	b.Tick(ctx)
+	if st, _ := b.Status(ctx, "lin2", "q2", ""); st.State == question.NotAsked {
+		t.Fatalf("ask-by closed at once on an unverified boot: %+v", st)
+	}
+	mu.Lock()
+	mono += 31 * time.Minute
+	mu.Unlock()
+	b.Tick(ctx)
+	if st, _ := b.Status(ctx, "lin1", "q1", ""); st.State != question.Defaulted {
+		t.Fatalf("no default on an unverified boot: %+v, texts %q", st, texts)
 	}
 }

@@ -16,19 +16,21 @@ import (
 
 // rig is a question book on a fake clock and a fake owner channel.
 type rig struct {
-	t          *testing.T
-	mu         sync.Mutex
-	clock      time.Time
-	mono       time.Duration // the monotonic clock; advance moves it with clock
-	restricted bool
-	quiet      bool
-	approvals  bool // an approval request is open on the channel
-	sendErr    error
-	sent       []string
-	raised     []string
-	raiseErr   error
-	cfg        Config
-	b          *Book
+	t         *testing.T
+	mu        sync.Mutex
+	clock     time.Time
+	mono      time.Duration // the monotonic clock; advance moves it with clock
+	noStart   bool          // the interval has no known start (Q15)
+	early     time.Duration // the interval starts this far before clock
+	late      time.Duration // and ends this far after it (TIM-1)
+	quiet     bool
+	approvals bool // an approval request is open on the channel
+	sendErr   error
+	sent      []string
+	raised    []string
+	raiseErr  error
+	cfg       Config
+	b         *Book
 }
 
 func newRig(t *testing.T, edit func(*Config)) *rig {
@@ -43,13 +45,13 @@ func newRig(t *testing.T, edit func(*Config)) *rig {
 			r.sent = append(r.sent, text)
 			return nil
 		},
-		Now: func(context.Context) (time.Time, error) {
+		Interval: func(context.Context) (time.Time, time.Time, error) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			if r.restricted {
-				return time.Time{}, errors.New("clock: restricted")
+			if r.noStart {
+				return time.Time{}, r.clock, nil // the guard's lost-state interval (#5752)
 			}
-			return r.clock, nil
+			return r.clock.Add(-r.early), r.clock.Add(r.late), nil
 		},
 		Reveal: func(machine string) error {
 			r.mu.Lock()
@@ -420,12 +422,12 @@ func TestPacingHoldsQuestionsAndTheDeadlineStartsAtSend(t *testing.T) {
 
 // TestARestrictedClockKeepsTheWaitAndHoldsNewTexts: while the clock guard
 // says time cannot be trusted, a texted question keeps waiting and lapses
-// only when its wait runs out (PQ4), and with quiet hours configured
-// nothing new is sent (TIM-1).
+// only when its wait runs out (PQ4), and a new question goes out with its
+// wait: quiet hours cannot be placed with no start (#7001).
 func TestARestrictedClockKeepsTheWaitAndHoldsNewTexts(t *testing.T) {
 	r := newRig(t, nil)
 	r.ask("lin1", "q", slot())
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.advance(20 * time.Minute)
 	r.b.Tick(context.Background())
 	st := r.status("lin1", "q")
@@ -435,14 +437,14 @@ func TestARestrictedClockKeepsTheWaitAndHoldsNewTexts(t *testing.T) {
 	if !strings.Contains(st.Reason, "clock") {
 		t.Fatalf("reason %q", st.Reason)
 	}
-	if st := r.ask("lin1", "new", slot()); st.State != Held || len(r.texts()) != 1 {
+	if st := r.ask("lin1", "new", slot()); st.State != Waiting || len(r.texts()) != 2 || !strings.Contains(r.texts()[1], "within 30 minutes") {
 		t.Fatalf("asked while restricted: %+v, texts %d", st, len(r.texts()))
 	}
 	// The owner can still answer: an answer needs no clock.
 	if _, ok := r.answer("Q100 9:00"); !ok {
 		t.Fatal("answer refused while the clock is restricted")
 	}
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.b.Tick(context.Background())
 	if st := r.status("lin1", "q"); st.State != Answered || st.Answer != "9:00" {
 		t.Fatalf("after recovery: %+v", st)
@@ -457,14 +459,13 @@ func TestARestrictedClockKeepsTheWaitAndHoldsNewTexts(t *testing.T) {
 // W9a PQ4 (#95 gate): a texted question's wait runs on the monotonic
 // clock while the wall clock is restricted, so a restriction never
 // stretches the deadline the owner was given; the lapse is dated at that
-// deadline. A held question still waits, and a restart forgets the
-// monotonic reading, so a question loaded from disk waits for trusted time.
+// deadline. A question asked then goes out with its wait and lapses on it.
 func TestARestrictedClockDoesNotStretchTheWait(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "questions.json")
 	r := newRig(t, func(c *Config) { c.Path = path })
 	r.ask("lin1", "q", slot())
-	r.set(func() { r.restricted = true })
-	r.ask("lin2", "held", slot()) // asked while restricted: never texted
+	r.set(func() { r.noStart = true })
+	r.ask("lin2", "held", slot()) // asked with no start: texted with its wait
 	r.advance(29 * time.Minute)
 	r.b.Tick(context.Background())
 	if st := r.status("lin1", "q"); st.State != Waiting {
@@ -478,37 +479,44 @@ func TestARestrictedClockDoesNotStretchTheWait(t *testing.T) {
 	if d := strings.Join(r.b.TakeDigest(), "\n"); !strings.Contains(d, "no reply by 13:30") {
 		t.Fatalf("digest %q", d)
 	}
-	if st := r.status("lin2", "held"); st.State != Held || !strings.Contains(st.Reason, "clock") {
-		t.Fatalf("a held question: %+v", st)
+	if st := r.status("lin2", "held"); st.State != Defaulted {
+		t.Fatalf("a question texted with its wait: %+v", st)
 	}
 	if out, _ := r.answer("Q100 9:00"); !strings.HasPrefix(out, "Too late for Q100") {
 		t.Fatalf("answer after the lapse: %q", out)
 	}
 
 	// An answer that arrives before the tick still finds the wait over.
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.ask("lin3", "a", slot())
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.advance(31 * time.Minute)
 	if out, _ := r.answer("Q102 9:00"); !strings.HasPrefix(out, "Too late for Q102") {
 		t.Fatalf("answer past the wait: %q", out)
 	}
 
-	// After a restart the reading is gone: wait for trusted time.
-	r.set(func() { r.restricted = false })
+	// After a restart its reading is gone: a dated question runs its wait
+	// again from loading, plus MaxWidth, on the monotonic clock
+	// (L3 delta on #7001).
+	r.set(func() { r.noStart = false })
 	r.ask("lin3", "b", slot())
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.open()
-	r.advance(time.Hour)
+	r.advance(30*time.Minute + DefaultMaxWidth - time.Second)
 	r.b.Tick(context.Background())
-	if st := r.status("lin3", "b"); st.State != Held {
-		t.Fatalf("loaded question lapsed on a restricted clock: %+v", st)
+	if st := r.status("lin3", "b"); st.State == Defaulted {
+		t.Fatalf("loaded question lapsed before its wait and MaxWidth: %+v", st)
+	}
+	r.advance(time.Second)
+	r.b.Tick(context.Background())
+	if st := r.status("lin3", "b"); st.State != Defaulted {
+		t.Fatalf("loaded question not lapsed after its wait and MaxWidth: %+v", st)
 	}
 	// One texted after the restart counts again.
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.b.Tick(context.Background())
 	r.ask("lin4", "c", slot())
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.advance(30 * time.Minute)
 	r.b.Tick(context.Background())
 	if st := r.status("lin4", "c"); st.State != Defaulted {
@@ -786,7 +794,7 @@ func TestAStoreFailureDoesNotNameThePath(t *testing.T) {
 // never reads as passed, so the answer is taken, not defaulted.
 func TestAnswerDatesAQuestionTextedWhileRestricted(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	st := r.ask("lin1", "q1", slot())
 	if len(r.texts()) != 1 {
 		t.Fatalf("texts %q, want the question texted while restricted", r.texts())
@@ -794,7 +802,7 @@ func TestAnswerDatesAQuestionTextedWhileRestricted(t *testing.T) {
 	if st.State != Waiting || !st.Deadline.IsZero() {
 		t.Fatalf("restricted status %+v, want Waiting with no deadline yet", st)
 	}
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.advance(5 * time.Minute)
 	if reply, ok := r.answer(st.ID + " 9:00"); !ok || strings.Contains(strings.ToLower(reply), "late") {
 		t.Fatalf("answer reply %q ok=%v, want it taken", reply, ok)
@@ -811,12 +819,12 @@ func TestAnswerDatesAQuestionTextedWhileRestricted(t *testing.T) {
 // question defaults, as if the deadline had been set at the text.
 func TestLateAnswerToAQuestionTextedWhileRestricted(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	st := r.ask("lin1", "q1", slot())
 	if len(r.texts()) != 1 || !st.Deadline.IsZero() {
 		t.Fatalf("texts %q status %+v, want one text with no deadline yet", r.texts(), st)
 	}
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.advance(31 * time.Minute)
 	if reply, ok := r.answer(st.ID + " 9:00"); !ok || !strings.HasPrefix(reply, "Too late for "+st.ID) {
 		t.Fatalf("answer reply %q ok=%v, want Too late", reply, ok)
@@ -833,13 +841,13 @@ func TestLateAnswerToAQuestionTextedWhileRestricted(t *testing.T) {
 func TestContextCancelledDuringNowTextsNothing(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
 	ctx, cancel := context.WithCancel(context.Background())
-	now, calls := r.cfg.Now, 0
-	r.cfg.Now = func(c context.Context) (time.Time, error) {
+	now, calls := r.cfg.Interval, 0
+	r.cfg.Interval = func(c context.Context) (time.Time, time.Time, error) {
 		if c == ctx {
 			calls++
 			if calls == 2 {
 				cancel()
-				return time.Time{}, c.Err()
+				return time.Time{}, time.Time{}, c.Err()
 			}
 		}
 		return now(c)
@@ -871,10 +879,10 @@ func TestContextCancelledDuringNowTextsNothing(t *testing.T) {
 // carry no deadline. The next tick texts the question with a real one.
 func TestCancelledContextTextsNothing(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Quiet = nil })
-	now := r.cfg.Now
-	r.cfg.Now = func(ctx context.Context) (time.Time, error) {
+	now := r.cfg.Interval
+	r.cfg.Interval = func(ctx context.Context) (time.Time, time.Time, error) {
 		if err := ctx.Err(); err != nil {
-			return time.Time{}, err
+			return time.Time{}, time.Time{}, err
 		}
 		return now(ctx)
 	}
@@ -898,20 +906,5 @@ func TestCancelledContextTextsNothing(t *testing.T) {
 	got := r.status("lin1", "q1")
 	if got.State != Waiting || !got.Deadline.Equal(r.clock.Add(30*time.Minute)) {
 		t.Fatalf("status %+v, want Waiting with the deadline 30m from the text", got)
-	}
-}
-
-// REQ: CH-15 (#1563)
-// With the owner's quiet hours wired, a restricted clock holds questions
-// only when the owner set quiet hours; with none set, they go out with
-// their wait (PQ4).
-func TestRestrictedClockHoldsOnlyForQuietHoursSet(t *testing.T) {
-	for _, set := range []bool{false, true} {
-		r := newRig(t, func(c *Config) { c.QuietHours = func() bool { return set } })
-		r.set(func() { r.restricted = true })
-		r.ask("lin1", "q1", slot())
-		if sent := len(r.texts()) == 1; sent == set {
-			t.Errorf("quiet hours set=%v: texts %q", set, r.texts())
-		}
 	}
 }

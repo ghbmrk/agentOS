@@ -87,11 +87,11 @@ func clockLine(s clock.Status, loc *time.Location) string {
 	case s.State == clock.Disagree && s.Skew == 0 && s.Authenticated:
 		return "Time check: saved check unreadable at " + at + "; authenticated network time stands. Nothing to do."
 	case s.State == clock.Disagree && s.Skew == 0:
-		return "Time check: saved check unreadable since " + at + "; holds and timeouts wait until time is confirmed."
+		return "Time check: saved check unreadable since " + at + "; holds wait until time is confirmed, questions go on."
 	case s.State == clock.Disagree && s.Authenticated:
 		return "Time check: phone-network time off by " + skewWords(s.Skew) + " since " + at + "; authenticated network time stands."
 	case s.State == clock.Disagree:
-		return "Time check: clocks differ by " + skewWords(s.Skew) + " since " + at + "; holds and timeouts wait until they agree."
+		return "Time check: clocks differ by " + skewWords(s.Skew) + " since " + at + "; holds wait until they agree, questions go on."
 	case s.State == clock.Held:
 		return "Time check: my clock jumped by " + skewWords(s.Skew) + " at " + at + ", unconfirmed; my own count of time stands."
 	case !s.Verified:
@@ -168,13 +168,12 @@ func (q *questions) open(ctx context.Context, d *daemon.Daemon, pre *preempter, 
 		// reservation, not the book's limit; under URGENT APPROVAL OFF it
 		// keeps quiet hours and reserves the CH-15 budget before sending.
 		// In an open task chat it is conversation, not counted (CH-15).
-		Send:       questionSend(ch.NotifyNow),
-		Converse:   questionSend(ch.Converse),
-		PerHour:    ch.TextsPerHour,
-		Chat:       questionChatting(ch),
-		Now:        guard.Now,
-		Quiet:      questionQuiet(ch),
-		QuietHours: questionQuietHours(ch),
+		Send:     questionSend(ch.NotifyNow),
+		Converse: questionSend(ch.Converse),
+		PerHour:  ch.TextsPerHour,
+		Chat:     questionChatting(ch),
+		Interval: questionClock(guard),
+		Quiet:    questionQuiet(ch),
 		Reveal: func(machine string) error {
 			m := pre.m.Load()
 			if m == nil {
@@ -197,12 +196,28 @@ func (q *questions) open(ctx context.Context, d *daemon.Daemon, pre *preempter, 
 	return nil
 }
 
+// questionClock is the question book's time: the guard's credible
+// interval (TIM-1), so a default on timeout waits for its start and an
+// ask-by fires at its end. It fails only when ctx ends, which the book
+// never reads as a time (#1564); a lost state file's interval has no
+// start, and an unverified boot's or a forged carrier's is wide, and the
+// book then runs on the monotonic clock (question Q9, Q15).
+func questionClock(g *clock.Guard) func(context.Context) (time.Time, time.Time, error) {
+	return func(ctx context.Context) (time.Time, time.Time, error) {
+		lo, hi, _ := g.Interval(ctx)
+		if err := ctx.Err(); err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		return lo, hi, nil
+	}
+}
+
 // openClock opens the box clock guard and starts its loop. It needs no
 // owner channel: no Notify yet, since the guard's texts tell the owner
 // that pre-allowances, request expiry and updates are playing safe, and
 // those move onto the guard only with the rest of P2-9's carry-forward
-// (clock K7). Questions keep going out through a restriction, their waits
-// on the monotonic clock (question Q15).
+// (clock K7). Questions keep going out through a disagreement, on the
+// guard's interval (questionClock).
 func (q *questions) openClock(ctx context.Context, cfg questionConfig) (*clock.Guard, error) {
 	guard, err := clock.New(clock.Config{
 		Sync:      clock.Sync,
@@ -224,7 +239,6 @@ func (q *questions) openClock(ctx context.Context, cfg questionConfig) (*clock.G
 type quietSource interface {
 	Urgent(owner.Class) bool
 	Quiet(time.Time) bool
-	QuietHours() bool
 }
 
 // questionQuiet holds a question in the owner's quiet hours under URGENT
@@ -233,14 +247,6 @@ type quietSource interface {
 func questionQuiet(ch quietSource) func(time.Time) bool {
 	return func(t time.Time) bool {
 		return !ch.Urgent(owner.ClassApproval) && ch.Quiet(t)
-	}
-}
-
-// questionQuietHours is questionQuiet for a caller that cannot read the
-// time: whether any quiet hours could hold a question.
-func questionQuietHours(ch quietSource) func() bool {
-	return func() bool {
-		return !ch.Urgent(owner.ClassApproval) && ch.QuietHours()
 	}
 }
 

@@ -17,7 +17,7 @@ import (
 func TestQuestionsAreTextedWhileTheClockIsChecked(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "questions.json")
 	r := newRig(t, func(c *Config) { c.Quiet, c.SendsPerHour, c.Path = nil, 1, path })
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.ask("lin1", "a", Spec{Text: "Book the 9:00 or the 9:30 dentist slot?", Default: "9:30", Wait: 90 * time.Minute})
 	got := r.texts()
 	if len(got) != 1 || !strings.Contains(got[0], "Reply Q100 and your answer within 1 hour 30 minutes.") {
@@ -42,7 +42,7 @@ func TestQuestionsAreTextedWhileTheClockIsChecked(t *testing.T) {
 	// Trusted again 70 minutes after Q100's text: it is dated from the
 	// monotonic clock, so 20 minutes are left.
 	r.advance(10 * time.Minute)
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	if st := r.status("lin1", "a"); st.State != Waiting || !st.Deadline.Equal(r.clock.Add(20*time.Minute)) {
 		t.Fatalf("status before the tick: %+v, now %v", st, r.clock)
 	}
@@ -59,7 +59,7 @@ func TestQuestionsAreTextedWhileTheClockIsChecked(t *testing.T) {
 	// and the late reply, and is closed at the next trusted tick.
 	r.advance(time.Hour) // past both deadlines and the hour's text
 	r.b.Tick(context.Background())
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.ask("lin3", "c", slot())
 	r.advance(30 * time.Minute)
 	r.b.Tick(context.Background())
@@ -73,9 +73,9 @@ func TestQuestionsAreTextedWhileTheClockIsChecked(t *testing.T) {
 	if !strings.Contains(d, `Q102 "Book the 9:00 or the 9:30 dentist slot?": no reply within 30 minutes, so I went ahead with "9:30".`) {
 		t.Fatalf("digest %q", d)
 	}
-	r.set(func() { r.restricted = false })
+	r.set(func() { r.noStart = false })
 	r.b.Tick(context.Background())
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 
 	// A restart forgets the monotonic reading: a question texted while
 	// restricted waits its whole wait again from the restart, never less.
@@ -95,12 +95,13 @@ func TestQuestionsAreTextedWhileTheClockIsChecked(t *testing.T) {
 	}
 }
 
-// W9a PQ4: with quiet hours configured, a restricted clock holds texts,
-// since the box cannot tell whether it is quiet.
-func TestQuietHoursHoldTextsWhileTheClockIsChecked(t *testing.T) {
+// With quiet hours configured, a reading with no start cannot place
+// them, so it holds no text: the question goes out with its wait
+// (#7001 round cap, Q9).
+func TestQuietHoursHoldNothingWithNoStart(t *testing.T) {
 	r := newRig(t, nil) // the rig configures Quiet
-	r.set(func() { r.restricted = true })
-	if st := r.ask("lin1", "a", slot()); st.State != Held || len(r.texts()) != 0 {
+	r.set(func() { r.quiet, r.noStart = true, true })
+	if st := r.ask("lin1", "a", slot()); st.State != Waiting || len(r.texts()) != 1 {
 		t.Fatalf("%+v, texts %q", st, r.texts())
 	}
 }
@@ -181,7 +182,7 @@ func TestAQuestionsAgeSurvivesARestart(t *testing.T) {
 		t.Fatalf("trusted, asked an hour ago: %v", aged)
 	}
 	r.open()
-	r.set(func() { r.restricted = true })
+	r.set(func() { r.noStart = true })
 	r.advance(59 * time.Minute)
 	r.b.Tick(context.Background())
 	r.advance(time.Minute)

@@ -137,9 +137,6 @@ func TestTIM1LostStateLinesSayWhatWaits(t *testing.T) {
 	if got := auth.IntervalLine(zone); got != "Time check: authenticated network time stands (the saved check was unreadable at 06:00, and phone-network time has not confirmed the clock since). Nothing to do." {
 		t.Fatalf("authenticated line = %q", got)
 	}
-	if got := auth.Line(zone); got != auth.IntervalLine(zone) {
-		t.Fatalf("Line = %q, want the interval line beside an answering Now", got)
-	}
 	for _, want := range []string{"waiting for time to pass", "authenticated network time", "phone network's time", "Codes and STOP work as usual.", "Nothing to do."} {
 		if !strings.Contains(StateLostText, want) {
 			t.Errorf("StateLostText lacks %q: %q", want, StateLostText)

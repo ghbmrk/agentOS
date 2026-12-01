@@ -125,7 +125,7 @@ func TestTIM1NowIsReadAfterTheCheck(t *testing.T) {
 			return time.Time{}, ErrNoNetworkTime
 		}
 	})
-	now, err := g.Now(bg)
+	now, err := boxNow(g, bg)
 	if err != nil || !now.Equal(r.wall) {
 		t.Fatalf("Now = %v, %v; want %v", now, err, r.wall)
 	}
@@ -156,7 +156,7 @@ func TestTIM1DriftSinceTheAnchorChecksWithinOneTolerance(t *testing.T) {
 		t.Fatalf("after 4 min: %+v", s)
 	}
 	r.step(4 * time.Minute)
-	if now, err := g.Now(bg); err != nil || !now.Equal(t0) {
+	if now, err := boxNow(g, bg); err != nil || !now.Equal(t0) {
 		t.Fatalf("Now = %v, %v; want held %v", now, err, t0)
 	}
 }
@@ -296,7 +296,7 @@ func TestTIM1NowAnswersACancelledContextWithItsError(t *testing.T) {
 	g := r.guard(t, nil)
 	ctx, cancel := context.WithCancel(bg)
 	cancel()
-	if now, err := g.Now(ctx); !errors.Is(err, context.Canceled) || !now.IsZero() {
+	if now, err := boxNow(g, ctx); !errors.Is(err, context.Canceled) || !now.IsZero() {
 		t.Fatalf("Now = %v, %v; want the zero time and context.Canceled", now, err)
 	}
 }
