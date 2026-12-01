@@ -168,13 +168,12 @@ func (q *questions) open(ctx context.Context, d *daemon.Daemon, pre *preempter, 
 		// reservation, not the book's limit; under URGENT APPROVAL OFF it
 		// keeps quiet hours and reserves the CH-15 budget before sending.
 		// In an open task chat it is conversation, not counted (CH-15).
-		Send:       questionSend(ch.NotifyNow),
-		Converse:   questionSend(ch.Converse),
-		PerHour:    ch.TextsPerHour,
-		Chat:       questionChatting(ch),
-		Interval:   questionClock(guard),
-		Quiet:      questionQuiet(ch),
-		QuietHours: questionQuietHours(ch),
+		Send:     questionSend(ch.NotifyNow),
+		Converse: questionSend(ch.Converse),
+		PerHour:  ch.TextsPerHour,
+		Chat:     questionChatting(ch),
+		Interval: questionClock(guard),
+		Quiet:    questionQuiet(ch),
 		Reveal: func(machine string) error {
 			m := pre.m.Load()
 			if m == nil {
@@ -240,7 +239,6 @@ func (q *questions) openClock(ctx context.Context, cfg questionConfig) (*clock.G
 type quietSource interface {
 	Urgent(owner.Class) bool
 	Quiet(time.Time) bool
-	QuietHours() bool
 }
 
 // questionQuiet holds a question in the owner's quiet hours under URGENT
@@ -249,14 +247,6 @@ type quietSource interface {
 func questionQuiet(ch quietSource) func(time.Time) bool {
 	return func(t time.Time) bool {
 		return !ch.Urgent(owner.ClassApproval) && ch.Quiet(t)
-	}
-}
-
-// questionQuietHours is questionQuiet for a caller that cannot read the
-// time: whether any quiet hours could hold a question.
-func questionQuietHours(ch quietSource) func() bool {
-	return func() bool {
-		return !ch.Urgent(owner.ClassApproval) && ch.QuietHours()
 	}
 }
 

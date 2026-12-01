@@ -164,10 +164,6 @@ type Config struct {
 	// Quiet reports the owner's quiet hours: questions wait to be texted
 	// until they end (CH-15). Nil: never quiet.
 	Quiet func(time.Time) bool
-	// QuietHours reports whether the owner set quiet hours at all. While
-	// the interval has no start, or spans a day, questions wait only if
-	// so (PQ4). Nil, with Quiet set: assume set.
-	QuietHours func() bool
 	// Path keeps questions and pending digest lines across restarts
 	// (0600). Empty keeps nothing.
 	Path string
@@ -1204,16 +1200,15 @@ func (b *Book) perHour() int {
 
 // waitsQuiet reports whether questions wait for quiet hours to end
 // (CH-15): while any minute of the interval is inside them, since their
-// end is a widening and their start a narrowing (TIM-1); with no known
-// start, or an interval spanning a day, whenever the owner set any, since
-// the time cannot tell (PQ4). Quiet hours are whole minutes (owner
-// Pacing), so a reading each minute sees every window. Needs only sendMu.
+// end is a widening and their start a narrowing (TIM-1). Quiet hours are
+// whole minutes (owner Pacing), so a reading each minute sees every
+// window. A reading with no known start, or a day or more wide, cannot
+// place quiet hours at all, and waits for none: a question channel held
+// until the clocks agree is worse than a text in quiet hours (#7001 round
+// cap; question Q9). Needs only sendMu.
 func (b *Book) waitsQuiet(now reading) bool {
-	if b.cfg.Quiet == nil {
+	if b.cfg.Quiet == nil || now.lo.IsZero() || now.hi.Sub(now.lo) >= 24*time.Hour {
 		return false
-	}
-	if now.lo.IsZero() || now.hi.Sub(now.lo) >= 24*time.Hour {
-		return b.cfg.QuietHours == nil || b.cfg.QuietHours()
 	}
 	if b.cfg.Quiet(now.lo) || b.cfg.Quiet(now.hi) {
 		return true

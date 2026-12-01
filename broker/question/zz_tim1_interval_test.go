@@ -176,19 +176,51 @@ func TestTIM1QuietHoursAnywhereInTheIntervalHold(t *testing.T) {
 	}
 }
 
-// An interval a day wide, or with no known start, holds a text whenever
-// any quiet hours are set, since every daily window falls in it.
-func TestTIM1QuietHoursAndADayWideInterval(t *testing.T) {
-	for _, set := range []bool{true, false} {
-		r := newRig(t, func(c *Config) {
-			c.Quiet = func(time.Time) bool { return false }
-			c.QuietHours = func() bool { return set }
-		})
-		r.set(func() { r.late = 24 * time.Hour })
+// #7001 round cap (UX 1, L3 1): an interval a day or more wide, or with no
+// known start, cannot place quiet hours, so it holds no text and the
+// question defaults on its wait: STATUS's "questions go on" holds in every
+// state. A day less a minute still reads the span.
+func TestTIM1QuietHoursCannotHoldAStalledClock(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		noStart bool
+		late    time.Duration
+		texts   int
+	}{
+		{"no start", true, 0, 1},
+		{"a day wide", false, 24 * time.Hour, 1},
+		{"48 hours wide", false, 48 * time.Hour, 1},
+		{"a day less a minute", false, 24*time.Hour - time.Minute, 0},
+	} {
+		r := newRig(t, nil) // the rig configures Quiet
+		r.set(func() { r.quiet, r.noStart, r.late = true, c.noStart, c.late })
 		r.ask("lin1", "q1", slot())
-		if got := len(r.texts()) == 0; got != set {
-			t.Fatalf("quiet hours set %v: held %v", set, got)
+		if n := len(r.texts()); n != c.texts {
+			t.Fatalf("%s: texts %q, want %d", c.name, r.texts(), c.texts)
 		}
+		if c.texts == 1 {
+			r.advance(30 * time.Minute)
+			r.b.Tick(context.Background())
+			if st := r.status("lin1", "q1"); st.State != Defaulted {
+				t.Fatalf("%s: not defaulted on its wait: %+v", c.name, st)
+			}
+		}
+	}
+}
+
+// L3 round-cap release 2: an answer that arrives first after a monotonic
+// lapse closes it undated too, so its reply names no time until a dated
+// tick dates the close.
+func TestTIM1AnswerFirstLapseIsNotBackdated(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "questions.json")
+	r := newRig(t, func(c *Config) { c.Quiet, c.Path = nil, path })
+	r.ask("lin1", "q1", slot()) // "by 13:30"
+	r.advance(80 * time.Minute)
+	r.set(func() { r.noStart, r.mono = true, 0 })
+	r.open()
+	r.advance(41 * time.Minute) // 15:01, no tick
+	if reply, _ := r.answer("Q100 9:00"); reply != `Too late for Q100: I went ahead with "9:30". Your answer is passed on.` {
+		t.Fatalf("late reply %q", reply)
 	}
 }
 

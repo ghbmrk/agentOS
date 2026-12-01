@@ -34,13 +34,13 @@ func (f *quietFake) Urgent(c owner.Class) bool {
 	return false
 }
 func (f *quietFake) Quiet(time.Time) bool { return true }
-func (f *quietFake) QuietHours() bool     { return true }
 
 // The quiet-hours wiring agentosd gives the book (#1563, M9-M11, #2250):
 // a question carries a deadline, so it is approval class (D-129). By
 // default approval is urgent and a question is texted at once in quiet
-// hours, a restricted clock too; with URGENT APPROVAL OFF it is not
-// texted, its wait not started, and URGENT AGENT ON no longer decides it.
+// hours, a clock with no start too; with URGENT APPROVAL OFF it is not
+// texted, its wait not started, and URGENT AGENT ON no longer decides it,
+// unless the clock has no start, which cannot place quiet hours (#7001).
 func TestQuestionQuietWiring(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -52,7 +52,7 @@ func TestQuestionQuietWiring(t *testing.T) {
 		{"default urgent", false, false, false, 1},
 		{"default urgent, clock restricted", false, false, true, 1},
 		{"approval held", true, false, false, 0},
-		{"approval held, clock restricted", true, false, true, 0},
+		{"approval held, clock with no start", true, false, true, 1},
 		{"approval held, agent urgent", true, true, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,9 +73,8 @@ func TestQuestionQuietWiring(t *testing.T) {
 					}
 					return at, at, nil
 				},
-				Quiet:      questionQuiet(ch),
-				QuietHours: questionQuietHours(ch),
-				Path:       filepath.Join(t.TempDir(), "questions.json"),
+				Quiet: questionQuiet(ch),
+				Path:  filepath.Join(t.TempDir(), "questions.json"),
 			})
 			if err != nil {
 				t.Fatal(err)

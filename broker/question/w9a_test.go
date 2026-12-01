@@ -95,12 +95,13 @@ func TestQuestionsAreTextedWhileTheClockIsChecked(t *testing.T) {
 	}
 }
 
-// W9a PQ4: with quiet hours configured, a restricted clock holds texts,
-// since the box cannot tell whether it is quiet.
-func TestQuietHoursHoldTextsWhileTheClockIsChecked(t *testing.T) {
+// With quiet hours configured, a reading with no start cannot place
+// them, so it holds no text: the question goes out with its wait
+// (#7001 round cap, Q9).
+func TestQuietHoursHoldNothingWithNoStart(t *testing.T) {
 	r := newRig(t, nil) // the rig configures Quiet
-	r.set(func() { r.noStart = true })
-	if st := r.ask("lin1", "a", slot()); st.State != Held || len(r.texts()) != 0 {
+	r.set(func() { r.quiet, r.noStart = true, true })
+	if st := r.ask("lin1", "a", slot()); st.State != Waiting || len(r.texts()) != 1 {
 		t.Fatalf("%+v, texts %q", st, r.texts())
 	}
 }
