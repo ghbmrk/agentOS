@@ -78,6 +78,7 @@ func TestBackupLinesAreOwnerWorded(t *testing.T) {
 			t.Errorf("%q: %v", l, err)
 		}
 	}
+	mut4Checks(t) // REV-CHK-mut (#6761)
 }
 
 // The only-copy notice stands with no destination, before a backup is

@@ -131,7 +131,7 @@ func TestUnlockStopsAtATPMThatDoesNotOpen(t *testing.T) {
 		t.Error("the pins were read with no TPM")
 		return nil, nil, errors.New("no pins")
 	}
-	if _, err := unlock(c, pins); !errors.Is(err, os.ErrNotExist) {
+	if _, err := unlockWiped(t, c, pins); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unlock on a missing TPM: %v, want ErrNotExist", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestUnlockClosesItsTPM(t *testing.T) {
 	before := fdsTo(t, dev)
 	refused := errors.New("no pins on this TPM")
 	pins := func(transport.TPM) (*ecdsa.PublicKey, []byte, error) { return nil, nil, refused }
-	if _, err := unlock(config{tpm: dev}, pins); !errors.Is(err, refused) {
+	if _, err := unlockWiped(t, config{tpm: dev}, pins); !errors.Is(err, refused) {
 		t.Fatalf("unlock: %v, want the pins' error", err)
 	}
 	if after := fdsTo(t, dev); after != before {
@@ -545,7 +545,7 @@ func TestUnlockStopsAtAClerksEntryThatDoesNotRead(t *testing.T) {
 	role := r.role(&r.policy.PublicKey, r.anchor)
 	c := role.Config()
 	c.clerkAnchors, c.log = filepath.Join(r.dir, "clerks", "anchors"), r.mainConfig().Log
-	if b, err := unlock(c, role.pins); err == nil || !strings.Contains(err.Error(), "the clerks' copy") {
+	if b, err := unlockWiped(t, c, role.pins); err == nil || !strings.Contains(err.Error(), "the clerks' copy") {
 		clear(b)
 		t.Fatalf("a clerks' entry that does not read: %v", err)
 	}
