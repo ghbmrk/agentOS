@@ -317,7 +317,10 @@ class DriversTest(unittest.TestCase):
         root = self.staged_tree()
         self.assertEqual(check.violations(root), [])
         files = check.unit_with_dropins(str(root), check.unit_dirs(str(root))[0], "agentos-driver-scale@.service")
-        self.assertEqual([pathlib.PurePosixPath(f.name).name for f in files][-2:], ["50-main-side.conf", "90-driver.conf"])
+        # Every service's bpf() denial (#6836) sorts after them and sets nothing else.
+        self.assertEqual([pathlib.PurePosixPath(f.name).name for f in files][-3:],
+                         ["50-main-side.conf", "90-driver.conf", "99-agentos-bpf.conf"])
+        self.assertTrue(check.bpf_only(files[-1]))
         self.assertEqual(check.ini_words(files, "Service", "InaccessiblePaths"), [])
         self.assertEqual(check.ini_words(files, "Service", "TemporaryFileSystem"), ["/:ro,noexec"])
         # The lift holds only for a driver's template with that empty root: any other unit that lifts

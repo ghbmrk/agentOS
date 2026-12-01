@@ -403,7 +403,6 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | KEY-refusal-code-r2 | KEY-refusal-code-r2: the code() lint requires each call in a package var initialiser and accepts a Code literal only inside code() itself. Release. | #6023, #6032 | queued (release; tier A) |
 | KRN-forget-c-readback-words | KRN-forget-c-readback-words: the Wi-Fi page's Forget readback names kinds in the kernel's household words, as the ask and the after-erase notice do. From #5378. | #5378 | building (release; tier A) |
 | INBOX-badct-base64-fail-closed | INBOX-badct-base64-fail-closed: mail with a broken top-level Content-Type and a base64 text part is never trashed unread; fail closed to owner review. Release. | #6300, #6309 | building (release; tier A) |
-| KRN-proc-fu3 | KRN-proc-fu3: pin the keytable Get length guard and dropSnaps' failed RemoveAll, fix Backup's stale comment, and confirm or restrict RunKernel's clerk-root copy. Release. | #6367, #6391 | building (release; tier A) |
 | NET-2-owner-host-daily-bytes | NET-2-owner-host-daily-bytes: an owner-entered destination (IMAP server) states its daily bytes, confirmed at set-up (D-248) | #5157 | queued (release; tier A) |
 | VULN-codex-musl | VULN-codex-musl: the Codex CLI's static musl libc (and code-mode-host's libc++abi) is unversioned, so no advisory is queried for it. Release; from #5885. | #5885, #5894 | queued (release; tier A) |
 | IMG-pin-refusal-diff | IMG-pin-refusal-diff: a refused pin prints the owning package's old and new versions and the regex/glob symbol diff, beside the paste-ready entry. Release. | #6299, #6382 | building (release; tier B) |
@@ -437,7 +436,6 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | PAGE-stopping-setup | PAGE-stopping-setup: setup page actions refused with 'stopping' show the stopping page (from #6619; tier A) | #6619 | queued |
 | VULN-static-elf-go-prefix | VULN-static-elf-go-prefix: a go file's executable bytes before .text held to headers and notes; the forged-table limit stated or narrowed. Release; from #6700. | #6563, #6700 | queued (release; tier A) |
 | PAGE-stopping-keep | PAGE-stopping-keep: the stopping page keeps the handler's known reply and outcome; provisions noted (from #6699 reviews; tier A) | #6619 | queued |
-| HEIC-planar-depth | HEIC-planar-depth: heic planar() chooses its planes by storage, not luma depth. Release; from L3 on #6725. | #6725 | building (release) |
 | MUT-kill-5974-owner-4 | MUT-kill-5974-owner-4: kill or prove reaction.go's 26 and autoreply.go's 16 owner survivors. | #6670, #6625 | building (release; tier A) |
 | MUT-kill-5974-owner-5 | MUT-kill-5974-owner-5: kill or prove the 43 owner survivors in voicecheck, converse, name, disclose, totp, boot, informquote, commit and codes. | #6670, #6625 | building (release; tier A) |
 | MUT-kill-5974-owner-6 | MUT-kill-5974-owner-6: kill or prove channel.go's 47 and local.go's 31 owner survivors once #6620 merges. | #6670, #6620 | queued (release; tier A) |
@@ -451,7 +449,6 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | MUT-kill-localui-2 | MUT-kill-localui-2: kill or prove 50 localui survivor lines in server.go, paused.go, wired.go, accounts.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-3 | MUT-kill-localui-3: kill or prove 50 localui survivor lines in setup.go, held.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-5 | MUT-kill-localui-5: kill or prove 48 localui survivor lines in rotwire.go, backups.go. | #6597 | building (release; tier A) |
-| MUT-kill-localui-6 | MUT-kill-localui-6: kill or prove 48 localui survivor lines in lostcard.go, cameras.go, firstboot.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-7 | MUT-kill-localui-7: kill or prove 50 localui survivor lines in setuphooks.go, follow.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-8 | MUT-kill-localui-8: kill or prove 49 localui survivor lines in homekit.go, connect.go, keepersetup.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-10 | MUT-kill-localui-10: kill or prove 49 localui survivor lines in accountplan.go, claim.go, ifaddrs_linux.go, plansignin.go, localsrv.go, setup.go, setuptext.go. | #6434, #6597 | building (release; tier A) |
@@ -469,7 +466,6 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | IMG-core-capbound | IMG-core-capbound: agentosd.service drops CAP_SYS_ADMIN, CAP_BPF and every unused capability, from an image-boot measurement. Release. | #6826, #6827 | queued (release; tier A) |
 | IMG-layer-ops-beneath | IMG-layer-ops-beneath: overlay and vm layer operations (Put, Copy, ensureParents, Setxattr, writeSeed, RemoveAll) run beneath the layer through os.Root, so no path race leaves it. Release. | #6827 | building (release; tier A) |
 | IMG-guest-sockets-machine-range | IMG-guest-sockets-machine-range: the guest plane, egress worker routes and sign-in host sockets are reachable by the machine id range and by no one new. Release. | #6827 | building (release; tier A) |
-| IMG-bpf-deny-by-class | IMG-bpf-deny-by-class: every agentos-* unit and any CAP_SYS_ADMIN/CAP_BPF unit denies bpf() unless listed. Release. | 2026-11-29 image build check | building (release; tier A) |
 | VULN-debian-r13-f4-fu2 | VULN-debian-r13-f4-fu2: kill the glibc-path-only mutant; name systemd-executor in the initrd -126765 record and every tree holder in the image record. Release. | #6449, #6816 | queued (release; tier A) |
 | MUT-kill-5974-owner-7 | MUT-kill-5974-owner-7: kill or prove waiting.go:211's owner survivor. | #6670, #6744 | queued (release; tier A) |
 | KRN-proc-fu4 | KRN-proc-fu4: clear FileKeys.Get's refused plaintext, and replace Backup's single-call OnceFunc with a plain call. Release. | #6427, #6814 | queued (release; tier A) |
@@ -478,6 +474,8 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | IMG-seccomp-at-boot | IMG-seccomp-at-boot: every confined daemon on a hostcheck boot runs under seccomp (item 2 of #6836). Release. | 2026-11-29 hostcheck image boot | building (release; tier A) |
 | CALL-cut-invalid-utf8 | CALL-cut-invalid-utf8: call.Cut never slices past len(s), invalid UTF-8 included. | #6898 | building (release; tier A) |
 | CTL-prefix-valid-seed | CTL-prefix-valid-seed: Prefix's fuzz test seeds valid multi-byte strings. | #6898 | queued (release; tier A) |
+| MUT-kill-6679-sipline | MUT-kill-6679-sipline: kill or prove the 178 modem/sipline survivors on main that #6679's mutgate exposed. | #6679 | queued (release; tier A) |
+| LOCALUI-setup-wrong-code-flake | LOCALUI-setup-wrong-code-flake: runSetupToHost submits a code it has checked is wrong, not the constant 000000. | #1241 | queued (release; tier A) |
 
 <!-- board: work-item issues that cannot render, listed by tools/board.py render --repo -->
 
@@ -532,4 +530,10 @@ issue #6902: needs exactly one state label of queued, building, in review, merge
 issue #6905: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6907: board-row block: 'section'
 issue #6908: board-row block: 'section'
+issue #6911: board-row block: 'section'
+issue #6912: board-row block: 'section'
+issue #6916: board-row block: 'section'
+issue #6919: board-row block: 'section'
+issue #6921: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
+issue #6923: board-row block: 'section'
 ```
