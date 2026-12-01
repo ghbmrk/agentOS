@@ -2740,6 +2740,11 @@ class ImageTest(unittest.TestCase):
         # isolates and after the kexec steps it prints kernel.kexec_load_disabled (1: no process may load a kernel),
         # its value after root writes 0 to it (still 1: the sysctl takes only 1), and /sys/kernel/kexec_loaded (0: nothing is
         # loaded, so logind's reboot never turns into a kexec); #6826: kernel.unprivileged_bpf_disabled the same way.
+        # IMG-usermode-helper-pins (#6897): the same two times it prints each usermode helper's target: the built-in
+        # sysctls, whether kernel.hotplug or /sys/kernel/uevent_helper exists (neither: CONFIG_UEVENT_HELPER is
+        # off), /sbin's link, for each module the image blocks for its helper whether it is loaded after a
+        # modprobe of it, modprobe's dry run of one (its install line: the control that modprobe ran), and whether
+        # the command line carries cgroup_no_v1=all,named and a named cgroup v1 mount is refused.
         d = self.dir / "isolate-in"
         d.mkdir(exist_ok=True)
         # IMG-seccomp-at-boot (#6881): the probe waits for the responder's seccomp check, which a stop would fail,
@@ -2763,7 +2768,16 @@ class ImageTest(unittest.TestCase):
             " loaded $(cat /sys/kernel/kexec_loaded 2>&1)"
             " bpf $(cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)"
             " bpfreset $( (echo 0 >/proc/sys/kernel/unprivileged_bpf_disabled) 2>/dev/null;"
-            " cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)\"; }\n"
+            " cat /proc/sys/kernel/unprivileged_bpf_disabled 2>&1)\"\n"
+            "\techo \"HOSTCHECK-UMH $1 modprobe $(cat /proc/sys/kernel/modprobe 2>&1)"
+            " poweroff $(cat /proc/sys/kernel/poweroff_cmd 2>&1) core $(cat /proc/sys/kernel/core_pattern 2>&1)"
+            " hotplug $(ls -d /proc/sys/kernel/hotplug /sys/kernel/uevent_helper 2>/dev/null | wc -l)"
+            " sbin $(readlink /sbin) mods $(for m in drbd nfsd ocfs2_stackglue uvesafb binfmt_misc; do"
+            " /usr/sbin/modprobe -q $m 2>/dev/null; [ -e /sys/module/$m ] && printf L || printf -; done)"
+            " dry $(/usr/sbin/modprobe -n -v binfmt_misc 2>&1 | grep -c '^install /bin/false')"
+            " cgv1 $(grep -c 'cgroup_no_v1=all,named' /proc/cmdline) $(mkdir -p /run/agentos-cgv1 &&"
+            " mount -t cgroup -o none,name=agentos cgroup /run/agentos-cgv1 2>/dev/null &&"
+            " { umount /run/agentos-cgv1; echo mounted; } || echo refused)\"; }\n"
             "say before\n"
             "kx before\n"
             "for t in emergency rescue; do\n"
@@ -2812,6 +2826,11 @@ class ImageTest(unittest.TestCase):
         # IMG-core-bpf-refuse (#6826): unprivileged bpf() is refused throughout, and root could not allow it again.
         self.assertEqual(kx, [b"before disabled 1 reset 1 loaded 0 bpf 1 bpfreset 1",
                               b"after disabled 1 reset 1 loaded 0 bpf 1 bpfreset 1"])
+        # IMG-usermode-helper-pins (#6897): each helper target held from before the isolates to after the kexec
+        # steps, and no blocked module loaded.
+        umh = re.findall(rb"HOSTCHECK-UMH ([^\r\n]*?) *\r?\n", console)
+        self.assertEqual(umh, [b"%s modprobe /usr/sbin/modprobe poweroff /usr/sbin/poweroff core |/usr/bin/false"
+                               b" hotplug 0 sbin usr/sbin mods ----- dry 1 cgv1 1 refused" % w for w in (b"before", b"after")])
         # MOR is set before the isolates and stays set through every step: the clear's unit is never stopped.
         self.assertNotEqual(steps[0][1], b"0", steps)
         self.assertEqual({x[1] for x in steps}, {steps[0][1]}, steps)
