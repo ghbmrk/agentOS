@@ -1571,14 +1571,29 @@ def _clause(path, module, commit):
     return CLAUSES[(path, module, commit)]
 
 
-def _read_clause(path, module, commit):
-    """_clause, not memoized."""
-    if not module or not (path == module or path.startswith(module + "/")):
+def _read_rel(path, module):
+    """The directory under broker/ that holds import path's package as the gate's `go test` builds it, or
+    None (a standard package, or no module): the module's own, or for any other path with a dot in its
+    first element its copy under broker/vendor/, which Go builds from by default (go.mod's go line is
+    past 1.14 and no workflow sets -mod; #6764); None under a GOFLAGS naming -mod. A path with no vendored
+    copy reads as no files."""
+    if not module:
         return None
-    rel = path[len(module) + 1:] if path != module else ""
+    if path == module or path.startswith(module + "/"):
+        return path[len(module) + 1:] if path != module else ""
+    return None if _std(path) or "-mod" in os.environ.get("GOFLAGS", "") else "vendor/" + path
+
+
+def _read_clause(path, module, commit):
+    """_clause, not memoized (_read_rel: `golang.org/x/text/unicode/norm` names `norm`), or None when the
+    package's built files name more than one clause, or none."""
+    rel = _read_rel(path, module)
+    if rel is None:
+        return None
     got = _go_files(rel, commit) if ".." not in rel.split("/") else None
+    # A file no build compiles (unbuilt: `//go:build ignore`, a generator's `package main`) names nothing.
     found = {(m := re.search(r"^package\s+(\w+)", _uncommented(t, False), re.M)) and m[1]
-             for p, t in (got or {}).items() if not p.endswith("_test.go")}
+             for p, t in (got or {}).items() if not p.endswith("_test.go") and not unbuilt(p, t)}
     return found.pop() if len(found) == 1 else None
 
 
@@ -1784,10 +1799,14 @@ def _marks(files, facts, decls, clause, outside):
     test flags (_order_seed), transitively by name; kind "." is a method's (named after a `.`), "" any
     other's (named bare). refs {(path, index): _refs} of each declaration."""
     marked, own, refs = {}, {}, {}
+    foreign = _foreign(files, facts, decls, clause)
     for p in sorted(files):
         rows = _uncommented(files[p], False).split("\n")
         quals = {a or path.split("/")[-1] for a, path in facts[p].specs if path in ORDER_PATHS}
         imports = set(_import_names(facts[p].specs, clause)[0])
+        # Only a package var's initializer with no func literal (no scope a local could shadow foreign's
+        # names in), of a file with no dot import, reads foreign's names as theirs (#6764).
+        dotted = any(a == "." for a, _ in facts[p].specs)
         for i, d in enumerate(decls[p]):
             if d[1] != "header":
                 # A type or const runs no code: naming one runs nothing it declares (a method runs
@@ -1795,7 +1814,8 @@ def _marks(files, facts, decls, clause, outside):
                 kind = "." if d[1] == "method" else ""
                 own[(p, i)] = {(kind, n) for n in _own_names(d, rows) - {"_", "init"}}  # no code names either
                 text = "\n".join(rows[d[6] - 1:d[7]])
-                refs[(p, i)] = _refs(text, imports)
+                plain = d[1] == "var" and not dotted and "func" not in WORD.findall(text)
+                refs[(p, i)] = _refs(text, imports, {n for n, c in foreign.items() if c == d[8]} if plain else frozenset())
                 if d[1] in ("type", "const"):
                     own[(p, i)] = set()
                 elif _order_seed(d, quals, facts[p].specs, text, refs[(p, i)], clause, outside):
@@ -1811,22 +1831,64 @@ def _marks(files, facts, decls, clause, outside):
     return marked, refs
 
 
+# Standard packages with no generic function or type (go1.24): each value one of their functions returns,
+# and each result of a method of one of their types, is of their own or a predeclared type, never of a
+# type the package under test declares, so a method call on one never runs one of its methods (#6764).
+# A package that gains a type parameter leaves this set.
+FOREIGN_PATHS = {"time"}
+FOREIGN_TYPED = re.compile(r"var\s+([A-Za-z_]\w*)\s+\*?([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*")  # before any `=`
+FOREIGN_CALL = re.compile(r"var\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s*\(")
+
+
+def _foreign(files, facts, decls, clause):
+    """{name: package clause} of the package vars (files, facts and decls: _marks') that hold a value of a
+    FOREIGN_PATHS type, read from gofmt's layout of a declaration binding one name alone: `var x q.T` or
+    `var x *q.T` (an initializer after it too), or `var x = q.F(...)`, the call ending the declaration, where
+    q is the file's name of a FOREIGN_PATHS import or (transitively) such a var. A name the files declare
+    more than once (x and x_test share a directory), or any other shape, is not one: it may hold a value of
+    the package's own type, so a method call on it still reads as one of the package's (_refs)."""
+    count = {}
+    for ds in decls.values():
+        for d in ds:
+            for n in (d[2] if d[1] != "header" else ()):
+                count[n] = count.get(n, 0) + 1
+    shapes = []  # (name, base, clause, typed)
+    for p in sorted(files):
+        names = {n for n, path in _import_names(facts[p].specs, clause)[0].items() if path in FOREIGN_PATHS}
+        bare = _uncommented(files[p], False)
+        for d in decls[p]:
+            if d[1] != "var" or len(d[2]) != 1:
+                continue
+            text = _decl_text(bare, d).strip()
+            if m := FOREIGN_TYPED.fullmatch(text.split("=", 1)[0].rstrip()):
+                if m[1] in d[2] and m[2] in names:
+                    shapes.append((m[1], None, d[8], True))
+            elif (m := FOREIGN_CALL.match(text)) and m[1] in d[2] and _closer(text, m.end() - 1) == len(text) - 1:
+                shapes.append((m[1], m[2] if m[2] not in names else None, d[8], m[2] in names))
+    out, grew = {}, True
+    while grew:
+        grew = False
+        for name, base, c, typed in shapes:
+            if name not in out and count.get(name) == 1 and (typed or out.get(base) == c):
+                out[name], grew = c, True
+    return out
+
+
 OUTSIDE = {}  # (import path, module, commit): _outside_marks'
 
 
 def _outside_marks(path, module, commit):
-    """The marked names (_marks) of the non-test files of this module's package at import path, or None
-    (everything marked) when it is not this module's or a file of it is not read. Memoized; a cycle,
-    which Go refuses, reads as None."""
+    """The marked names (_marks) of the non-test files of the package at import path (this module's, or a
+    vendored copy: _read_rel), or None (everything marked) when it is neither, has no file, or a file of
+    it is not read. Memoized; a cycle, which Go refuses, reads as None."""
     key = (path, module, commit)
     if key in OUTSIDE:
         return OUTSIDE[key]
     OUTSIDE[key] = None
-    if not module or not (path == module or path.startswith(module + "/")):
+    if (rel := _read_rel(path, module)) is None:
         return None
-    rel = path[len(module) + 1:] if path != module else ""
     files = _go_files(rel, commit) if ".." not in rel.split("/") else None
-    if files is None:
+    if not files:  # none read, or no vendored copy
         return None
     files = {p: t for p, t in files.items() if not is_test(p)}
     facts = {p: _facts(p, t) for p, t in files.items()}
@@ -1848,17 +1910,18 @@ def _decl_text(bare, d):
     return "\n".join(bare.split("\n")[d[6] - 1:d[7]])
 
 
-def _refs(bare, imports):
+def _refs(bare, imports, foreign=frozenset()):
     """{(kind, name)} code (comments and literal contents blanked) may use of its package's own
     declarations: ("", w) for each word w not after a `.`, (".", w) for one after a `.` whose base is
-    not an import's name (`x.setup()`, never `errors.New`)."""
+    neither an import's name (`x.setup()`, never `errors.New`) nor one of foreign, names the caller
+    knows hold a value of another package's type (_foreign: `day0.Add`, day0 a time.Time, #6764)."""
     out = set()
     for w in re.finditer(r"(?:([A-Za-z_]\w*)?(\s*\.\s*))?\b([A-Za-z_]\w*)", bare):
         if w[1]:
             out.add(("", w[1]))
         if not w[2]:
             out.add(("", w[3]))
-        elif w[1] not in imports:  # None: the base is a call, an index or a literal (`f().x`)
+        elif w[1] not in imports and w[1] not in foreign:  # None: the base is a call, an index or a literal (`f().x`)
             out.add((".", w[3]))
     return out
 
