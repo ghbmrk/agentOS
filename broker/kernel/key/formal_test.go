@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ghbmrk/agentos/broker/kernel/key"
@@ -101,6 +102,8 @@ func TestFormalKeyVerdict(t *testing.T) {
 	_, strangerPriv := fParty(3)
 	owners := []key.PublicKey{key.Ed25519(owner)}
 	signers := map[string]ed25519.PrivateKey{"holder": holderPriv, "passkey": ownerPriv, "stranger": strangerPriv}
+	sub, subPriv := fParty(4) // the kernel's sub-key, which the passkey endorses (KEY-3)
+	end := key.Endorse(key.Ed25519Signer(ownerPriv), sub)
 
 	type built struct {
 		k   key.Key
@@ -145,6 +148,12 @@ func TestFormalKeyVerdict(t *testing.T) {
 				c = key.LimitUses(l.n)
 			default:
 				t.Fatalf("caveat kind %q", l.kind)
+			}
+			if l.signer == "subkey" { // SubNarrow, unchecked, as Extend is
+				lk := key.Link{Caveats: []key.Caveat{c}, Holder: holder, Sub: &end}
+				lk.Sig = ed25519.Sign(subPriv, key.LinkMsg(k, lk))
+				k.Links = append(slices.Clone(k.Links), lk)
+				continue
 			}
 			k = key.Extend(k, signers[l.signer], key.Link{Caveats: []key.Caveat{c}, Holder: holder})
 		}

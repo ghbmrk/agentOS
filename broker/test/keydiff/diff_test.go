@@ -178,6 +178,7 @@ var (
 	clerkA       = newParty(3)
 	clerkB       = newParty(4)
 	stranger     = newParty(5)
+	subKey       = newParty(6) // the kernel's narrow-only sub-key (KEY-3)
 	everyone     = []party{pass1, pass2, clerkA, clerkB, stranger}
 )
 
@@ -210,7 +211,7 @@ type gen struct {
 // disagreed or could.
 var edges = []string{"empty-clerk", "no-verbs", "empty-arg-name", "off-curve-holder", "huge-amount",
 	"root-not-canonical", "fitted-step", "quiet-view", "no-view", "no-ledger", "by-owner", "narrowed-mid", "within", "not-within",
-	"owner-one-use", "huge-hold", "bare-root"}
+	"owner-one-use", "huge-hold", "bare-root", "subkey-link", "short-subkey", "subkey-narrowed"}
 
 func (g gen) edge(name string, pct int) bool {
 	if g.p(pct) {
@@ -424,6 +425,28 @@ func (g gen) key() world {
 		if g.edge("off-curve-holder", 2) {
 			l.Holder = make([]byte, ed25519.PublicKeySize) // 2 is no y coordinate on the curve
 			l.Holder[0] = 2
+		}
+		if g.p(12) || (w.holder == nil && g.p(3)) {
+			// The sub-key narrows for the same holder, under a passkey's
+			// endorsement; now and then a stranger's, another holder, a
+			// first link or another signer (KEY-3).
+			g.reached["subkey-link"] = true
+			end := pick(g, []party{pass1, pass2})
+			if g.p(10) {
+				end = pick(g, everyone)
+			}
+			l.Sub = &key.SubKey{Key: subKey.pub, Sig: key.Endorse(key.Ed25519Signer(end.priv), subKey.pub).Sig}
+			if w.holder != nil && g.p(85) {
+				next = *w.holder
+				l.Holder = next.pub
+			}
+			signer = subKey
+			if g.p(5) {
+				signer = pick(g, everyone)
+			}
+			if g.edge("short-subkey", 3) {
+				l.Sub.Key = subKey.pub[:31]
+			}
 		}
 		w.k = key.Extend(w.k, signer.priv, l)
 		nx := next
@@ -760,6 +783,9 @@ func one(c *checker, seed int64, t *tally) string {
 		g.reached["by-owner"] = true
 	} else if len(narrowers) > 0 {
 		g.reached["narrowed-mid"] = true
+	}
+	if slices.ContainsFunc(w.k.Links, func(l key.Link) bool { return l.Sub != nil }) {
+		g.reached["subkey-narrowed"] = true // a chain the sub-key narrowed checks out
 	}
 	if len(got.Windows) != len(verbs)+1 {
 		return fmt.Sprintf("windows: keycheck gave %d verbs, want %d", len(got.Windows), len(verbs)+1)

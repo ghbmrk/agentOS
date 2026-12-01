@@ -435,20 +435,37 @@ pub fn chain(k: &Key, owners: &[Vec<u8>]) -> Result<Checked, Bad> {
         }
         let msg = wire::link_msg(&prev, link);
         by_owner = false;
-        match prev_holder {
-            // A bare root is held by the owner's passkeys (KEY-4).
-            None if any_signed(owners, &msg, link.sig.get()) => {}
-            // A link is signed by its parent's holder, or by a passkey that
-            // narrows the key for that same holder (KRN-ownerlink).
-            Some(p) if signed(p, &msg, link.sig.get()) => {}
-            Some(p) if p == holder => match who_signed(owners, &msg, link.sig.get()) {
-                Some(o) => {
-                    by_owner = true;
-                    narrowers.push(o.clone());
-                }
+        if let Some(s) = &link.sub {
+            // KEY-3: the kernel's sub-key narrows a key for its own holder,
+            // under a passkey's endorsement. A bare root has no holder, so a
+            // first link, a grant, stays a passkey's.
+            let sub = s.key.get();
+            if sub.len() != 32 {
+                return Err(Bad::Malformed("sub-key is not 32 bytes"));
+            }
+            if prev_holder != Some(holder) || !signed(sub, &msg, link.sig.get()) {
+                return Err(Bad::BadSig);
+            }
+            match who_signed(owners, &wire::subkey_msg(sub), s.sig.get()) {
+                Some(o) => narrowers.push(o.clone()),
                 None => return Err(Bad::BadSig),
-            },
-            _ => return Err(Bad::BadSig),
+            }
+        } else {
+            match prev_holder {
+                // A bare root is held by the owner's passkeys (KEY-4).
+                None if any_signed(owners, &msg, link.sig.get()) => {}
+                // A link is signed by its parent's holder, or by a passkey that
+                // narrows the key for that same holder (KRN-ownerlink).
+                Some(p) if signed(p, &msg, link.sig.get()) => {}
+                Some(p) if p == holder => match who_signed(owners, &msg, link.sig.get()) {
+                    Some(o) => {
+                        by_owner = true;
+                        narrowers.push(o.clone());
+                    }
+                    None => return Err(Bad::BadSig),
+                },
+                _ => return Err(Bad::BadSig),
+            }
         }
         let id = wire::link_id(&prev, link);
         let scope = if i == 0 {
@@ -863,6 +880,7 @@ mod tests {
         let mut l = Link {
             caveats: Some(cavs),
             holder: Bytes(Some(pub_(holder))),
+            sub: None,
             sig: Bytes(None),
         };
         l.sig = Bytes(Some(
@@ -902,6 +920,90 @@ mod tests {
             chain(&root(&party(9)), &owners).unwrap_err(),
             Bad::WrongOwner
         );
+    }
+
+    /// k narrowed for its own holder by sub-key `sub`, which `endorser` endorsed.
+    fn sub_narrow(k: &Key, sub: &SigningKey, endorser: &SigningKey, cavs: Vec<Caveat>) -> Key {
+        let tip = *chain_ids(k).last().unwrap();
+        let holder = k
+            .links()
+            .last()
+            .map(|l| l.holder.clone())
+            .unwrap_or_default();
+        let s = pub_(sub);
+        let mut l = Link {
+            caveats: Some(cavs),
+            holder,
+            sub: Some(wire::SubKey {
+                key: Bytes(Some(s.clone())),
+                sig: Bytes(Some(
+                    endorser.sign(&wire::subkey_msg(&s)).to_bytes().to_vec(),
+                )),
+            }),
+            sig: Bytes(None),
+        };
+        l.sig = Bytes(Some(
+            sub.sign(&wire::link_msg(&tip, &l)).to_bytes().to_vec(),
+        ));
+        let mut out = k.clone();
+        out.links.get_or_insert_with(Vec::new).push(l);
+        out
+    }
+
+    #[test]
+    fn a_sub_key_narrows_for_the_holder_under_an_endorsement() {
+        let (o, c, s, x) = (party(1), party(3), party(5), party(6));
+        let owners = vec![pub_(&o)];
+        let k = extend(&root(&o), &o, &c, bounds());
+        let n = sub_narrow(&k, &s, &o, vec![cav("verbs", 0, 0, Some(&["send"]))]);
+        let got = chain(&n, &owners).unwrap();
+        assert!(!got.by_owner);
+        assert_eq!(got.narrowers, vec![pub_(&o)]);
+        assert_eq!(
+            got.limits.verbs.iter().cloned().collect::<Vec<_>>(),
+            vec!["send".to_string()]
+        );
+        // Unendorsed, or endorsed by a stranger.
+        assert_eq!(
+            chain(&sub_narrow(&k, &s, &x, vec![]), &owners).unwrap_err(),
+            Bad::BadSig
+        );
+        // Signed by another key than the endorsed one.
+        let mut other = sub_narrow(&k, &s, &o, vec![]);
+        let tip = *chain_ids(&k).last().unwrap();
+        let l = other.links.as_mut().unwrap().last_mut().unwrap();
+        l.sig = Bytes(Some(x.sign(&wire::link_msg(&tip, l)).to_bytes().to_vec()));
+        assert_eq!(chain(&other, &owners).unwrap_err(), Bad::BadSig);
+        // A changed holder.
+        let mut moved = sub_narrow(&k, &s, &o, vec![]);
+        let l = moved.links.as_mut().unwrap().last_mut().unwrap();
+        l.holder = Bytes(Some(pub_(&x)));
+        l.sig = Bytes(Some(s.sign(&wire::link_msg(&tip, l)).to_bytes().to_vec()));
+        assert_eq!(chain(&moved, &owners).unwrap_err(), Bad::BadSig);
+        // A first link, and a short sub-key.
+        let mut first = sub_narrow(&root(&o), &s, &o, bounds());
+        first.links.as_mut().unwrap()[0].holder = Bytes(Some(pub_(&c)));
+        assert_eq!(chain(&first, &owners).unwrap_err(), Bad::BadSig);
+        let mut short = sub_narrow(&k, &s, &o, vec![]);
+        short
+            .links
+            .as_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .sub
+            .as_mut()
+            .unwrap()
+            .key = Bytes(Some(vec![0; 31]));
+        assert!(matches!(chain(&short, &owners), Err(Bad::Malformed(_))));
+        // It only narrows.
+        let wider = sub_narrow(
+            &n,
+            &s,
+            &o,
+            vec![cav("verbs", 0, 0, Some(&["send", "trash"]))],
+        );
+        assert!(matches!(chain(&wider, &owners), Err(Bad::Loosens(_))));
     }
 
     #[test]

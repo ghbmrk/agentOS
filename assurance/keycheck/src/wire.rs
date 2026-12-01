@@ -12,6 +12,7 @@ pub const DOMAIN_ROOT: &str = "agentos.key.root.v1\x00";
 pub const DOMAIN_LINK: &str = "agentos.key.link.v1\x00";
 pub const DOMAIN_USE: &str = "agentos.key.use.v1\x00";
 pub const DOMAIN_ID: &str = "agentos.key.id.v1\x00";
+pub const DOMAIN_SUBKEY: &str = "agentos.key.subkey.v1\x00";
 
 pub type Id = [u8; 32];
 
@@ -54,6 +55,16 @@ pub struct Root {
 pub struct Link {
     pub caveats: Option<Vec<Caveat>>,
     pub holder: Bytes,
+    /// A narrow-only sub-key signed this link, under an owner passkey's
+    /// endorsement (KEY-3).
+    pub sub: Option<SubKey>,
+    pub sig: Bytes,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SubKey {
+    pub key: Bytes,
     pub sig: Bytes,
 }
 
@@ -226,6 +237,13 @@ pub fn link_body(l: &Link) -> Vec<u8> {
     }
     j.raw(",\"holder\":");
     j.bytes(&l.holder);
+    if let Some(s) = &l.sub {
+        j.raw(",\"sub\":{\"key\":");
+        j.bytes(&s.key);
+        j.raw(",\"sig\":");
+        j.bytes(&s.sig);
+        j.raw("}");
+    }
     j.raw("}");
     j.0
 }
@@ -260,6 +278,11 @@ pub fn link_msg(prev: &Id, l: &Link) -> Vec<u8> {
     [DOMAIN_LINK.as_bytes(), prev, &link_body(l)].concat()
 }
 
+/// What an owner passkey signs to endorse sub-key `sub`.
+pub fn subkey_msg(sub: &[u8]) -> Vec<u8> {
+    [DOMAIN_SUBKEY.as_bytes(), sub].concat()
+}
+
 pub fn use_msg(tip: &Id, use_: &[u8]) -> Vec<u8> {
     [DOMAIN_USE.as_bytes(), tip, use_].concat()
 }
@@ -287,14 +310,22 @@ mod tests {
         let a = Link {
             caveats: None,
             holder: Bytes(None),
+            sub: None,
             sig: Bytes(None),
         };
         let b = Link {
             caveats: Some(vec![]),
             holder: Bytes(Some(vec![])),
+            sub: Some(SubKey {
+                key: Bytes(Some(vec![1])),
+                sig: Bytes(None),
+            }),
             sig: Bytes(None),
         };
         assert_eq!(link_body(&a), b"{\"caveats\":null,\"holder\":null}");
-        assert_eq!(link_body(&b), b"{\"caveats\":[],\"holder\":\"\"}");
+        assert_eq!(
+            link_body(&b),
+            b"{\"caveats\":[],\"holder\":\"\",\"sub\":{\"key\":\"AQ==\",\"sig\":null}}"
+        );
     }
 }
