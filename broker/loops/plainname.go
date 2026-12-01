@@ -19,6 +19,7 @@ var fuzzNames = map[string]string{
 	"at.FuzzTIM1ParseNetworkTime":   "the check that reads the network time",
 	"browser.FuzzParse":             "the check that reads browser replies",
 	"control.FuzzParse":             "the check that reads your commands",
+	"call.FuzzCut":                  "the check that splits what the speech model says on a call into sentences",
 	"decoder.FuzzDecode":            "the check that reads photos you send",
 	"digestqueue.FuzzLoadState":     "the check that reads my saved digest queue",
 	"guest.FuzzMCP":                 "the check that reads agent tool calls",

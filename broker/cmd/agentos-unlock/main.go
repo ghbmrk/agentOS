@@ -110,6 +110,9 @@ type config struct {
 	// EDGE-link-core-b-3). A Secret, so a line that formats the config
 	// shows no passphrase (CLK-1, #4833).
 	passphrase secret.Secret[[]byte]
+	// opened, for tests only, is handed the store unlock opened, so a test
+	// sees it closed, its key wiped, on every return (MUT-6368-fu, #6511).
+	opened func(*seal.Store)
 }
 
 func parse(args []string, stderr io.Writer) (config, error) {
@@ -197,6 +200,9 @@ func unlock(c config, pins pinSource) ([]byte, error) {
 		return nil, fmt.Errorf("agentos-unlock: %w", err)
 	}
 	defer st.Close()
+	if c.opened != nil {
+		c.opened(st)
+	}
 	// Lock after use (#2977, K6): with the store open, cap every boot path
 	// of its tpm slots, so for the rest of this boot no connection to this
 	// TPM, the kernel's on handoff.TPMFD included, unseals them again. A
@@ -578,9 +584,9 @@ func writeClerkAnchors(path string, anchors []key.PublicKey, stop func(int) bool
 }
 
 // putClerkAnchors writes the file for writeClerkAnchors through
-// privfile.WriteAtomic, then opens it to every reader. A crash between
-// the two leaves a file only root reads, which the clerks refuse until the
-// next boot writes it again. stop is a test seam only, as putCheckerSeed's.
+// privfile.WriteAtomicMode at 0644, so it is open to every reader from the
+// rename on and a crash at any step leaves no file at another mode
+// (MUT-6368-fu, #6511). stop is a test seam only, as putCheckerSeed's.
 func putClerkAnchors(path string, anchors []key.PublicKey, stop func(int) bool) error {
 	dir := filepath.Dir(path)
 	if err := ownDir(dir, 0o755, 0o022); err != nil {
@@ -594,12 +600,9 @@ func putClerkAnchors(path string, anchors []key.PublicKey, stop func(int) bool) 
 	}
 	b, err := handoff.EncodeAnchors(anchors)
 	if err == nil {
-		err = privfile.WriteAtomic(dir, filepath.Base(path), b, stop)
+		err = privfile.WriteAtomicMode(dir, filepath.Base(path), b, 0o644, stop)
 	}
-	if err != nil {
-		return err
-	}
-	return os.Chmod(path, 0o644)
+	return err
 }
 
 // writeCheckerSeed makes path hold the store's code seed sealed under the
