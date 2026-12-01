@@ -768,6 +768,13 @@ def _put(src, dest):
             os.unlink(tmp)
 
 
+def _drop(path):
+    try:
+        os.unlink(path)
+    except OSError as e:
+        print("::warning::%s could not be dropped from the cache: %s" % (path, e), file=sys.stderr)
+
+
 def fetch(path, name, dest):
     """Writes the pinned bytes of name to dest: from PINS_CACHE when a file there hashes to the pin,
     else from its first source that serves them (and then into PINS_CACHE)."""
@@ -789,7 +796,7 @@ def fetch(path, name, dest):
             print("::warning::%s: the cached %s hashes to %s, pinned %s; dropped, fetching afresh. If this "
                   "repeats, delete the cache entry this job restored so main saves a good one (#6188)"
                   % (pins[0].where(), name, got, pins[0].sha), file=sys.stderr)
-            os.unlink(cache)
+            _drop(cache)
         for i, p in enumerate(pins):
             if not download(p.source, tmp, "last" if i == len(pins) - 1 else "fallthrough"):
                 print("%s: %s did not download from %s" % (p.where(), name, p.source), file=sys.stderr)
@@ -799,7 +806,10 @@ def fetch(path, name, dest):
                 # Bytes that miss the pin end the fetch: no retry or other source is asked to outvote them.
                 raise PinError("%s: %s from %s hashes to %s, pinned %s" % (p.where(), name, p.source, got, p.sha))
             if cache:
-                _put(tmp, cache)
+                try:
+                    _put(tmp, cache)
+                except OSError as e:  # the cache saves time only: a failed write never fails the fetch
+                    print("::warning::%s: %s not cached: %s" % (p.where(), name, e), file=sys.stderr)
             os.replace(tmp, dest)
             print("%s: sha256 %s from %s" % (name, got, p.source))
             return

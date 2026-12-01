@@ -316,6 +316,16 @@ class FetchLayer(unittest.TestCase):
             self.assertRaises(pins.PinError, pins.fetch, self.file, "alpha.bin", self.dest)
         self.assertEqual(os.listdir(self.cache), [])
 
+    def test_a_cache_that_cannot_be_written_never_fails_the_fetch(self):
+        pathlib.Path(self.file).write_text("%s  alpha.bin  %s\n" % (HA, U1))
+        pathlib.Path(self.cache).write_bytes(b"a file, not a directory")
+        self.answer({U1: [(0, 200, A)]})
+        with mock.patch.dict(os.environ, {"PINS_CACHE": self.cache}), mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            pins.fetch(self.file, "alpha.bin", self.dest)
+        self.assertEqual(pathlib.Path(self.dest).read_bytes(), A)
+        self.assertIn("alpha.bin not cached", err.getvalue())
+
     def test_curl_retries_nothing_itself(self):
         self.assertFalse([x for x in pins.CURL if x.startswith("--retry")])
         self.assertEqual(pins.CURL[-2:], ["-w", "%{http_code}"])
