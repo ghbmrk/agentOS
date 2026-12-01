@@ -709,7 +709,6 @@ func Copy(src, dst string) error {
 	}
 	defer syscall.Close(sfd)
 	c := &copier{links: map[[2]uint64]string{}}
-	defer c.release()
 	if _, err := c.copyAt(sp, sname, dp, dname, ""); err != nil {
 		return err
 	}
@@ -724,20 +723,10 @@ func Copy(src, dst string) error {
 
 // copier copies entries between directory handles. root is the copy's
 // root and links maps each hardlinked source inode to its first path in
-// the copy; a copier without links copies a single entry. held keeps a
-// handle on each inode in links until the copy ends, so none is freed
-// and its number reused mid-copy: a key seen again is the same file.
+// the copy; a copier without links copies a single entry.
 type copier struct {
 	root  int
 	links map[[2]uint64]string
-	held  []int
-}
-
-// release closes the handles the copier held.
-func (c *copier) release() {
-	for _, h := range c.held {
-		syscall.Close(h)
-	}
 }
 
 // tree copies what directory handle sfd holds into dfd; rel is its path
@@ -785,12 +774,7 @@ func (c *copier) copyAt(sdir int, sname string, ddir int, dname, rel string) (bo
 	if err != nil {
 		return false, err
 	}
-	kept := false
-	defer func() {
-		if !kept {
-			syscall.Close(h)
-		}
-	}()
+	defer syscall.Close(h)
 	self := fdPath(h, "")
 	switch st.Mode & syscall.S_IFMT {
 	case syscall.S_IFDIR:
@@ -822,7 +806,6 @@ func (c *copier) copyAt(sdir int, sname string, ddir int, dname, rel string) (bo
 		}
 		if c.links != nil && st.Nlink > 1 {
 			c.links[key] = rel
-			c.held, kept = append(c.held, h), true // held until the copy ends
 		}
 		return false, nil
 	case syscall.S_IFLNK:

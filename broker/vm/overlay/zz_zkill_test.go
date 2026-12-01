@@ -1160,36 +1160,33 @@ func TestPutReportsADestinationItCannotRead(t *testing.T) {
 	}
 }
 
-// The copier holds a handle on each hardlinked source inode, and only on
-// those, until the copy ends, so no inode number is reused mid-copy
-// (#6837 L3); Copy releases them all.
-func TestCopierHoldsHardlinkedSourcesUntilTheEnd(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
-	write(t, src, "one", "1")
-	write(t, src, "two", "2")
-	must(t, os.Link(filepath.Join(src, "two"), filepath.Join(src, "too")))
-	sfd, dfd := openDir(t, src), openDir(t, dst)
-	c := &copier{root: dfd, links: map[[2]uint64]string{}}
-	defer c.release()
-	for _, n := range []string{"one", "two"} {
-		if _, err := c.copyAt(sfd, n, dfd, n, n); err != nil {
-			t.Fatal(err)
-		}
+// Copy holds no handle per hardlinked inode: an escapee's layer of many
+// hardlinked files copies under a small handle limit (#6837 Security).
+func TestCopyOfManyHardlinksFitsASmallHandleLimit(t *testing.T) {
+	src := t.TempDir()
+	for i := range 300 {
+		f := filepath.Join(src, fmt.Sprint("f", i))
+		write(t, src, fmt.Sprint("f", i), "x")
+		must(t, os.Link(f, f+"l"))
 	}
-	if len(c.held) != 1 {
-		t.Fatalf("copier holds %d handles, want 1 (two's)", len(c.held))
+	var lim syscall.Rlimit
+	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim))
+	tight := lim
+	tight.Cur = uint64(openFDs(t) + 64)
+	must(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &tight))
+	t.Cleanup(func() { syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim) })
+	dst := filepath.Join(t.TempDir(), "copy")
+	err := Copy(src, dst)
+	must(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim))
+	if err != nil {
+		t.Fatalf("Copy of 300 hardlinked pairs under a tight handle limit: %v", err)
 	}
-	var held, two syscall.Stat_t
-	must(t, syscall.Fstat(c.held[0], &held))
-	must(t, syscall.Lstat(filepath.Join(src, "two"), &two))
-	if held.Ino != two.Ino {
-		t.Errorf("held inode %d, want two's %d", held.Ino, two.Ino)
+	var a, b syscall.Stat_t
+	must(t, syscall.Lstat(filepath.Join(dst, "f299"), &a))
+	must(t, syscall.Lstat(filepath.Join(dst, "f299l"), &b))
+	if a.Ino != b.Ino {
+		t.Error("f299 and f299l are not one inode in the copy")
 	}
-	i := 0
-	noLeak(t, "Copy of hardlinks", func() {
-		i++
-		must(t, Copy(src, filepath.Join(dst, fmt.Sprint("copy", i))))
-	})
 }
 
 // A view's entry is never opaque: there is no layer below it (root sets
