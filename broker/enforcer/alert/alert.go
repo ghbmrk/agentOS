@@ -72,8 +72,15 @@ const (
 	// The passkey in force cancelled the replacement a recovery code
 	// started, which also made a new recovery code (ENF-c-f7, #5645): it
 	// ends the open RecoveryCodeUsed, so one incident leaves one open
-	// alert whose text tells the whole story. Appended last.
+	// alert whose text tells the whole story. Appended after
+	// RecoveryCodeChanged.
 	RecoveryCancelled
+	// A Wi-Fi access point refuses the enforcer's pushes with
+	// push.ErrStalled (#4569, #6017): it keeps its old settings, a removed
+	// device's password included, until the owner checks it and restarts
+	// the enforcer. A text, never the light: a stall is not a known attack
+	// (D-254). Appended last.
+	APStalled
 )
 
 // Delivery is how a kind reaches the owner.
@@ -110,6 +117,7 @@ var kinds = map[Kind]spec{
 	RoutineLock:         {"RoutineLock", LogOnly, true, "%s locked."},
 	Trip:                {"Trip", Text, true, "Enforcer: %s touched a decoy or broke a limit, a known attack. The enforcer's page at home shows whether it was cut off or needs your passkey there to isolate it; its light stays red until that cut lifts: lift it, or resume the core's channel, with your passkey there."},
 	FactoryReset:        {"FactoryReset", Text, false, "Enforcer: a factory reset was run with the code inside its case, which drops its passkey and recovery code. Anyone who opened the case has that code, so someone else may have run it. Nothing can loosen its rules until a new passkey enrols. Enrol one and clear this on the enforcer's page at home. Until a passkey enrols, the page says \"This enforcer was factory reset.\" If it does not say so and you have not enrolled a passkey since, the reset did not finish: run it again there."},
+	APStalled:           {"APStalled", Text, false, "Enforcer: a Wi-Fi access point stopped taking the enforcer's settings, so a device you removed may still be able to join. The enforcer's page at home says what to check on it. Then restart the enforcer: unplug its power, wait ten seconds and plug it back in; your home networks stop working while it starts again. Clear this there too."},
 	RecordMissing:       {"RecordMissing", Text, true, "Enforcer: its record of %[1]s's cut is missing or unreadable, so %[1]s stays cut. Someone may have tampered with the enforcer: check it before you let %[1]s back on the enforcer's page at home. Its light stays red until you let %[1]s back there with your passkey."},
 }
 
@@ -465,14 +473,17 @@ func (a *Alerts) Paused() { _, _ = a.Raise(ChannelPaused, "") }
 // owner resumed the channel there (slice b).
 func (a *Alerts) Resumed() error {
 	a.mu.Lock()
-	i := a.open(ChannelPaused, "")
-	var err error
-	if i >= 0 {
-		err = a.resolve(i)
-	}
+	err := a.resumedLocked()
 	a.mu.Unlock()
 	a.show()
 	return err
+}
+
+func (a *Alerts) resumedLocked() error {
+	if i := a.open(ChannelPaused, ""); i >= 0 {
+		return a.resolve(i)
+	}
+	return nil
 }
 
 // Resolve closes open alert id. Only the enforcer's page calls it, after
@@ -552,15 +563,53 @@ func (a *Alerts) Reseal(ids []uint64) {
 // has an ID no cover names, whatever the journal kept of the covered
 // alerts' counts.
 func (a *Alerts) LiftedCovered(device string, ids []uint64) error {
-	if len(ids) == 0 {
-		a.show()
-		return nil
+	err := a.CloseCovered(device, ids, false)
+	a.show()
+	return err
+}
+
+// CloseCovered is LiftedCovered without showing the light, and, when
+// paused, Resumed too. The daemon's cuts call it under their own lock,
+// which the channel's Stage and the drop's hold take on every request, so
+// a slow bulb must not be waited on there (#6015 item 3); the caller shows
+// the light (Refresh) once it has let that lock go.
+func (a *Alerts) CloseCovered(device string, ids []uint64, paused bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var err error
+	if paused {
+		err = a.resumedLocked()
 	}
-	return a.lifted(device, ids)
+	if len(ids) == 0 {
+		return err
+	}
+	return errors.Join(err, a.liftedLocked(device, ids))
+}
+
+// Uncovered reports whether an open trip or missing record from device is
+// one no lift covers (not sealed by Cover or Reseal): a cut stands for it,
+// or should. The daemon asks at start-up, after a saved lift's IDs are
+// sealed again, so a box whose record and alerts disagree is set right
+// (#6015).
+func (a *Alerts) Uncovered(device string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.ContainsFunc(a.log, func(r Record) bool {
+		return r.Open && r.Kind.Lights() && r.Device == device && !a.sealed[r.ID]
+	})
 }
 
 func (a *Alerts) lifted(device string, ids []uint64) error {
 	a.mu.Lock()
+	err := a.liftedLocked(device, ids)
+	a.mu.Unlock()
+	a.show()
+	return err
+}
+
+// liftedLocked resolves device's open trips and missing records, only
+// those ids names when it is not nil; a.mu is held.
+func (a *Alerts) liftedLocked(device string, ids []uint64) error {
 	var err error
 	for i := range a.log {
 		r := a.log[i]
@@ -569,8 +618,6 @@ func (a *Alerts) lifted(device string, ids []uint64) error {
 		}
 		err = errors.Join(err, a.resolve(i))
 	}
-	a.mu.Unlock()
-	a.show()
 	return err
 }
 
