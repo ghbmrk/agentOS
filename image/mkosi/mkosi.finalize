@@ -99,8 +99,16 @@ WIFI_COMMAND_DIRS = ("usr/sbin", "usr/bin")
 WIFI_AGENTOS = ("usr/lib/agentos/agentos-ap", "usr/lib/agentos/agentos-netjoin")
 WIFI_UNITS = ("agentos-ap.service", "agentos-netjoin.service", "hostapd.service", "NetworkManager.service",
               "wpa_supplicant.service", "wpa_supplicant@.service")
-# The same chip's Bluetooth half, which nothing uses: these modules must never load (#1415).
-BLOCKED_MODULES = ("btusb", "btmtk")
+# Modules that must never load, with why: the same chip's Bluetooth half, which nothing uses (#1415), and
+# IMG-usermode-helper-pins (#6897): Linux 6.12's modules whose usermode helper root can point anywhere
+# through a module parameter or sysctl (drbd usermode_helper, nfsd cltrack_prog, ocfs2_stackglue
+# hb_ctl_path, uvesafb v86d), and binfmt_misc, whose registered interpreters the kernel
+# runs for every exec they match (image/ASSUMPTIONS.md IMG-usermode-helper-pins-1 lists the whole class).
+BT_WHY = "the image ships no Bluetooth"
+HELPER_WHY = "its kernel usermode helper's path is a root-writable parameter (#6897)"
+BLOCKED_MODULES = {"btusb": BT_WHY, "btmtk": BT_WHY, "drbd": HELPER_WHY, "nfsd": HELPER_WHY,
+                   "ocfs2_stackglue": HELPER_WHY, "uvesafb": HELPER_WHY,
+                   "binfmt_misc": "a registered interpreter would run for every exec it matches (#6897)"}
 # kmod 34's modprobe.d directories (default_config_paths in libkmod/libkmod.c), highest precedence
 # first, without /run (a tmpfs on the box).
 MODPROBE_DIRS = ("etc/modprobe.d", "usr/local/lib/modprobe.d", "usr/lib/modprobe.d", "lib/modprobe.d")
@@ -586,7 +594,7 @@ def _violations(root):
             + noexec_violations(root)
             + keeper_violations(root) + isolate_violations(root) + ram_kept_violations(root)
             + kexec_loader_violations(root) + kexec_sysctl_violations(root) + bpf_violations(root)
-            + clerk_key_violations(root)
+            + umh_violations(root) + clerk_key_violations(root)
             + assembly_violations(root) + driver_violations(root) + e2e_violations(root) + package_file_violations(root))
 
 
@@ -3537,6 +3545,38 @@ def bpf_violations(root):
     return out
 
 
+# IMG-usermode-helper-pins (#6897): the kernel runs a usermode helper as root with every capability, in the
+# init namespaces, outside any unit's confinement. Linux 6.12 (Debian 6.12.107's config) names its targets
+# three ways: built-in sysctls (UMH_SYSCTLS here, and kernel.core_pattern, which dump_violations pins to
+# CORE_PATTERN), fixed /sbin paths (reboot, request-key, bridge-stp, nfsd-recall-failed, TOMOYO's tomoyo-init), and parameters of
+# the modules BLOCKED_MODULES keeps from loading. Each sysctl must end, after every sysctl.d file, naming its
+# program on the verified /usr, and the tree's /sbin must be the merged-/usr link, so every fixed path
+# resolves into /usr too. CONFIG_UEVENT_HELPER (kernel.hotplug) is off in that kernel; the boot check reads
+# that it is absent. A cgroup v1 release_agent is refused by the command line (finish_image.py CGROUP_NO_V1).
+UMH_SYSCTL = "usr/lib/sysctl.d/99-agentos-umh.conf"
+UMH_SYSCTLS = (("kernel.modprobe", "/usr/sbin/modprobe"), ("kernel.poweroff_cmd", "/usr/sbin/poweroff"))
+UMH_SBIN = ("usr/sbin", "/usr/sbin")
+
+
+def umh_violations(root):
+    """IMG-usermode-helper-pins (#6897): each UMH_SYSCTLS key ends up its value after every sysctl.d file,
+    and /sbin is a link to usr/sbin."""
+    out = []
+    for key, want in UMH_SYSCTLS:
+        v = sysctl(str(root), key)
+        if v != want:
+            out.append("%s: %s is %s; must be %s, so the kernel runs only the program on the verified /usr "
+                       "(#6897)" % (UMH_SYSCTL.rsplit("/", 1)[-1], key, v, want))
+    try:
+        to = tree_readlink(str(root), "sbin")
+    except OSError:
+        to = None
+    if to not in UMH_SBIN:
+        out.append("/sbin: not a link to usr/sbin (%s); the kernel's fixed helper paths (/sbin/reboot, "
+                   "/sbin/request-key, /sbin/tomoyo-init) must resolve into the verified /usr (#6897)" % (to or "not a link"))
+    return out
+
+
 def bus_keep_violations(root, dirs):
     """#6037: each BUS_UNITS unit, its file (none for the transient agentos-kernel-reboot.service) and every
     drop-in systemd applies to it, lifts only BUS_DIR from the main side's mask: its InaccessiblePaths= is
@@ -4276,6 +4316,31 @@ def kmod_underscores(name):
     return bytes(out)
 
 
+# #6897 (Security on #6903): kmod matches install, remove and softdep names with glibc's fnmatch(pattern, name, 0);
+# the check models them with Python's fnmatchcase. The two provably agree only on this alphabet: * is any run of
+# bytes and ? any one (no FNM_PATHNAME or FNM_PERIOD; module names are ASCII), every other byte is itself. Without
+# [ there are no sets or classes, without \ no escapes, and no byte is locale-dependent. Any other name is refused,
+# never modelled (fail closed). blacklist lines need no gate: kmod compares them with streq.
+KMOD_PATTERN = re.compile(rb"[A-Za-z0-9_*?-]+")
+
+
+def kmod_pattern_refusals(rel, data, kinds):
+    """Each line of DATA, read as kmod_lines and kmod_token read it (before kmod_underscores, so a line kmod would
+    drop as a syntax error is refused too), whose KINDS name is outside KMOD_PATTERN."""
+    out = []
+    for ln in kmod_lines(data):
+        if ln[:1] in (b"", b"#"):
+            continue
+        cmd, pos = kmod_token(ln, 0)
+        if cmd not in kinds:
+            continue
+        name = kmod_token(ln, pos)[0]
+        if name is not None and not KMOD_PATTERN.fullmatch(name):
+            out.append("%s: %s %s: a pattern outside [A-Za-z0-9_*?-] is not modelled (glibc's fnmatch and Python's "
+                       "differ there); name the module" % (rel, cmd.decode(), name.decode(errors="backslashreplace")))
+    return out
+
+
 def kmod_installs(data, kinds=(b"install",)):
     """(module pattern, command) of each install line kmod 34's kmod_config_parse takes from DATA,
     in order. Words split on space and tab only; a line whose first byte is # is a comment; the
@@ -4319,8 +4384,9 @@ def bypass_reason(command):
 def bluetooth_violations(root):
     """#1415: firmware-mediatek also lets the MT7922's Bluetooth half come up. kmod uses the first
     install line whose pattern fnmatch()es the module, reading the files conf_files(kmod=True) lists
-    as kmod_installs does (#1528); that line must refuse the load. glibc's fnmatch differs from
-    Python's for [...] and \\, so a pattern holding either is refused rather than modelled."""
+    as kmod_installs does (#1528); that line must refuse the load. glibc's fnmatch, which kmod uses, agrees
+    with Python's only on KMOD_PATTERN's alphabet, so any other install or remove name is refused rather
+    than modelled (kmod_pattern_refusals, #6897)."""
     first, out = {}, []
     for f in conf_files(root, MODPROBE_DIRS, kmod=True):
         try:
@@ -4328,21 +4394,74 @@ def bluetooth_violations(root):
         except OSError as e:
             out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e.strerror))
             continue
+        out += kmod_pattern_refusals(f.rel, data, (b"install", b"remove"))
         for name, command in kmod_installs(data, (b"install", b"remove")):
             why = bypass_reason(command)
             if why:
-                out.append("%s: install/remove %s runs %s; it could load Bluetooth past its install line (#1528)"
+                out.append("%s: install/remove %s runs %s; it could load a blocked module past its install line (#1528)"
                            % (f.rel, name.decode(errors="backslashreplace"), why))
         for name, command in kmod_installs(data):
-            if b"[" in name or b"\\" in name:
-                out.append("%s: install %s: a pattern with [ or \\ is not modelled; name the module"
-                           % (f.rel, name.decode(errors="backslashreplace")))
-                continue
+            if not KMOD_PATTERN.fullmatch(name):
+                continue  # refused above
             for m in BLOCKED_MODULES:
                 if fnmatch.fnmatchcase(m.encode(), name):
                     first.setdefault(m, command.strip(b"\t ").decode(errors="replace"))
-    return out + ["modprobe.d: %s is not blocked (install %s %s); the image ships no Bluetooth"
-                  % (m, m, REFUSE[0]) for m in BLOCKED_MODULES if first.get(m) not in REFUSE]
+    return out + ["modprobe.d: %s is not blocked (install %s %s); %s"
+                  % (m, m, REFUSE[0], why) for m, why in BLOCKED_MODULES.items() if first.get(m) not in REFUSE] \
+        + softdep_violations(root)
+
+
+def softdep_count(rest):
+    """How many modules a softdep line's text after its module names, as kmod 34's kmod_config_add_softdep
+    counts them: words split on whitespace; "pre:" and "post:" set the mode; any other word after one counts."""
+    mode, n = False, 0
+    for w in rest.split():
+        if w in (b"pre:", b"post:"):
+            mode = True
+        elif mode:
+            n += 1
+    return n
+
+
+def softdep_violations(root):
+    """#6897 (hostcheck on #6903): kmod 34 ignores a module's install line when the first softdep entry
+    matching it names any module (__kmod_module_fill_softdep sets ignorecmd), so a blocked module with a
+    softdep loads past its block, as nfsd (softdep=pre: crypto-md5) did. kmod reads softdep lines from
+    modprobe.d and from each kernel's modules.softdep (depmod's copy of every module's own softdeps),
+    all sorted by file name (conf_files_insert_sorted), and takes the first entry that fnmatch()es the
+    module (kmod_module_get_softdeps). That entry must name none: "softdep <module> pre:" before
+    modules.softdep holds it. A modprobe.d name outside KMOD_PATTERN is refused (kmod_pattern_refusals)."""
+    confs = [(f.name.encode(), f) for f in conf_files(root, MODPROBE_DIRS, kmod=True)]
+    kernels, out = [], []
+    st = tree_lstat(str(root), "usr/lib/modules")
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        kernels = sorted(tree_listdir(str(root), "usr/lib/modules"))
+    for ver in kernels or [None]:
+        files = list(confs)
+        if ver is not None and tree_lstat(str(root), "usr/lib/modules/%s/modules.softdep" % ver) is not None:
+            files.append((b"modules.softdep", Conf(str(root), "usr/lib/modules/%s/modules.softdep" % ver)))
+        first = {}
+        for _, f in sorted(files, key=lambda x: x[0]):
+            try:
+                data = f.content()
+            except OSError as e:
+                if f.name == "modules.softdep":
+                    out.append("%s: unreadable (%s); the tree check never passes a file it cannot read" % (f.rel, e))
+                continue  # bluetooth_violations refuses an unreadable modprobe.d file
+            out += kmod_pattern_refusals(f.rel, data, (b"softdep",))
+            for name, rest in kmod_installs(data, (b"softdep",)):
+                if not KMOD_PATTERN.fullmatch(name):
+                    continue  # refused above
+                for m in BLOCKED_MODULES:
+                    if m not in first and fnmatch.fnmatchcase(m.encode(), name):
+                        first[m] = (f.rel, softdep_count(rest))
+        for m in BLOCKED_MODULES:
+            rel, n = first.get(m, (None, 0))
+            if n:
+                out.append("%s: softdep %s names %d module(s), so kmod ignores its install line and loads it; add "
+                           "\"softdep %s pre:\" to a modprobe.d file sorted before modules.softdep (#6897)"
+                           % (rel, m, n, m))
+    return out
 
 
 # tmpfiles.d as systemd-tmpfiles 257.13 lists it (conf_files, highest precedence first), with a

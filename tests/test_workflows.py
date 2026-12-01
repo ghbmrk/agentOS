@@ -1045,6 +1045,7 @@ _SLOT = "reads bytes from outside the trusted base; waits for a soak slot (one 3
 _OLD = "old core, frozen and being deleted (D-139)"
 _MODEL = "a model check of the package's own state over generated operations, not a parser of outside bytes"
 SOAK_UNFUZZED = {
+    "call FuzzCut": _SLOT,
     "camwire FuzzBundle": _SLOT, "camwire FuzzFrame": _SLOT, "camwire FuzzManifest": _SLOT,
     "clerk/camera FuzzStatusFrame": _SLOT, "clerk/devslot FuzzWire": _SLOT,
     "clerk/homekit FuzzAccessoriesJSON": _SLOT, "clerk/homekit FuzzResponse": _SLOT,

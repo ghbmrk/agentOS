@@ -509,4 +509,5 @@ func mutgateKills(t *testing.T) {
 	t.Run("EncodeTakesExactlyMaxFile", encodeTakesExactlyMaxFile)
 	t.Run("TPMSlotBounds", tPMSlotBounds)
 	t.Run("AFailedCreateWipesItsKey", aFailedCreateWipesItsKey)
+	t.Run("OnlyTPMSlotsCarryPolicies", onlyTPMSlotsCarryPolicies)
 }

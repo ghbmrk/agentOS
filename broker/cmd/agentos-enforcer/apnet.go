@@ -26,6 +26,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 
+	"github.com/ghbmrk/agentos/broker/enforcer/alert"
 	"github.com/ghbmrk/agentos/broker/enforcer/ap"
 	"github.com/ghbmrk/agentos/broker/enforcer/ap/push"
 	"github.com/ghbmrk/agentos/broker/enforcer/enrol"
@@ -87,6 +88,12 @@ type apState struct {
 	// after enrolment: from then on the setup network is gone for good
 	// (enrol.Network.Replaced), across restarts and factory resets.
 	Replaced bool `json:"replaced"`
+	// Fresh is the devices given a password since the owner last
+	// confirmed the new ones entered, sorted, and Mark that set's mark:
+	// it grows each time a device joins the set, so a confirm drawn
+	// before then clears nothing (#6019).
+	Fresh []string `json:"fresh,omitempty"`
+	Mark  uint64   `json:"mark,omitempty"`
 }
 
 // provisionAP stores the setup network's password, the sticker's, at
@@ -308,11 +315,13 @@ func (n *apNet) files() (uint64, []ap.File, error) {
 		return n.gen, files, err
 	}
 	if h != n.hash {
-		next := apState{Keys: cloneKeys(n.st.Keys), Replaced: true}
-		if _, err := next.Keys.Sync(doc); err != nil {
+		next := apState{Keys: cloneKeys(n.st.Keys), Replaced: true, Mark: n.st.Mark}
+		fresh, err := next.Keys.Sync(doc)
+		if err != nil {
 			return n.gen, nil, err
 		}
-		if !keysEqual(next.Keys, n.st.Keys) {
+		next.Fresh, next.Mark = freshAfter(n.st, next.Keys, fresh)
+		if !keysEqual(next.Keys, n.st.Keys) || !slices.Equal(next.Fresh, n.st.Fresh) || next.Mark != n.st.Mark {
 			if err := n.save(next); err != nil {
 				return n.gen, nil, fmt.Errorf("device Wi-Fi passwords not saved, so not pushed: %w", err)
 			}
@@ -344,6 +353,11 @@ func (n *apNet) report(p *apPoint, gen uint64, res push.Result, err error) {
 		switch {
 		case errors.Is(err, push.ErrStalled):
 			n.d.dp.Logf(fmt.Sprintf("access point %s: stalled, %d session opens waiting: %v", p.addr, res.Abandoned, err))
+			// The owner is texted too (#6017): home alone reaches only an
+			// owner who opens it. An alert still open counts the repeat.
+			if _, aerr := n.d.alerts.Raise(alert.APStalled, ""); aerr != nil {
+				n.d.dp.Logf(fmt.Sprintf("access point %s: %v alert: %v", p.addr, alert.APStalled, aerr))
+			}
 		case err != nil:
 			n.d.dp.Logf(fmt.Sprintf("access point %s: push failed: %v", p.addr, err))
 		default:
@@ -401,6 +415,11 @@ func (n *apNet) Replace() (enrol.Card, error) {
 	n.nudge()
 
 	err := n.await(g)
+	if err != nil {
+		// The detail is for the log; the owner gets the step (#6018).
+		n.d.dp.Logf("enrolment hand-over: " + err.Error())
+		err = errHandOver
+	}
 	n.mu.Lock()
 	n.replacing = false
 	if err == nil {
@@ -452,6 +471,32 @@ func (n *apNet) await(g uint64) error {
 	}
 }
 
+// errHandOver is a failed or late hand-over in the owner's words: the
+// step to take and none of the push's detail, which goes to the log. With
+// several access points a partial hand-over may have dropped the phone
+// before the undo brought the setup network back.
+var errHandOver = errors.New("your new Wi-Fi networks did not reach every access point. Check that each access point is powered on and that its cable runs to the enforcer's access-point port. If your phone left the setup network, join it again. Then try again in a minute.")
+
+// freshAfter is the set of device passwords still to be entered once keys
+// replace st's: st's set less the devices keys no longer hold, plus the
+// ids Sync just gave a password, and its mark: one more than st's when
+// Sync gave any, even to a device already in the set (a move to another
+// VLAN), since a confirm drawn before then saw the old password.
+func freshAfter(st apState, keys ap.Keys, fresh []string) ([]string, uint64) {
+	var out []string
+	for _, id := range st.Fresh {
+		if _, ok := keys.Device[id]; ok && !slices.Contains(fresh, id) {
+			out = append(out, id)
+		}
+	}
+	out = append(out, fresh...)
+	slices.Sort(out)
+	if len(fresh) == 0 {
+		return out, st.Mark
+	}
+	return out, st.Mark + 1
+}
+
 func (n *apNet) ownerCard() enrol.Card {
 	c, _ := n.st.Keys.NetworkCard(n.layout, policy.NetOwner)
 	return enrol.Card{SSID: c.SSID, Shown: c.Shown, QR: c.QR}
@@ -480,7 +525,8 @@ func (p pageAPs) Points() []page.APState {
 	defer p.n.mu.Unlock()
 	out := make([]page.APState, 0, len(p.n.points))
 	for _, x := range p.n.points {
-		out = append(out, page.APState{Addr: x.addr, Stalled: errors.Is(x.err, push.ErrStalled), Abandoned: x.res.Abandoned})
+		stalled := errors.Is(x.err, push.ErrStalled)
+		out = append(out, page.APState{Addr: x.addr, Stalled: stalled, Abandoned: x.res.Abandoned, Failing: x.err != nil && !stalled})
 	}
 	return out
 }
@@ -509,10 +555,46 @@ func (p pageAPs) Cards() []page.WiFiCard {
 	slices.Sort(ids)
 	for _, id := range ids {
 		if c, ok := n.st.Keys.DeviceCard(n.layout, id); ok {
-			out = append(out, page.WiFiCard{Device: id, SSID: c.SSID, Shown: c.Shown, Note: c.Note, QR: c.QR})
+			out = append(out, page.WiFiCard{Device: id, SSID: c.SSID, Shown: c.Shown, Note: c.Note, QR: c.QR,
+				New: slices.Contains(n.st.Fresh, id)})
 		}
 	}
 	return out
+}
+
+// Fresh is the mark of the device passwords still to be entered, 0 when
+// none is.
+func (p pageAPs) Fresh() uint64 {
+	p.n.mu.Lock()
+	defer p.n.mu.Unlock()
+	if len(p.n.st.Fresh) == 0 {
+		return 0
+	}
+	return p.n.st.Mark
+}
+
+// errCardsMoved refuses a confirm drawn before the set it confirms
+// changed.
+var errCardsMoved = errors.New("a device got a new Wi-Fi password since this page was drawn; open the home page again")
+
+// Entered confirms the device passwords waiting at mark entered. The set
+// is saved empty before the page stops marking it, so a restart never
+// brings back marks the owner confirmed, nor drops ones a failed save
+// kept.
+func (p pageAPs) Entered(mark uint64) error {
+	n := p.n
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.st.Fresh) == 0 || mark != n.st.Mark {
+		return errCardsMoved
+	}
+	next := n.st
+	next.Fresh = nil
+	if err := n.save(next); err != nil {
+		return fmt.Errorf("not saved, so the new passwords stay marked: %w", err)
+	}
+	n.st = next
+	return nil
 }
 
 func cloneKeys(k ap.Keys) ap.Keys {
