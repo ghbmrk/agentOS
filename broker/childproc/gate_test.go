@@ -86,6 +86,10 @@ var inPlace = map[string]string{
 	// and only the key pipe on handoff.KeyFD, so no root process lives on with the
 	// store key.
 	"cmd/agentos-unlock": "execs the kernel main in place after its privilege drop (STO-2b-1)",
+	// #6827: the mount helper mounts a machine's root in the machine's own
+	// namespaces, then replaces itself with the configured runsc, with
+	// runsc's fixed PATH alone, so nothing of it lives on beside runsc.
+	"cmd/agentos-machine-root": "execs runsc in place after mounting the machine's root (#6827)",
 }
 
 // launchers are the selectors, by import path, that start a process

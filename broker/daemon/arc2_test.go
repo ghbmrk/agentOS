@@ -38,12 +38,15 @@ var controlPath = map[string][]string{
 	"admission":           {},
 	"sockets":             {"sockets/peers"},
 	"sockets/peers":       {}, // the peer rule (#6039)
-	"cgroup":              {},
-	"budget":              {"admission", "cgroup"}, // RES-2 component budget (P2-5)
-	"accel":               {"admission"},           // RES-3 discovery from sysfs (P2-5)
-	"owner":               {"boxname", "control", "kernel/privfile", "modem"},
-	"modem":               {},
-	"boxname":             {}, // CH-21 name check, for NAME
+	// The machine uid's ACL grant on a service directory or socket (#6835):
+	// one xattr call, held to the control path's rules here.
+	"machineuid": {},
+	"cgroup":     {},
+	"budget":     {"admission", "cgroup"}, // RES-2 component budget (P2-5)
+	"accel":      {"admission"},           // RES-3 discovery from sysfs (P2-5)
+	"owner":      {"boxname", "control", "kernel/privfile", "modem"},
+	"modem":      {},
+	"boxname":    {}, // CH-21 name check, for NAME
 	// The modem bridge's contract and agentosd's end of it (P2-3w): types
 	// and an in-process queue; the bridge's client is bridgeclient.
 	"bridgeproto": {},
@@ -120,7 +123,7 @@ var controlPath = map[string][]string{
 	// It hosts the follow clerk on kernel/proc's clerk socket, under the
 	// owner's anchors read with clerk/handoff (#3430); kernel/proc serves
 	// and dials only unix sockets (netOK in inference_test.go).
-	"cmd/agentosd": {"daemon", "admission", "cgroup", "budget", "accel", "vm", "vm/gvisor", "guest", "meter", "modelroute", "journal", "owner", "change", "loops", "question", "clock", "grants", "workers", "quota", "modemlink", "guesterr", "localapi", "localsrv", "sockets", "follow", "update", "bridgeproto", "modem", "control", "mail", "mail/mailsock", "verb", "provagent", "owner/notice", "owner/notice/noticesock", "infer", "infer/supervise", "vision", "vision/supervise", "checker/checkersock", "localsrv/accountsock", "owner/kernelsock", "kernel/key", "kernel/privfile", "backup", "kernel/proc", "follow/followclerk", "clerk/handoff"},
+	"cmd/agentosd": {"daemon", "admission", "cgroup", "budget", "accel", "vm", "vm/gvisor", "guest", "meter", "modelroute", "journal", "owner", "change", "loops", "question", "clock", "grants", "workers", "quota", "modemlink", "guesterr", "localapi", "localsrv", "sockets", "follow", "update", "bridgeproto", "modem", "control", "mail", "mail/mailsock", "verb", "provagent", "owner/notice", "owner/notice/noticesock", "infer", "infer/supervise", "vision", "vision/supervise", "checker/checkersock", "localsrv/accountsock", "owner/kernelsock", "kernel/key", "kernel/privfile", "backup", "kernel/proc", "follow/followclerk", "clerk/handoff", "machineuid"},
 }
 
 // compositionRoot links the machine plane, so its transitive dependencies
@@ -162,7 +165,7 @@ var guestPlane = map[string]struct {
 	// It signs each machine's plans and hands them to the kernel's seam
 	// (PLN-5 (b)): the kernel's plan and key types, pure data and the key
 	// check, never the kernel's process (kernel/proc).
-	"guest": {[]string{"fold", "guesterr", "kernel", "kernel/key"}, []string{"os/exec", "plugin", "unsafe", "C"}},
+	"guest": {[]string{"fold", "guesterr", "kernel", "kernel/key", "machineuid"}, []string{"os/exec", "plugin", "unsafe", "C"}},
 	"meter": {nil, []string{"net", "os/exec", "plugin", "unsafe", "C"}},
 	// fold keeps an oversized tool result for the machine that produced it
 	// and hands back a stand-in. It stores bytes in memory. No network,
@@ -427,6 +430,7 @@ var stdExceptions = map[string][]string{
 	"kernel/privfile": {"syscall"},        // O_NOFOLLOW and Stat_t for the owner-only check
 	"pageca":          {"net", "syscall"}, // x509's excluded IP ranges are net.IPNet; O_NOFOLLOW and Stat_t for the sealed file
 	"loops":           {"syscall"},        // O_NOFOLLOW, O_NONBLOCK for the tamper digest (P3-4b-4c-nofollow)
+	"machineuid":      {"syscall"},        // O_PATH handle, setxattr and chmod for the machine uid's ACL (#6835)
 }
 
 // Never anywhere in the control path's transitive dependencies.

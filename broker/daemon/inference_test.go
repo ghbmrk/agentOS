@@ -129,18 +129,20 @@ var netOK = map[string]allowance{
 			"syscall.O_CLOEXEC", "syscall.O_DIRECTORY", "syscall.O_RDONLY", "syscall.Open", "syscall.SysProcAttr", "syscall.SysProcIDMap"}},
 	"journal": {"flock on the journal file", []string{"syscall.Flock", "syscall.LOCK_EX", "syscall.LOCK_NB"}},
 	"update":  {"flock on the update store; O_NOFOLLOW to open no planted link (#3942); Stat_t to read who owns each directory above the store (#3990); openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS to read a drive beneath its root (#3989), opened O_NONBLOCK and fstat'd so a FIFO or other non-regular file is refused, and ELOOP/EXDEV named as a link (#4918)", []string{"syscall.Flock", "syscall.LOCK_EX", "syscall.O_NOFOLLOW", "syscall.Stat_t", "syscall.O_DIRECTORY", "syscall.O_CLOEXEC", "golang.org/x/sys/unix.Openat2", "golang.org/x/sys/unix.OpenHow", "golang.org/x/sys/unix.O_RDONLY", "golang.org/x/sys/unix.O_CLOEXEC", "golang.org/x/sys/unix.RESOLVE_BENEATH", "golang.org/x/sys/unix.RESOLVE_NO_SYMLINKS", "golang.org/x/sys/unix.RESOLVE_NO_MAGICLINKS", "golang.org/x/sys/unix.EAGAIN", "golang.org/x/sys/unix.EINTR", "syscall.ELOOP", "syscall.EXDEV", "golang.org/x/sys/unix.O_NONBLOCK", "golang.org/x/sys/unix.O_NOCTTY", "golang.org/x/sys/unix.Stat_t", "golang.org/x/sys/unix.Fstat", "golang.org/x/sys/unix.S_IFMT", "golang.org/x/sys/unix.S_IFREG", "golang.org/x/sys/unix.SetNonblock", "golang.org/x/sys/unix.Close"}},
-	"vm/overlay": {"overlay files: xattrs, device nodes, stat, timestamps, the FICLONE ioctl for copies, and handle-relative deletion in a stopped worker's layer (CAP-8c), and directory handles to measure a layer past the path limit",
+	"vm/overlay": {"overlay files: xattrs, device nodes, stat, timestamps, the FICLONE ioctl for copies, and handle-relative deletion in a stopped worker's layer (CAP-8c), directory handles to measure a layer past the path limit, and handle-relative creation, owner and mode beneath a layer (#6834)",
 		[]string{"syscall.Close", "syscall.Dup", "syscall.EEXIST", "syscall.EINVAL", "syscall.ELOOP", "syscall.ENAMETOOLONG", "syscall.ENOENT",
-			"syscall.ENOTDIR", "syscall.ENOTEMPTY", "syscall.ENXIO", "syscall.Fstat", "syscall.Getxattr", "syscall.Listxattr",
-			"syscall.Mknod", "syscall.NsecToTimespec", "syscall.O_CLOEXEC", "syscall.O_DIRECTORY", "syscall.O_NOFOLLOW",
-			"syscall.O_RDONLY", "syscall.Open", "syscall.Openat", "syscall.Removexattr", "syscall.Rmdir", "syscall.SYS_IOCTL",
-			"syscall.S_IFCHR", "syscall.S_IFDIR", "syscall.S_IFLNK", "syscall.S_IFMT", "syscall.S_IFREG", "syscall.Setxattr",
+			"syscall.ENOTDIR", "syscall.ENOTEMPTY", "syscall.ENXIO", "syscall.Fchmod", "syscall.Fchownat", "syscall.Fstat", "syscall.Getxattr", "syscall.Listxattr",
+			"syscall.Mkdirat", "syscall.Mknodat",
+			"syscall.Mknod", "syscall.NsecToTimespec", "syscall.O_CLOEXEC", "syscall.O_CREAT", "syscall.O_DIRECTORY", "syscall.O_EXCL", "syscall.O_NOFOLLOW",
+			"syscall.O_RDONLY", "syscall.O_RDWR", "syscall.O_WRONLY", "syscall.Open", "syscall.Openat", "syscall.Removexattr", "syscall.Rmdir", "syscall.SYS_IOCTL",
+			"syscall.S_IFCHR", "syscall.S_IFDIR", "syscall.S_IFLNK", "syscall.S_IFMT", "syscall.S_IFREG", "syscall.S_ISGID", "syscall.S_ISUID",
+			"syscall.S_ISVTX", "syscall.Setxattr",
 			"syscall.Stat_t", "syscall.Statfs", "syscall.Statfs_t", "syscall.Syscall", "syscall.Timespec",
 			"syscall.TimespecToNsec", "syscall.Unlinkat", "syscall.UtimesNano"}},
-	"vm/gvisor": {"mounts and cgroup directory handles for runsc, and its SysProcAttr",
-		[]string{"syscall.Close", "syscall.EINVAL", "syscall.ENOENT", "syscall.MNT_DETACH", "syscall.MS_NODEV",
+	"vm/gvisor": {"mounts and cgroup directory handles for runsc, and its SysProcAttr (with the machine user namespace, #6827)",
+		[]string{"syscall.CLONE_NEWNS", "syscall.CLONE_NEWUSER", "syscall.Close", "syscall.Credential", "syscall.EINVAL", "syscall.ENOENT", "syscall.MNT_DETACH", "syscall.MS_NODEV",
 			"syscall.MS_NOSUID", "syscall.MS_PRIVATE", "syscall.Mount", "syscall.O_CLOEXEC", "syscall.O_DIRECTORY",
-			"syscall.O_RDONLY", "syscall.Open", "syscall.SysProcAttr", "syscall.Unmount"}},
+			"syscall.O_RDONLY", "syscall.Open", "syscall.SysProcAttr", "syscall.SysProcIDMap", "syscall.Unmount"}},
 	// Per-machine disk quotas (RES-4, SR2-3).
 	"quota": {"quotactl_fd and FS_IOC_FS[GS]ETXATTR on the machines' directories; capget/capset to drop CAP_SYS_RESOURCE on one thread; O_NOFOLLOW to tag a tree without following links, and O_DIRECTORY|O_NOFOLLOW to open a directory refusing a link or FIFO (REV-CHK-links, #3945); no network client",
 		[]string{"golang.org/x/sys/unix.CAP_SYS_RESOURCE", "golang.org/x/sys/unix.CapUserData", "golang.org/x/sys/unix.CapUserHeader",
@@ -159,6 +161,11 @@ var netOK = map[string]allowance{
 	// swap is opened without following a link or blocking on a FIFO.
 	"loops": {"O_NOFOLLOW and O_NONBLOCK to open a guest-writable file safely; no network client",
 		[]string{"syscall.O_NOFOLLOW", "syscall.O_NONBLOCK"}},
+	// The machine uid's grant on a guest service directory or socket
+	// (#6835): one setxattr of a POSIX access ACL, through an O_PATH handle
+	// that follows no link.
+	"machineuid": {"setxattr and chmod of the machine uid's access ACL through a no-follow handle, and the machine id map; no network client",
+		[]string{"syscall.Chmod", "syscall.Close", "syscall.EINVAL", "syscall.O_CLOEXEC", "syscall.O_NOFOLLOW", "syscall.Open", "syscall.Setxattr", "syscall.SysProcIDMap"}},
 	// The atomic replace of the owner state, the setup record and the
 	// question book (#2778): a temporary opened without following a link,
 	// and the owner-only check's file owner. SyncDir opens its directory

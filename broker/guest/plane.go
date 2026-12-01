@@ -40,10 +40,14 @@ import (
 	"time"
 
 	"github.com/ghbmrk/agentos/broker/fold"
+	"github.com/ghbmrk/agentos/broker/machineuid"
 )
 
 // Socket is the socket's file name inside a machine's services directory.
 const Socket = "broker.sock"
+
+// grant is machineuid.Chmod; a test makes it fail.
+var grant = machineuid.Chmod
 
 // Machines is the part of the machine manager (vm.Manager) the plane uses.
 type Machines interface {
@@ -58,7 +62,8 @@ type Machines interface {
 // Config configures New.
 type Config struct {
 	// Dir holds one directory per machine; created 0700, broker-held, and
-	// never mounted whole into any guest.
+	// never mounted whole into any guest. The machine uid may only pass
+	// through it, and reach its own directory's socket.
 	Dir      string
 	Machines Machines
 	// Kernel takes the machines' plans (PLN-5 (b)). Nil refuses every
@@ -203,7 +208,9 @@ func New(cfg Config) (*Plane, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(cfg.Dir, 0o700); err != nil {
+	// The machine uid passes through to its own directory, and lists
+	// nothing here (machineuid, #6835).
+	if err := machineuid.Chmod(cfg.Dir, 0o700, machineuid.Traverse); err != nil {
 		return nil, err
 	}
 	st, err := openStore(cfg.InboxPath)
@@ -235,8 +242,15 @@ func (p *Plane) Open(id string) (string, error) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return "", err
 	}
-	l, err := net.Listen("unix", filepath.Join(dir, Socket))
+	sock := filepath.Join(dir, Socket)
+	l, err := net.Listen("unix", sock)
 	if err != nil {
+		return "", err
+	}
+	// Root's alone whatever the umask, but for the machine uid, which the
+	// machine's gofer connects as; dir is mounted into this machine only.
+	if err := errors.Join(grant(dir, 0o700, machineuid.Read), grant(sock, 0o600, machineuid.Connect)); err != nil {
+		l.Close()
 		return "", err
 	}
 	m := &machine{id: id, dir: dir, slot: make(chan struct{}, p.cfg.MaxConns), box: newInbox(id, p.store), folds: p.folds}

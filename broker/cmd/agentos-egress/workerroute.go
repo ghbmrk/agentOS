@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ghbmrk/agentos/broker/egress"
+	"github.com/ghbmrk/agentos/broker/machineuid"
 	"github.com/ghbmrk/agentos/broker/netguard"
 )
 
@@ -273,12 +274,13 @@ func (p *workerRoutes) openRoute(id string, signIn bool) (string, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return "", err
 	}
-	// 0700 and 0600 whatever the umask: no other host uid may reach the
-	// route (K28). runsc reaches it through the worker's mount as root.
+	// 0700 and 0600 whatever the umask, and the machine uid, which the
+	// worker's gofer connects as through the worker's mount: no other host
+	// uid may reach the route (K28, #6835).
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := machineuid.Chmod(dir, 0o700, machineuid.Read); err != nil {
 		os.RemoveAll(dir)
 		return "", err
 	}
@@ -299,7 +301,7 @@ func (p *workerRoutes) openRoute(id string, signIn bool) (string, error) {
 		return "", fmt.Errorf("route %s: listener is %T, not a unix listener", id, ln)
 	}
 	ul.SetUnlinkOnClose(false)
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := machineuid.Chmod(path, 0o600, machineuid.Connect); err != nil {
 		ln.Close()
 		os.RemoveAll(dir)
 		return "", err

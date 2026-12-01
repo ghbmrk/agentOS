@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ghbmrk/agentos/broker/egress"
+	"github.com/ghbmrk/agentos/broker/machineuid"
 	"github.com/ghbmrk/agentos/broker/vault"
 	"github.com/ghbmrk/agentos/broker/vm"
 )
@@ -433,27 +434,19 @@ func TestA14ControlSocketAdmitsOnlyTheBroker(t *testing.T) {
 	}
 }
 
-// The route directory is 0700 and its socket 0600 whatever the umask, so no
-// other host uid reaches a worker's route; only the egress uid, and runsc
-// (root) through the worker's mount, do (A14, egress K28).
+// The route directory is 0700 and its socket 0600 whatever the umask, with
+// the machine uid's list and connect, so no other host uid reaches a
+// worker's route; only the egress uid, and the worker's gofer (the machine
+// uid) through the worker's mount, do (A14, egress K28, #6835).
 func TestA14RouteModesIgnoreTheUmask(t *testing.T) {
 	old := syscall.Umask(0)
 	defer syscall.Umask(old)
 	r := newWorkerRig(t)
 	dir := r.open(t, "pw-a")
-	fi, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m := fi.Mode().Perm(); m != 0o700 {
-		t.Fatalf("route directory mode %o, want 700", m)
-	}
-	fi, err = os.Stat(filepath.Join(dir, RouteSocket))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m := fi.Mode().Perm(); m != 0o600 {
-		t.Fatalf("route socket mode %o, want 600", m)
+	wantACL(t, dir, 0o700, machineuid.Read)
+	wantACL(t, filepath.Join(dir, RouteSocket), 0o600, machineuid.Connect)
+	if os.Geteuid() == 0 { // connecting as another uid needs root
+		onlyTheMachineUIDConnects(t, filepath.Join(dir, RouteSocket))
 	}
 }
 

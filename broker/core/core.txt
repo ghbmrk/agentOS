@@ -37,6 +37,8 @@ core verb
 core guest
 core meter
 core guesterr
+# The machine uid and its one grant to a guest socket path (#6835).
+core machineuid
 core kernel
 core clerk
 # The backup seal and key-table re-wrap (MIG-4-recovery-a, #3185; BAK-1, D-168).
