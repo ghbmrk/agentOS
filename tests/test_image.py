@@ -9196,7 +9196,7 @@ class EveryCheckCalledTest(unittest.TestCase):
               "credstore_violations", "stray_violations", "manager_environment_violations", "unit_made_dirs",
               "unit_made_paths", "unit_made_refusals", "user_unit_made_dir_violations", "inside_refusals", "gpt_auto_violations", "noexec_violations",
               "keeper_violations", "isolate_violations", "ram_kept_violations", "kexec_loader_violations",
-              "kexec_sysctl_violations", "bpf_violations", "umh_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
+              "kexec_sysctl_violations", "bpf_violations", "seccomp_violations", "umh_violations", "clerk_key_violations", "assembly_violations", "driver_violations",
               "e2e_violations", "package_file_violations")
 
     def checks(self):
