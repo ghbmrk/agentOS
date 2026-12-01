@@ -815,7 +815,9 @@ class WipeOnTest(unittest.TestCase):
 
     def test_finish_allows_only_that_word(self):
         conf = MK / "mkosi.conf"
-        entry = (ENTRY % H).replace("rw quiet", "rw quiet init_on_free=1")
+        # The entry passes every mkosi.conf word, as the built one must (#6908); init_on_free=1 is one.
+        entry = (ENTRY % H).replace("console=tty0 console=ttyS0 rw quiet", " ".join(finish.config_cmdline(conf)))
+        self.assertIn("init_on_free=1", finish.cmdline_words(entry))
         self.assertEqual(finish.cmdline_violations(entry, conf), [])
         # The exemption is the one parameter's name: init= and lookalikes are still refused, and the
         # word itself must still be in mkosi.conf.

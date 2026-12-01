@@ -263,7 +263,11 @@ class RootNoExecTest(unittest.TestCase):
         self.assertEqual(flags, ["rootflags=prjquota,noexec"])
         entry = (ENTRY % H).replace("rw quiet", "rw quiet " + flags[0])
         self.assertEqual(finish.noexec_violations(entry), [])
-        self.assertEqual(finish.cmdline_violations(entry), [])
+        # The allowlist takes the flag; the built entry also passes every other mkosi.conf word (#6908).
+        full = (ENTRY % H).replace("console=tty0 console=ttyS0 rw quiet", " ".join(finish.config_cmdline()))
+        self.assertIn(flags[0], finish.cmdline_words(full))
+        self.assertEqual(finish.noexec_violations(full), [])
+        self.assertEqual(finish.cmdline_violations(full), [])
 
     def test_an_entry_without_noexec_fails(self):
         base = ENTRY % H
