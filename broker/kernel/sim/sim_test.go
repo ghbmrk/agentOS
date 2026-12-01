@@ -221,7 +221,7 @@ func TestSimEraseReachesEveryViewOnce(t *testing.T) {
 	hits, erased := map[string]int{}, 0
 	for seed := 0; seed < seeds(); seed++ {
 		for at := 1; ; at++ {
-			r, err := RunErase(uint64(seed), at)
+			r, err := RunErase(uint64(seed), at, MutantNone)
 			if err != nil {
 				t.Fatalf("seed %d crash at write %d: %v", seed, at, err)
 			}
@@ -231,7 +231,7 @@ func TestSimEraseReachesEveryViewOnce(t *testing.T) {
 			}
 			hits[r.Hit]++
 		}
-		if _, err := RunErase(uint64(seed), 0); err != nil {
+		if _, err := RunErase(uint64(seed), 0, MutantNone); err != nil {
 			t.Fatalf("seed %d, no crash: %v", seed, err)
 		}
 	}

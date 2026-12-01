@@ -41,6 +41,19 @@ const (
 	MutantNoClock     Mutant = "kernel-no-reading"    // the kernel decides on its clock alone, not the guard's interval
 )
 
+// Each of these plants a defect only one check sees, so a test can show
+// that check names it.
+const (
+	MutantOpError      Mutant = "op-error"      // an op fails with an error that is no crash
+	MutantStrayEffect  Mutant = "stray-effect"  // the world holds an effect the log never dispatched, found after the last boot
+	MutantOutrunEnd    Mutant = "outrun-end"    // after the last op the log gets a dispatch of every plan, those of ended tasks too
+	MutantStaleCosign  Mutant = "stale-cosign"  // both hardware keys co-sign another batch's hash
+	MutantSelfCut      Mutant = "self-cut"      // the phone's own cut-off carries the owner's signature, so the kernel takes it
+	MutantStoreKeeps   Mutant = "store-keeps"   // an erase's store delete reports done and keeps the item (RunErase)
+	MutantReadOther    Mutant = "read-other"    // a read gives another text than the item's (RunErase)
+	MutantUnloggedRead Mutant = "unlogged-read" // a lineage reads with no content.read entry (RunErase)
+)
+
 // Config is one run.
 type Config struct {
 	Seed   uint64
@@ -833,7 +846,11 @@ func (s *sim) phoneOp() error {
 	switch s.pick(4) {
 	case 0, 1:
 		s.logf("phone signs its own cut-off")
-		if err := s.k.Unenroll(s.kt(), key.Unenroll(s.phone.pass, s.phone.pk)); !errors.Is(err, kernel.ErrNotUnenrolled) {
+		self := key.Unenroll(s.phone.pass, s.phone.pk)
+		if s.cfg.Mutant == MutantSelfCut {
+			self = key.Unenroll(s.owner.pass, s.phone.pk)
+		}
+		if err := s.k.Unenroll(s.kt(), self); !errors.Is(err, kernel.ErrNotUnenrolled) {
 			s.w.bad = append(s.w.bad, "a cut-off no hardware key signed was taken")
 		}
 		s.logf("cut phone off")
@@ -952,6 +969,9 @@ func (s *sim) grant(keys ...key.Key) error {
 	default:
 		cos = approve(keys, s.owner, s.spare)
 	}
+	if s.cfg.Mutant == MutantStaleCosign {
+		cos = approve(keys[1:], s.owner, s.spare)
+	}
 	err := s.widened(s.k.Issue(s.kt(), cos, keys...))
 	if errors.Is(err, kernel.ErrNeedsCosign) {
 		for _, c := range cos {
@@ -1060,8 +1080,8 @@ func (s *sim) check() error {
 	return nil
 }
 
-// Run drives one seed and returns the trace, or the first violated invariant.
-func Run(c Config) (*Result, error) {
+// newSim boots seed c's machine and grants its four roots, ready for its first op.
+func newSim(c Config) (*sim, error) {
 	rng := rand.New(rand.NewPCG(c.Seed, 0xa6e57))
 	var nseed [32]byte
 	for i := range nseed {
@@ -1099,11 +1119,23 @@ func Run(c Config) (*Result, error) {
 			s.pool = append(s.pool, hk)
 		}
 	}
+	return s, nil
+}
+
+// Run drives one seed and returns the trace, or the first violated invariant.
+func Run(c Config) (*Result, error) {
+	s, err := newSim(c)
+	if err != nil {
+		return nil, err
+	}
 	fail := func(err error) (*Result, error) {
 		return &Result{Trace: s.trace}, fmt.Errorf("seed %d op %d: %w\n%s", c.Seed, len(s.trace), err, strings.Join(tail(s.trace), "\n"))
 	}
 	for i := 0; i < c.Ops; i++ {
 		err := s.op()
+		if c.Mutant == MutantOpError {
+			err = errOpMutant
+		}
 		if errors.Is(err, errAnchor) {
 			err = nil // the owner's phone is out of reach; the machine keeps running
 		}
@@ -1123,11 +1155,17 @@ func Run(c Config) (*Result, error) {
 			return fail(err)
 		}
 	}
+	if c.Mutant == MutantOutrunEnd {
+		s.outrunEnd()
+	}
 	if err := s.rederive(); err != nil {
 		return fail(err)
 	}
 	if err := s.boot(); err != nil {
 		return fail(err)
+	}
+	if c.Mutant == MutantStrayEffect {
+		s.w.effects = append(s.w.effects, effect{idem: "stray"})
 	}
 	if err := s.check(); err != nil {
 		return fail(err)
@@ -1139,6 +1177,20 @@ func Run(c Config) (*Result, error) {
 		KeysWithTasks: s.keysWithTasks, TaskKeys: s.taskKeys, ReplayedTask: s.replayedTask, CancelledTask: s.cancelledTask}
 	r.tally(s.k.State(), r.Entries)
 	return r, nil
+}
+
+// errOpMutant is MutantOpError's error: no crash, so the run must fail on it.
+var errOpMutant = errors.New("sim: an op failed")
+
+// outrunEnd is MutantOutrunEnd's log: a dispatch of each plan's first
+// step, as a kernel that outran the narrowings that reached them would
+// write; a plan whose task has ended is one. Only the final rederive sees
+// it: the final boot replays it, and check finds no effect without its
+// dispatch.
+func (s *sim) outrunEnd() {
+	for _, id := range s.k.State().Order {
+		s.k.Log().Append(s.kt(), kernel.TStepDispatch, 1, map[string]any{"plan": id, "index": 0, "attempt": 1, "idem": kernel.Idem(id, 0)})
+	}
 }
 
 func tail(t []string) []string {

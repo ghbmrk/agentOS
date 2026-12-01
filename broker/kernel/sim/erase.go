@@ -33,6 +33,7 @@ type machine struct {
 	hit     string // the kind of write the crash fell on
 	flaky   bool   // stores fail deletes
 	rng     *rand.Rand
+	mutant  Mutant
 }
 
 func (m *machine) write(kind string) error {
@@ -106,19 +107,23 @@ func (c crashStore) Delete(h kernel.Hash) error {
 	if err := c.m.write("store"); err != nil {
 		return err
 	}
+	if c.m.mutant == MutantStoreKeeps {
+		return nil // the mutant store says done and keeps the item
+	}
 	return c.MemContent.Delete(h)
 }
 
 // EraseResult is one erase run.
 type EraseResult struct {
-	Crashed bool   // the armed write was reached
-	Hit     string // what it fell on: log, key or store
-	Erased  int    // plans the erases cancelled
+	Crashed bool           // the armed write was reached
+	Hit     string         // what it fell on: log, key or store
+	Erased  int            // plans the erases cancelled
+	Log     []kernel.Entry // the log the run ended with
 }
 
 // RunErase runs seed with a crash at the crashAt-th write of the erase
-// phase (0: none) and judges the end state.
-func RunErase(seed uint64, crashAt int) (EraseResult, error) {
+// phase (0: none), and mutant planted, and judges the end state.
+func RunErase(seed uint64, crashAt int, mutant Mutant) (EraseResult, error) {
 	rng := rand.New(rand.NewPCG(seed, 0xe7a5e))
 	var nseed [32]byte
 	for i := range nseed {
@@ -127,7 +132,7 @@ func RunErase(seed uint64, crashAt int) (EraseResult, error) {
 	head := gen(rng)
 	owner, spare, holder := gen(rng), gen(rng), gen(rng)
 	anchors := []key.PublicKey{owner.pk, spare.pk}
-	m := &machine{rng: rng}
+	m := &machine{rng: rng, mutant: mutant}
 	disk := &Disk{rng: rng}
 	cfg := kernel.Config{Store: crashLog{disk, m}, Anchor: &kernel.MemAnchor{}, Pub: head.pub, Sign: head.priv, Rand: rand.NewChaCha8(nseed)}
 	keys := crashKeys{kernel.NewMemKeys(), m}
@@ -200,9 +205,18 @@ func RunErase(seed uint64, crashAt int) (EraseResult, error) {
 	readOne := func() error {
 		h := order[rng.IntN(len(order))]
 		l := fmt.Sprintf("lineage-%d", rng.IntN(3))
-		pt, err := k.ReadFor(now, h, l)
+		var pt []byte
+		var err error
+		if mutant == MutantUnloggedRead {
+			pt, err = k.Read(h) // the plaintext with no content.read entry, naming no lineage
+		} else {
+			pt, err = k.ReadFor(now, h, l)
+		}
 		if err != nil {
 			return nil
+		}
+		if mutant == MutantReadOther {
+			pt = []byte("another item's text")
 		}
 		if string(pt) != items[h].text {
 			return errors.New("invariant: a read gave another item's text")
@@ -269,6 +283,7 @@ func RunErase(seed uint64, crashAt int) (EraseResult, error) {
 	if err := settle(kernel.RetryMax); err != nil {
 		return res, err
 	}
+	res.Log = k.Log().Entries()
 	if err := judgeErase(k, anchors, keys, stores, subs, gone, items); err != nil {
 		return res, err
 	}
