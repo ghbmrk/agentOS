@@ -306,3 +306,36 @@ func TestASendersSaveStoppedThroughReadSendersKeepsOneWhole(t *testing.T) {
 		}
 	}
 }
+
+// The record of grants owed a give-back's save stopped after each step, as a
+// crash would (#3028, REV-CHK-save): the record before loads whole until the
+// rename, the new one after, and the next save goes through.
+//
+// REQ: CLK-1, A22
+func TestAGiveBackSaveStoppedAtEveryStepKeepsOneWhole(t *testing.T) {
+	old := []owed{{Slot: "gmail/canary-old", Address: "old@gmail.test", Store: json.RawMessage(`"canary-old-store"`)}}
+	next := append(slices.Clone(old), owed{Slot: "gmail/canary-new", Address: "new@gmail.test", Store: json.RawMessage(`"canary-new-store"`)})
+	for i := 0; i < writeSteps; i++ {
+		dir := shortDir(t)
+		if err := saveOwed(dir, testSealer(), old, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveOwed(dir, testSealer(), next, stopAt(i)); !errors.Is(err, privfile.ErrStopped) {
+			t.Fatalf("step %d: %v, want stopped", i, err)
+		}
+		want := old
+		if i >= renamed {
+			want = next
+		}
+		o, err := loadOwed(dir, testSealer())
+		if err != nil || len(o) != len(want) || o[len(o)-1].Slot != want[len(want)-1].Slot {
+			t.Fatalf("stopped after step %d: the record %+v, %v; want %d entries", i, o, err, len(want))
+		}
+		if err := saveOwed(dir, testSealer(), next, nil); err != nil {
+			t.Fatalf("save after a stop at step %d: %v", i, err)
+		}
+		if o, err := loadOwed(dir, testSealer()); err != nil || len(o) != 2 || o[1].Address != "new@gmail.test" {
+			t.Fatalf("after the next save: %+v, %v", o, err)
+		}
+	}
+}
