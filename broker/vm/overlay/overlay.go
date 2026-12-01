@@ -540,14 +540,7 @@ func Diff(a, b View) ([]Change, error) {
 			// An opaque directory or a whiteout hides lower paths beneath it;
 			// those count as changes too.
 			if (e.Kind == Dir && e.Opaque) || e.Kind == Whiteout {
-				le, err := Stat(v.Lower, rel)
-				if err != nil {
-					return nil, err
-				}
-				if le.Kind != Dir {
-					continue
-				}
-				low, err := scanBeneath(v.Lower, rel)
+				low, err := scanBeneath(v.Lower, rel) // none unless a directory
 				if err != nil {
 					return nil, err
 				}
@@ -699,9 +692,6 @@ func ensureParents(dst, src View, rel string) error {
 // handles, so a directory swapped for a symlink in either is never
 // followed (#6834); src must itself be a directory, never a link to one.
 func Copy(src, dst string) error {
-	if _, err := os.Lstat(dst); err == nil {
-		return fmt.Errorf("overlay: %s already exists", dst)
-	}
 	sp, err := syscall.Open(filepath.Dir(src), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return &os.PathError{Op: "open", Path: src, Err: err}

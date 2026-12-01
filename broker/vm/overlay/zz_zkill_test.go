@@ -100,6 +100,9 @@ func TestParentOfFailuresReturnNoHandle(t *testing.T) {
 			t.Errorf("mustParent with %s = %v", c.what, merr)
 		}
 	}
+	if _, _, _, err := parentOf(filepath.Join(root, tooLong()), "a/x"); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Errorf("parentOf under a root name too long = %v, want ENAMETOOLONG", err)
+	}
 	dir, name, err := mustParent(root, "a/x")
 	if err != nil || name != "x" || dir < 0 {
 		t.Fatalf("mustParent a/x = %d, %q, %v", dir, name, err)
@@ -273,8 +276,10 @@ func TestWriteNewFailures(t *testing.T) {
 	if err := WriteNew(root, "have", nil); op(err) != "create" {
 		t.Errorf("WriteNew over a file = %v, want the create error", err)
 	}
+	n := 0
 	noLeak(t, "WriteNew", func() {
-		WriteNew(root, "d/e/have", []byte("x"))
+		n++
+		must(t, WriteNew(root, fmt.Sprintf("d/e/new%d", n), []byte("x")))
 		WriteNew(root, "file/x", nil)
 		WriteNew(root, "have", nil)
 		WriteNew(filepath.Join(root, "gone"), "x", nil)
@@ -468,6 +473,7 @@ func TestDataExtentsStaysWithinSize(t *testing.T) {
 		{8192, []ext{{0, 8192}}}, // data ends at size; a hole past it
 		{4<<20 + 1, []ext{{0, 8192}, {4 << 20, 1}}},
 		{1 << 20, []ext{{0, 8192}}}, // the next data starts past size
+		{4 << 20, []ext{{0, 8192}}}, // the next data starts at size
 		{0, nil},
 	} {
 		got, err := run(c.size, nil)
@@ -485,6 +491,10 @@ func TestDataExtentsStaysWithinSize(t *testing.T) {
 	var all []ext
 	if err := dataExtents(proc, 100, func(off, n int64) error { all = append(all, ext{off, n}); return nil }); err != nil || fmt.Sprint(all) != "[{0 100}]" {
 		t.Errorf("extents without SEEK_DATA = %v, %v", all, err)
+	}
+	all = nil
+	if err := dataExtents(proc, 0, func(off, n int64) error { all = append(all, ext{off, n}); return nil }); err != nil || all != nil {
+		t.Errorf("extents of nothing without SEEK_DATA = %v, %v", all, err)
 	}
 	r, w, err := os.Pipe()
 	must(t, err)
@@ -539,8 +549,8 @@ func TestScanFailuresAndVanishing(t *testing.T) {
 	if _, err := scanBeneath(root, "../x"); !errors.Is(err, ErrUnsafe) {
 		t.Errorf("scanBeneath of a .. path = %v", err)
 	}
-	if _, err := scanBeneath(root, "a/"+tooLong()); err == nil {
-		t.Error("scanBeneath of a name too long gave no error")
+	if _, err := scanBeneath(root, "a/"+tooLong()); !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Errorf("scanBeneath of a name too long = %v, want ENAMETOOLONG", err)
 	}
 	noLeak(t, "Scan", func() {
 		Scan(root)
@@ -613,6 +623,12 @@ func TestLookupThroughEachKindOfParent(t *testing.T) {
 	if e, from, err := bad.Lookup("k"); err != nil || from != up || e.Kind != File {
 		t.Errorf("Lookup of an upper file over a bad lower = %v, %q, %v", e.Kind, from, err)
 	}
+	badUp := View{Lower: low, Upper: filepath.Join(up, tooLong())}
+	for _, rel := range []string{"k", "d/x"} {
+		if _, _, err := badUp.Lookup(rel); !errors.Is(err, syscall.ENAMETOOLONG) {
+			t.Errorf("Lookup of %s under an upper layer it cannot open = %v, want ENAMETOOLONG", rel, err)
+		}
+	}
 }
 
 func TestDiffSeesBeneathAWhiteoutAndFails(t *testing.T) {
@@ -634,8 +650,10 @@ func TestDiffSeesBeneathAWhiteoutAndFails(t *testing.T) {
 	if want := "added a,removed d,removed d/x,removed d/y,removed f"; strings.Join(got, ",") != want {
 		t.Errorf("Diff = %q, want %q", got, want)
 	}
-	bad := View{Lower: filepath.Join(low, tooLong()), Upper: b.Upper}
-	for _, c := range [][2]View{{bad, a}, {a, bad}} {
+	only := View{Lower: low, Upper: t.TempDir()}
+	write(t, only.Upper, "n", "new")
+	bad := View{Lower: filepath.Join(low, tooLong()), Upper: t.TempDir()}
+	for _, c := range [][2]View{{bad, only}, {only, bad}, {bad, b}} {
 		if _, err := Diff(c[0], c[1]); err == nil {
 			t.Error("Diff with a lower layer it cannot open gave no error")
 		}
@@ -940,6 +958,10 @@ func TestCopyReportsWhatItCannotRead(t *testing.T) {
 			must(t, os.Chmod(filepath.Join(s, "d"), 0o444))
 		}},
 		{"a directory it may not list", func(s string) { must(t, os.Mkdir(filepath.Join(s, "d"), 0)) }},
+		{"a directory it may not list, below", func(s string) {
+			must(t, os.MkdirAll(filepath.Join(s, "e", "d"), 0o755))
+			must(t, os.Chmod(filepath.Join(s, "e", "d"), 0))
+		}},
 		{"a file it may not read", func(s string) { must(t, os.WriteFile(filepath.Join(s, "f"), []byte("x"), 0)) }},
 	} {
 		root := t.TempDir()
@@ -955,6 +977,9 @@ func TestCopyReportsWhatItCannotRead(t *testing.T) {
 		})
 		if !errors.Is(err, syscall.EACCES) {
 			t.Errorf("Copy of %s = %v, want EACCES", c.what, err)
+		}
+		if strings.Contains(c.what, "may not list") && pathOp(err) != "openat" {
+			t.Errorf("Copy of %s = %v, want the openat error", c.what, err)
 		}
 	}
 	// The copy's own directory is made; a parent it may not write is not.
@@ -985,8 +1010,8 @@ func TestCopyAtRefusesWhatItWillNotMake(t *testing.T) {
 			t.Errorf("copyAt of %s onto a taken name = %v", n, err)
 		}
 	}
-	if _, err := c.copyAt(sfd, "gone", dfd, "g", "g"); err == nil {
-		t.Error("copyAt of a missing name gave no error")
+	if _, err := c.copyAt(sfd, "gone", dfd, "g", "g"); !errors.Is(err, syscall.ENOENT) {
+		t.Errorf("copyAt of a missing name = %v, want ENOENT", err)
 	}
 	if _, err := c.copyAt(openDir(t, "/dev"), "null", dfd, "n", "n"); !errors.Is(err, ErrUnsafe) {
 		t.Errorf("copyAt of a device = %v, want ErrUnsafe", err)
@@ -1021,5 +1046,68 @@ func TestWriteNewAllWritesEveryFileAndStopsAtAFailure(t *testing.T) {
 	}
 	if err := WriteNewAll(root, map[string][]byte{"../x": nil}); !errors.Is(err, ErrUnsafe) {
 		t.Errorf("WriteNewAll of a .. path = %v", err)
+	}
+}
+
+// A lower directory a whiteout hides, which Diff may not list: its error.
+func TestDiffReportsALowerItCannotList(t *testing.T) {
+	asUser(t)
+	low := t.TempDir()
+	write(t, low, "d/x", "1")
+	a := View{Lower: low, Upper: t.TempDir()}
+	b := View{Lower: low, Upper: t.TempDir()}
+	mkWhiteout(t, filepath.Join(b.Upper, "d"))
+	must(t, os.Chmod(filepath.Join(low, "d"), 0o444))
+	defer os.Chmod(filepath.Join(low, "d"), 0o755)
+	if _, err := Diff(a, b); !errors.Is(err, syscall.EACCES) {
+		t.Errorf("Diff over a lower dir it may not list = %v, want EACCES", err)
+	}
+}
+
+func TestPutStopsAtEachFailure(t *testing.T) {
+	low := t.TempDir()
+	write(t, low, "x/old", "image")
+	src := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	must(t, os.Mkdir(filepath.Join(src.Upper, "e"), 0o755))
+	write(t, src.Upper, "x/f", "new")
+	write(t, src.Upper, "f", "new")
+
+	// Absent on both sides: nothing is made, not even a parent.
+	dst := View{Lower: t.TempDir(), Upper: t.TempDir()}
+	must(t, Put(dst, src, "e/y"))
+	if e := stat(t, dst.Upper, "e"); e.Kind != Absent {
+		t.Errorf("Put of an absent path made its parent: %v", e.Kind)
+	}
+
+	// A parent that cannot be put fully stops the put beneath it.
+	dst = View{Lower: low, Upper: t.TempDir()}
+	mkWhiteout(t, filepath.Join(dst.Upper, "x"))
+	err := Put(dst, src, "x/f")
+	if os.Geteuid() != 0 {
+		if !errors.Is(err, syscall.EPERM) {
+			t.Errorf("Put beneath a parent it cannot mark opaque = %v, want EPERM", err)
+		}
+		if e := stat(t, dst.Upper, "x/f"); e.Kind != Absent {
+			t.Error("Put went on beneath a parent it could not put")
+		}
+	} else if must(t, err); !stat(t, dst.Upper, "x").Opaque {
+		t.Error("no opaque marker on the put parent")
+	}
+
+	// No upper layer at all: refused, nothing made.
+	gone := View{Lower: low, Upper: filepath.Join(t.TempDir(), "gone")}
+	if err := Put(gone, src, "f"); !errors.Is(err, ErrUnsafe) {
+		t.Errorf("Put into a missing upper layer = %v, want ErrUnsafe", err)
+	}
+
+	// What it cannot remove is the error, not a create over it.
+	if os.Geteuid() != 0 {
+		dst = View{Lower: t.TempDir(), Upper: t.TempDir()}
+		write(t, dst.Upper, "f/s/z", "old")
+		must(t, os.Chmod(filepath.Join(dst.Upper, "f", "s"), 0o555))
+		defer os.Chmod(filepath.Join(dst.Upper, "f", "s"), 0o755)
+		if err := Put(dst, src, "f"); !errors.Is(err, syscall.EACCES) {
+			t.Errorf("Put over a directory it cannot remove = %v, want EACCES", err)
+		}
 	}
 }
