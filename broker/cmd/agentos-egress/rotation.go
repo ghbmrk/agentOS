@@ -192,7 +192,8 @@ type rotateBegin struct {
 }
 
 // beginRotation authorizes a rotation of the chosen parts and holds it
-// for commitRotation, dropping any earlier one.
+// for commitRotation, dropping any earlier one once it has begun; a
+// refused begin leaves the earlier one waiting.
 func (c *custody) beginRotation(req rotateBegin) (*recovery.Pending, error) {
 	if n := utf8.RuneCountInString(req.PIN); req.PIN != "" && (n < MinPINLen || n > 64) {
 		return nil, errBadPIN
@@ -225,7 +226,10 @@ func (c *custody) beginRotation(req rotateBegin) (*recovery.Pending, error) {
 		// drop a newer rotation, nor hold a passphrase nobody will use.
 		return nil, errRotationGone
 	}
-	r.drop()
+	// A waiting rotation is dropped only once this one is authorized and
+	// begun (#4402 finding 5): a refused begin from another session must
+	// not cancel the owner's unconfirmed card. BeginRotate changes nothing
+	// on the drive, and r.mu holds commit and cancel off meanwhile.
 	b, err := c.rotBox()
 	if err != nil {
 		return nil, err
@@ -274,6 +278,7 @@ func (c *custody) beginRotation(req rotateBegin) (*recovery.Pending, error) {
 	default:
 		return nil, errInternal
 	}
+	r.drop()
 	r.p, r.id = p, req.ID
 	if set[recovery.PartRecovery] {
 		r.pin = req.PIN
