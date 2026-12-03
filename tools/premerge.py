@@ -3,7 +3,9 @@
 
   tools/premerge.py [--base origin/main] <reviewed-sha> [head]
   tools/premerge.py --needs-mark [--base origin/main] [head]   (--needs-mark in any position)
-  tools/premerge.py --check <comments.json> <pr-number> [--runs runs.json] [--base origin/main] [head]
+  tools/premerge.py --check <comments.json> <pr-number> [--runs runs.json] [--records reads.json [--records-base sha]]
+                    [--records-plan] [--base origin/main] [head]
+  tools/premerge.py --records [--base origin/main] [head]
   tools/premerge.py --bot <head-ref> --run <run.json> --output <artifact.zip> [--base origin/main] [head]
 
 Replays the reviewed commit onto the base content `head` carries (`git merge-tree` of the reviewed
@@ -59,10 +61,22 @@ exits 1. Without `--runs` it prints `needs-runs` and exits 1, so no caller reads
 Then it reads the MUTANTS-EQUIVALENT records on the merge of `head` into `base` (PREMERGE-records-merge, #6716), with this
 checkout's `tools/mutgate.py records` (Go on PATH): a problem the merge has and `base` lacks prints `needs-records <records>`,
 a check that could not run `needs-records error`, and a PR changing the check itself while main changed what it reads since
-the merge base `needs-main-merge <files>`; each exits 1 (`records_merged`). Once main changed none of it, such a PR whose
-changed check files are all gate files, and that leaves the records test as base has it, is read by its own CI's records
-test instead (PREMERGE-records-merge-fu, #6718); any other, such as one changing the lister tools/mutgate_stmts.go, is
-still read with base's copy, so merging main again does not clear its `needs-records`.
+the merge base `needs-main-merge <files>`; each exits 1 (`records_merged`). When the check files such a PR changed are
+all gate files and main left them alone, a record or record-package code main changed is instead read on the merge with
+the PR's own copy (PREMERGE-records-hold-scope, #7013); once main changed none of it, such a PR that leaves the records
+test as base has it is read by its own CI's records test (PREMERGE-records-merge-fu, #6718); any other, such as one
+changing the lister tools/mutgate_stmts.go, is still read with base's copy, so merging main again does not clear its
+`needs-records`.
+
+The gate never runs a records read itself (PREMERGE-records-secretless, #7015): the job that holds the premerge App key
+must not run code that a PR or a crafted tree can steer. premerge.yml's `records-plan` job runs `--check --records-plan`,
+which stops before `--runs` and prints `records` (exit 0) when every verdict is in and the records read has a read to make,
+else `none` (exit 1); the `records` job, which holds no token, secret or environment, then runs `--records`: the same
+`records_merged` with real reads, printing each read's problem lines as one JSON object keyed by the tree read and the
+check copy read with (`records_key`). The gate's `--check --records <file>` takes its reads from that object, on the
+merge into `--records-base` (the plan's base) when that is an ancestor of `base`; a read the object lacks prints
+`needs-records error`, so a records job that failed, was skipped or read another tree holds. Without `--records`, `--check`
+reads locally, as a session's local check does.
 
 `--bot` is the gate form for the generated-file bot PRs, which carry no verdict (PREMERGE-wire, #1860): it
 prints `bot` (exit 0) only when `head-ref` is one of the BOT branches, base..head changes nothing but that
@@ -76,6 +90,7 @@ trailer names.
 """
 import ast
 import collections
+import hashlib
 import importlib.util
 import io
 import json
@@ -1014,10 +1029,79 @@ RECORDS_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "GOROOT", "GOCACHE")
 NAMED = re.compile(r"broker/[^\s:'\"]+")
 
 
-def _records(cwd, treeish, tmp):
+def records_key(cwd, treeish, tools=None):
+    """The key of one records read (PREMERGE-records-secretless, #7015): the tree read, and for a read with a rev's copy
+    of the check, that commit and the check's files, so a read the records job made of another tree or copy never
+    answers for this one."""
+    tree = _git(cwd, "rev-parse", "--verify", "--end-of-options", f"{treeish}^{{tree}}").decode().strip()
+    if not tools:
+        return tree
+    rev = _git(cwd, "rev-parse", "--verify", "--end-of-options", f"{tools[0]}^{{commit}}").decode().strip()
+    return " ".join((tree, rev, *tools[1]))
+
+
+# What one read hands the gate (#7017 L3): each problem line becomes `<shown> #<sha256 of the whole line>`, its shown
+# text printable ASCII only and cut, so two lines are equal only when the whole lines are, and a read of more lines than
+# the gate takes becomes one line naming no file, which holds. The encoded `--records` line must also fit the 128 KiB an
+# environment string may hold on Linux (MAX_ARG_STRLEN), or the gate's step could not start and would post nothing:
+# RECORDS_BYTES bounds it, and `--records` prints nothing and fails past it, which the gate reads as no read (it holds).
+RECORDS_SHOWN = (100, 150)  # lines a read, characters a line
+RECORDS_BYTES = 100_000
+
+
+def _records_line(line):
+    text = "".join(c if " " <= c <= "~" else "?" for c in line)[:RECORDS_SHOWN[1]]
+    return f"{text} #{hashlib.sha256(line.encode(errors='surrogateescape')).hexdigest()}"
+
+
+def _shown_read(lines):
+    lines = sorted(lines)
+    if len(lines) > RECORDS_SHOWN[0]:
+        lines = [f"mutgate records: {len(lines)} problem lines, more than the {RECORDS_SHOWN[0]} the gate takes"]
+    return {_records_line(p) for p in lines}
+
+
+def records_reads(cwd, head="HEAD", base="origin/main"):
+    """{records_key: [problem]} for every read `records_merged` makes of head into base, run here (the records job),
+    each line as `_shown_read` gives it; the records job decides on those lines, as the gate will."""
+    reads = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        def read(treeish, tools):
+            got = _shown_read(_records(cwd, treeish, tmp, tools))
+            reads[records_key(cwd, treeish, tools)] = sorted(got)
+            return got
+        records_merged(cwd, head, base, read)
+    return reads
+
+
+SHOWN = re.compile(r"[ -~]{0,%d} #[0-9a-f]{64}" % RECORDS_SHOWN[1])
+
+
+def records_given(cwd, reads):
+    """A read for `records_merged` that only looks up the records job's answers; a missing or malformed one names no
+    file under broker/, so it holds as `needs-records error`."""
+    def read(treeish, tools):
+        key = records_key(cwd, treeish, tools)
+        got = reads.get(key) if isinstance(reads, dict) else None
+        if not isinstance(got, list) or not all(isinstance(p, str) and SHOWN.fullmatch(p) for p in got):
+            return {"mutgate records: the records job made no read of tree " + key.split(" ", 1)[0]}
+        return set(got)
+    return read
+
+
+class _Unread(Exception):
+    """`records_merged` reached a read (`--check --records-plan`)."""
+
+
+def _plan_read(treeish, tools):
+    raise _Unread
+
+
+def _records(cwd, treeish, tmp, tools=None):
     """The problems this checkout's `tools/mutgate.py records` prints on treeish's broker/ (vendor/ left out), run in a
     copy under tmp with this checkout's tools/ and broker/core/core.txt, so the tree is only data, as in mutgate.yml's
-    trusted jobs. A run that fails naming no problem, or times out, returns why."""
+    trusted jobs. tools, a (rev, files) pair, puts rev's copy of each of those files over this checkout's, removing
+    one rev lacks (PREMERGE-records-hold-scope, #7013). A run that fails naming no problem, or times out, returns why."""
     dest = pathlib.Path(tempfile.mkdtemp(dir=tmp))
     if not _git(cwd, "ls-tree", treeish, "--", "broker").strip():
         return set()  # no broker/: no record to read
@@ -1031,6 +1115,11 @@ def _records(cwd, treeish, tmp):
     core.parent.mkdir(parents=True, exist_ok=True)
     core.unlink(missing_ok=True)
     shutil.copyfile(TOOLS.parent / CORE, core)
+    for f in tools[1] if tools else ():
+        (dest / f).unlink(missing_ok=True)
+        if _git(cwd, "ls-tree", tools[0], "--", f).strip():
+            (dest / f).parent.mkdir(parents=True, exist_ok=True)
+            (dest / f).write_bytes(_git(cwd, "cat-file", "blob", f"{tools[0]}:{f}"))
     env = {k: os.environ[k] for k in RECORDS_ENV if k in os.environ} | {"GOFLAGS": "", "GOWORK": "off", "GOTOOLCHAIN": "local"}
     try:
         r = subprocess.run([sys.executable, "-I", str(dest / "tools/mutgate.py"), "records"], cwd=dest, env=env,
@@ -1066,30 +1155,60 @@ def _blob(cwd, rev, path):
     return _git(cwd, "cat-file", "-p", f"{rev}:{path}", ok=(0, 128)).decode(errors="surrogateescape")
 
 
-def records_merged(cwd, head="HEAD", base="origin/main"):
+def _loads(cwd, rev):
+    """The RECORDS_TOOLS rev's own copy of the check runs: the tools/ modules its mutgate.py loads (`gate_modules` on
+    rev's tools/*.py), the lister and the tier list; None when one of them does not parse."""
+    with tempfile.TemporaryDirectory() as d:
+        for f in _git(cwd, "ls-tree", "-z", "--name-only", rev, "--", "tools/").decode(errors="surrogateescape").split("\0"):
+            if f.endswith(".py") and "/" not in f[len("tools/"):]:
+                (pathlib.Path(d) / f[len("tools/"):]).write_bytes(_git(cwd, "cat-file", "blob", f"{rev}:{f}"))
+        try:
+            mods = gate_modules(pathlib.Path(d), roots=("mutgate",))
+        except (SyntaxError, ValueError):
+            return None
+    return {f"tools/{m}.py" for m in mods} | {"tools/mutgate_stmts.go", CORE}
+
+
+def records_merged(cwd, head="HEAD", base="origin/main", read=None):
     """(why, [problem]) the merge of head into base fails MUTANTS-EQUIVALENT records it did not fail on base (#6716),
     or (None, []).
 
     The merge `git merge-tree` writes is read with this checkout's tools, on the merge and, when that fails, on base: a
     problem naming broker/ that base's tree has too is main's own red and holds nothing; any other failure (the lister
     did not build, a timeout) holds. A conflicted merge, or one that leaves broker/ as base has it, reads none: GitHub
-    cannot merge the first, and the second is base's tree. A PR changing RECORDS_TOOLS changes the check itself, which
-    the gate never runs from a PR, so it holds as `needs-main-merge` while any main commit since the PR's merge base
-    changed a record, a .go file under a directory holding one on either side, or RECORDS_TOOLS: merging main in has CI
-    run the PR's check on them. Once none did, every merge ref CI ran on had the inputs this merge has, so the PR's own
-    RECORDS_PROOF run is the read (#6718), unless the PR changed that test or a check file outside MARK_PATHS: then
-    base's copy reads it as any PR."""
+    cannot merge the first, and the second is base's tree.
+
+    A PR changing the check (RECORDS_TOOLS, or a file its own mutgate.py loads) is read by the check main will run
+    after the merge, its own (#7013): while a main commit since its merge base changed a record or a .go file under a
+    directory holding one on either side, the merge is read with head's copy of the check's files over this
+    checkout's, even when broker/ merges as base has it, and only a problem base's own check also prints on base is
+    main's. That runs the PR's code in the gate, so it is allowed only when every check file the PR changed is a gate
+    file (MARK_PATHS: Security accepted this head before the gate reads records) and main changed none of the check
+    since the merge base (the merge's check is then head's); otherwise it holds as `needs-main-merge`, so merging
+    main in has CI run the PR's check on them. Once main changed none of it, every merge ref CI ran on had the inputs
+    this merge has, so the PR's own RECORDS_PROOF run is the read (#6718), unless the PR changed that test or a check
+    file outside MARK_PATHS: then base's copy reads it as any PR.
+
+    read(treeish, tools) answers each read; by default `_records` runs it here (`records_reads`, `records_given`)."""
     onto = _git(cwd, "merge-base", base, head).decode().strip()
-    mine = _files(cwd, onto, head, *RECORDS_TOOLS)
+    loads = _loads(cwd, head)
+    check = (*RECORDS_TOOLS, *sorted((loads or set()) - set(RECORDS_TOOLS)))
+    mine, own = _files(cwd, onto, head, *check), None
     if mine:
         held = {f.rsplit("/", 1)[0] for rev in (base, head) for f in _git(cwd, "ls-tree", "-r", "-z", "--name-only", rev,
                 "--", "broker").decode(errors="surrogateescape").split("\0") if f.endswith("/" + RECORD)}
-        if _git(cwd, "log", "--first-parent", "--format=%H", f"{onto}..{base}", "--", *RECORDS_TOOLS,
-                f":(glob)broker/**/{RECORD}", *(f":(glob){d}/**/*.go" for d in sorted(held))).strip():
-            return "needs-main-merge " + " ".join(mine), []
+        def moved(*paths):
+            return _git(cwd, "log", "--first-parent", "--format=%H", f"{onto}..{base}", "--", *paths).strip()
         # Only a check whose every changed file is a gate file (Security reviews it) is trusted to read itself: the
         # lister tools/mutgate_stmts.go is tier C, so a PR changing it is still read with base's copy (#6724 L3).
-        if all(MARK_PATHS.fullmatch(f) for f in mine) and (proof := _proof(_blob(cwd, base, RECORDS_PROOF[0]))) \
+        gated = loads is not None and all(MARK_PATHS.fullmatch(f) for f in mine)
+        if moved(f":(glob)broker/**/{RECORD}", *(f":(glob){d}/**/*.go" for d in sorted(held))):
+            if moved(*check) or not gated:
+                return "needs-main-merge " + " ".join(mine), []
+            own = (head, check)
+        elif moved(*check):
+            return "needs-main-merge " + " ".join(mine), []
+        elif gated and (proof := _proof(_blob(cwd, base, RECORDS_PROOF[0]))) \
                 and proof == _proof(_blob(cwd, head, RECORDS_PROOF[0])):
             return None, []
     out = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", base, head], cwd=cwd, capture_output=True)
@@ -1098,12 +1217,13 @@ def records_merged(cwd, head="HEAD", base="origin/main"):
     if out.returncode:  # an error (the object store not writable, a bad ref) never reads as a conflict
         raise subprocess.CalledProcessError(out.returncode, out.args, out.stdout, out.stderr)
     tree = out.stdout.decode().split()[0]
-    if not _files(cwd, base, tree, *RECORDS_TREE):
+    if not own and not _files(cwd, base, tree, *RECORDS_TREE):
         return None, []
     with tempfile.TemporaryDirectory() as tmp:
-        new = _records(cwd, tree, tmp)
+        read = read or (lambda treeish, tools: _records(cwd, treeish, tmp, tools))
+        new = set(read(tree, own))
         if any(NAMED.search(p) for p in new):
-            new -= _records(cwd, base, tmp)
+            new -= set(read(base, None))
     if not new:
         return None, []
     names = sorted({m.group(0) if (m := NAMED.search(p)) else "error" for p in new})
@@ -1119,11 +1239,21 @@ def main(argv):
             print(__doc__)
             return 2
         comments, pr, args, runs = json.load(open(args[1])), args[2], args[3:], None
-        while args[:1] in (["--base"], ["--runs"]) and len(args) > 1:
+        reads = rbase = None
+        plan = "--records-plan" in args  # in any position after the PR number
+        args = [a for a in args if a != "--records-plan"]
+        while args[:1] in (["--base"], ["--runs"], ["--records"], ["--records-base"]) and len(args) > 1:
             if args[0] == "--base":
                 base = args[1]
-            else:
+            elif args[0] == "--runs":
                 runs = json.load(open(args[1]))
+            elif args[0] == "--records":
+                try:
+                    reads = json.load(open(args[1]))
+                except ValueError:
+                    reads = {}  # unreadable: every read is missing, so it holds
+            else:
+                rbase = args[1]
             args = args[2:]
         v = verdict(comments, pr)
         if v is None or v[0] != "accept" or _named(v, "l3", pr):
@@ -1155,6 +1285,14 @@ def main(argv):
         if owed and not _accepted(sec, head, base):
             print(_named(sec, "security", pr) or "needs-security " + " ".join(owed))
             return 1
+        if plan:
+            try:
+                records_merged(".", head, base, _plan_read)
+            except _Unread:
+                print("records")
+                return 0
+            print("none")
+            return 1
         if runs is None:
             print(NO_RUNS)
             return 1
@@ -1162,13 +1300,33 @@ def main(argv):
         if held:
             print("needs-check " + " ".join(held))
             return 1
-        why, problems = records_merged(".", head, base)
+        if reads is None:
+            why, problems = records_merged(".", head, base)
+        else:
+            # The plan's base, when main has only moved on from it since, so a main merge while the records job ran
+            # does not leave every read missing; any other value reads on base.
+            on = rbase if rbase and subprocess.run(["git", "merge-base", "--is-ancestor", "--end-of-options", rbase, base],
+                                                   capture_output=True).returncode == 0 else base
+            why, problems = records_merged(".", head, on, records_given(".", reads))
         if why:
             for p in problems:
                 print(p, file=sys.stderr)
             print(why)
             return 1
         print("same")
+        return 0
+    if args[:1] == ["--records"]:
+        args = args[1:]
+        if args[:1] == ["--base"] and len(args) > 1:
+            base, args = args[1], args[2:]
+        if len(args) > 1:
+            print(__doc__)
+            return 2
+        out = json.dumps(records_reads(".", args[0] if args else "HEAD", base), sort_keys=True)  # one ASCII line
+        if len(out.encode()) > RECORDS_BYTES:
+            print(f"records: {len(out.encode())} bytes, over {RECORDS_BYTES}", file=sys.stderr)
+            return 1
+        print(out)
         return 0
     if args[:1] == ["--bot"]:
         if len(args) < 2:
