@@ -92,15 +92,15 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | VULN-go-x-5932 | Bump vendored golang.org/x/crypto once GO-2026-5932 has a fixed version (EVL-5, split from #2894). | #2855 | queued (later; tier A) |
 | VULN-openclaw-undici | Bump openclaw and npm in the guest once their bundled undici includes the GHSA-xjj6-f33q-929c fix (8.12.2 / 6.29.1). | #2855 | queued (release; tier A) |
 | CODEX-toolsh-outer-proc | CODEX-toolsh-outer-proc: agentos-toolsh fails at random in a pid namespace with an outer /proc (bwrap's /proc lookup); fail-closed. Serves CRED-5, A14 (later; from CODEX-pidns-cause) | CODEX-pidns-cause (#1616) | queued (later; from CODEX-pidns-cause) |
-| VULN-openclaw-glob | Bump npm in the guest once it bundles minimatch >= 11.0.1 and glob >= 14.0.2 (GHSA-g3hv-75wg-m249, GHSA-3g3m-2fjr-6pw4). | #2855 | queued (release; tier A) |
+| VULN-openclaw-glob | Bump npm in the guest once it bundles minimatch >= 11.0.1 and glob >= 14.0.6 (GHSA-g3hv-75wg-m249, GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c). | #2855 | queued (release; tier A) |
 | VULN-openclaw-held | VULN-openclaw-held: inlined copies in the OpenClaw 2026.10.9 guest accepted until a holder release inlines fixed versions | VULN-openclaw-inlined (#4187) | queued (later; tier A) |
 | VULN-unmarked-gaps | VULN-unmarked-gaps: unmarked copies the string-fingerprint check cannot see (small packages, minified-only packages, copies inside the holder's own unminified scripts, a second copy in a file that already names the package) | VULN-inlined-minified (#4234) | queued (later; tier A) |
 | MET-owner-export | MET-owner-export: the box writes its weekly owner-outcome counts to records/owner/ (needs brief; after G1) | #4935; G1 | queued (release; needs brief; after G1) |
 | VULN-prune-requalify | VULN-prune-requalify: requalify the pruned OpenClaw image (PLN-5, HLD-3) | VULN-controlui-drop (#4436) | queued (release) |
 | MUT-gremlins-memcap | MUT-gremlins-memcap: pin unleash_fitted's headroom guards and confirm the egress refit on a full sweep. Release; from L3 on #6533. | #6533 | building (release) |
-| CLAIMS-tier | CLAIMS-tier: lane-gate fails a PR whose body's Risk tier differs from risk_tier.py (OPERATING §3, §4 FIRST-PASS) | #6781 | queued (tier A; lane primary) |
+| CLAIMS-tier | CLAIMS-tier: PR template no longer asks the body for a Risk tier; risk_tier.py is the only source (OPERATING §3, §4 FIRST-PASS) | #6781 | building (tier A; lane primary) |
 | CI-soak-rotation | CI-soak-rotation: fuzz the 27 untrusted-input targets waiting for a soak slot. Release; from the #6728 build. | #6728 | queued (release) |
-| REV-PROOF-skill-fu-tag-r1 | REV-PROOF-skill-fu-tag-r1: define the five blocker evidence tags in OPERATING §4. Release; from L3 on #6857. | #6857 | queued (release) |
+| CLAIMS-tier-r | CLAIMS-tier-r: record the retired PR-body risk-tier finding in reviews/potency/README.md | #6982 | queued (tier A; lane primary) |
 
 ## Owner channel and approvals (SPEC §10)
 
@@ -148,7 +148,7 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | UX3-6-fu8 | MORE on a closed request says what happened to it | primary; unclaimed | queued (from #6625) |
 | KEY-3-subkey | KEY-3-subkey: the kernel's narrow-only sub-key signs KEY-9's narrowing as a key link, so clerks enforce it too (KEY-3, CLK-2) | #5673 | building (tier A; lane primary; kernel serial slot after #6780; needs brief) |
 | KEY-9-offer-surface | KEY-9-offer-surface: the owner page shows a key.narrowed offer and its price, and takes it as a new priced root (KEY-9, KEY-6) | #5673 | queued (release; tier B; lane primary; needs brief) |
-| KEY-9-spend-grown | KEY-9-spend-grown: AdmitSpend and Extend refuse a metered call under a key whose reach grew and is not yet narrowed (KEY-9) | #5673 | queued (release; tier A; lane primary; needs brief) |
+| KEY-9-spend-grown | KEY-9-spend-grown: AdmitSpend and Extend refuse a metered call under a key whose reach grew and is not yet narrowed (KEY-9) | #5673 | building (release; tier A; lane primary; needs brief) |
 | KEY-9-narrow-r | KEY-9-narrow-r: revoked-root skip, owed-set cache, Retry pre-check test and ASSUMPTIONS wording for key.narrowed (KEY-9) | #5673 | queued (release; tier A; lane primary; needs brief) |
 | KEY-5-first-key-gate | KEY-5-first-key-gate: the reversible-task first-approval key ignores the D-309 measure (KEY-5, D-141, D-309; release item of #4950) | #4950 | queued (waits on the D-141 first-approval key builder, which no row builds yet; size S) |
 | KEY-3-subkey-b | KEY-3-subkey-b: the kernel signs each key.narrowed entry as a sub-key link, so a step's key carries the narrowing to the clerk (KEY-3, CLK-2) | #6778 | queued (tier A; lane primary; kernel serial slot after #6778; needs brief) |
@@ -296,20 +296,18 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | NET-2-cap-basis-required | NET-2-cap-basis-required: every signed byte cap names its basis (D-248) | #4578, #5165 | building (release; tier A) |
 | ENF-shared-quota-b | ENF-shared-quota-b: a host cannot fill its shared segment's records (ct timeout plus per-MAC count and meter). Release; split from #4701; waits for Mark's card. | #4701 | queued (release; tier A; lane primary) |
 | HOST-1e2b | HOST-1e2b: host-untouched check on an S1 PC: the third-system snapshot procedure, RTC offset, the pcrlock index if P2-1 pins one, HOST-1d's opted-in disk excluded by the owner's flag. | #5746, #6135 | queued (tier A) |
-| ENF-light-f3 | ENF-light-f3: trip light restart, lift race and bulb latency follow-ups; (KRN-12, NET-2) | #4305 | building (release; tier A) |
-| ENF-l-ap-fail-shown | ENF-l-ap-fail-shown: home shows an access point whose push keeps failing | #6013 UX 3 | building(tier A; lane primary; brief briefs/ENF-l-b2.md) |
-| ENF-l-ap-stall-words | ENF-l-ap-stall-words: the stall reaches the owner by text and says how to restart | #6013 UX 4 | building(tier A; lane primary; brief briefs/ENF-l-b2.md) |
-| ENF-l-ap-handover-words | ENF-l-ap-handover-words: a failed hand-over says what to do, not SSH internals | #6013 UX 5 | building(tier A; lane primary; brief briefs/ENF-l-b2.md) |
-| ENF-l-ap-new-cards | ENF-l-ap-new-cards: home marks the device passwords still to enter and uses the owner's labels | #6013 UX 6 | building(tier A; lane primary; brief briefs/ENF-l-b2.md) |
 | ENF-l-ap-two-step | ENF-l-ap-two-step: enrolment shows the Owner Wi-Fi card before the hand-over, then enrols from the Owner network | #6013 UX 1 | building(tier A; lane primary; needs brief; after #6013) |
 | G1-e2e-ai-fu2 | G1-e2e-ai-fu2: split from B2-17 for mutgate: the refused-calls plural (#1890 item 7) and the boxe2e ASSUMPTIONS E9, E10 and E11 wording. (queued; class release; from the B2-17 restructure) | — | building (queued; class release; from the B2-17 restructure) |
 | ENF-light-f4 | ENF-light-f4: red-light line names only the step available now; (KRN-12, NET-2, CH-12) | #6011 | queued (release; tier A) |
-| ENF-l-ap-stall-retext | ENF-l-ap-stall-retext: a stall the owner cleared while it holds is texted again | #6811 Security | queued(tier A; lane primary; brief briefs/ENF-l-b2.md) |
+| ENF-l-ap-stall-retext | ENF-l-ap-stall-retext: a stall the owner cleared while it holds is texted again | #6811 Security | building(tier A; lane primary; brief briefs/ENF-l-b2.md) |
 | VULN-econf-sweep-fu | VULN-econf-sweep-fu: name the non-pam libeconf case in the sweep message; test a non-.so.0 libeconf. Release; from the reviews of #6815. | #6815 | queued (release; tier A) |
 | ENF-l-waiting-status | ENF-l-waiting-status: the recovery-waiting enrol screen states its own status | #6821 L3 3 / UX 2 | queued(tier A; lane primary; after #6821) |
 | G1-e2e-ai-fu3 | G1-e2e-ai-fu3: split from G1-e2e-ai-fu2 (#6661) for mutgate: the boxe2e ASSUMPTIONS E7, E9-E12 wording. (queued; class release; from the #6661 split) | — | queued (queued; class release; from the #6661 split) |
 | ENF-l-secret-deliver | ENF-l-secret-deliver: carry a released device secret to its stack (NET-2, STO-4) | #3670 | queued (release; tier A) |
 | ENF-l-b2-f1 | ENF-l-b2-f1: pin the tick's secret prune and the stack restart loop (NET-2, STO-4) | #3670 | queued (release; tier A) |
+| ENF-l-enrol-mutants | ENF-l-enrol-mutants: kill or waive the enrol.go survivors #6821's tests widen into | #6821 mutgate | building(tier A; lane primary; gates #6821) |
+| ENF-l-ap-stall-card-order | ENF-l-ap-stall-card-order: home's stall card says to clear after the restart | #6998 UX | queued(tier B; lane primary; brief briefs/ENF-l-b2.md) |
+| ENF-l-ap-stall-remind | ENF-l-ap-stall-remind: a stall that holds texts once and stays in STATUS | #6998 Potency | queued(tier A; lane primary; brief briefs/ENF-l-b2.md) |
 
 ## Model routes and the Codex lane
 
@@ -384,10 +382,8 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | KRN-forget-c-confirm-close | KRN-forget-c-confirm-close: drop the bare erase op from the owner socket once agentosd erases only through forgetreply, so the kernel alone enforces D-314. From #5124. | #5124, #5125 | queued (release; tier A) |
 | NET-2-cap-sizing-owner | NET-2-cap-sizing-owner: the agentosd call site and backups wording call enflist.Propose, show ErrNoDailyBytes, and hand the owner the link. Sub B half of #4578. | #4578 | queued (release; tier A; sub B) |
 | ENF-down-report | ENF-down-report: a refused first firewall load exits the enforcer before any page is served and nothing reports the down enforcer. Release; from #5243. | #5243 | queued (release; tier A) |
-| TIM-1-interval-fu-b | TIM-1-interval-fu-b: agentosd's STATUS line moves to the interval, and the PLAN ON reply says consent is withdrawn. Release; from #5215. | #5215, #5216 | building (release; tier A) |
 | KRN-clock-hold-gap | KRN-clock-hold-gap: a hold started while Latest-Earliest is wide is not lengthened by the gap (unit after time-sync, window from Earliest while monotonic, or bound via #5391); STATUS can say why. Release; from #5387. | #5147, #5387, #5391, #5279 | queued (release; tier A) |
 | IMG-initrd-global-ext-dirs | IMG-initrd-global-ext-dirs: INITRD_IMAGE_DIRS adds /.extra/global_sysext and /.extra/global_confext when the image's systemd moves past v257. Release; blocked on that bump; from #5501 (Security). | #5488, #5501 | queued (release; tier A; blocked on the systemd bump) |
-| TIM-1-interval-fu-c | TIM-1-interval-fu-c: the question book moves off Guard.Now to the interval, and the clock drops the restricted mode's last API. Release; from #5216. | #5216, #5279 | queued (release; tier A) |
 | VULN-codex-openssl | VULN-codex-openssl: bump the codex pin once a release links OpenSSL 3.6.5 or later; until then the bundled entry records each fix's reach. Release; from #5888. | #5873, #5888 | queued (release; tier A; waits on a codex release) |
 | KEY-refusal-code | KEY-refusal-code: key.Refusal's code is a closed key.Code set only through key constructors (PLN-4, KRN-5) | #6021 review | queued (release; tier A; blocks #4736) |
 | KEY-refusal-code-r1 | KEY-refusal-code-r1: #6032 release items (kernel.Refusal encoding, code-var reassignment lint, requal named set, skew note, guest.set types) | #6032 review | queued (release; tier A; after #6032) |
@@ -408,11 +404,10 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | VULN-codex-musl | VULN-codex-musl: the Codex CLI's static musl libc (and code-mode-host's libc++abi) is unversioned, so no advisory is queried for it. Release; from #5885. | #5885, #5894 | queued (release; tier A) |
 | INBOX-unreadable-reason | INBOX-unreadable-reason: unreadable mail gets its own `unreadable` reason with the same protection as an alert, and the malformed-junk volume is measured. Release. | #6416, #6429 | queued (release; tier A) |
 | INBOX-unreadable-class | INBOX-unreadable-class: any part or subject the wording net cannot decode to text (charset, encoded subject, duplicate Content-Type, other text/*) makes the mail unreadable. Release. | #6416, #6429 | queued (release; tier A) |
-| NET-2-drop-cap-row-basis | NET-2-drop-cap-row-basis: the "drop a core cap" row of TestCapChangesAreLoosenings clears its Basis, so it exercises Classify and not check. Release. | #6144 | queued (release; tier A) |
+| NET-2-drop-cap-row-basis | NET-2-drop-cap-row-basis: the "drop a core cap" row of TestCapChangesAreLoosenings clears its Basis, so it exercises Classify and not check. Release. | #6144 | building (release; tier A) |
 | SPEC-krn2-core-record | SPEC-krn2-core-record: KRN-2 says the core grows under a committed record line, not a PR-body line. Release. | #6404 | building (release; L1 spec-diff) |
 | IMG-mkosi-local-fu4 | IMG-mkosi-local-fu4: local two-stage compare (two stage hosts, image.yml's reproduce Compare before an image is accepted). Release; blocked on Mark's design pick. | #6417, #6440 | queued (release; tier A) |
-| MUT-6368-fu | MUT-6368-fu: unlock sets the anchors file mode before the rename, seal tests pin that only TPM slots carry Policies, and a test pins the store-key wipe on every return. Release. | #6368, #6384 | building (release; tier A) |
-| CI-pin-liveness-sites | CI-pin-liveness-sites: move every remaining pinned download and pin file onto tools/pins.py. Release. | #6424 | queued (release; tier A) |
+| CI-pin-liveness-sites | CI-pin-liveness-sites: move every remaining pinned download and pin file onto tools/pins.py. Release. | #6424 | building (release; tier A) |
 | ENF-neigh-test-deadline | ENF-neigh-test-deadline: TestNeighboursFollowHolds waits on a barrier with a deadline, not a fixed 100 ms sleep. Release. | #5951 | building (release; tier B) |
 | ENF-nft-test-deadline-2 | ENF-nft-test-deadline-2: replace fixed 100 ms sleeps in the other nft netns tests with barriers and deadlines. Release. | #6546 | building (release; tier B) |
 | ENF-label-free-mutant | ENF-label-free-mutant: TestSharedLabelFreeLoad does not catch a record written when the label set did nothing. Release. | #6551 | queued (release; tier A) |
@@ -421,7 +416,6 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | CI-soak-green | CI-soak-green: triage #190 and restore a passing soak run. Release. | #6569, #6570 | building (release) |
 | TOOL-mutgate-memcap-fu3 | TOOL-mutgate-memcap-fu3: a shim fault with no writable marker (both opens fail, write and unlink fail, or the shim dies outside shim_entry) never reads KILLED. Release. | #6512, #6557 | queued (release; tier A) |
 | ROUTE-anthropic-late-error | ROUTE-anthropic-late-error: a late Anthropic stream error event forwards the provider's message to the guest; send the generic provider stream error as OpenAI now does (release; from B2-1 #1460) | ROUTE-anthropic-late-error | building (release; tier A; from B2-1) |
-| ROUTE-cancel-race | ROUTE-cancel-race: a provider 429/5xx racing the meter's time limit is read as cancelled and the route is not cooled (release; from #6607) | ROUTE-cancel-race | queued (release; tier A; from #6607) |
 | PAGE-stopping-text | PAGE-stopping-text: every local page action refused with 'stopping' says agentOS is restarting, not its generic failure (from #1752 P8; tier A) | #1752 | building |
 | VULN-gobwas-ws-r2 | VULN-gobwas-ws-r2: sipline WS loopback test near sipgo's message-size limit. Release; from #6647. | #6646 | building (release; tier A) |
 | B3-16-r1 | B3-16-r1: Gmail connect DUse after a finished sign-in says it is already connected. Release; from #6632. | #3014 | queued (release; tier A) |
@@ -438,23 +432,17 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | CTL-prefix-invalid-tail | CTL-prefix-invalid-tail: control.Prefix never returns more than len(s), invalid UTF-8 included. | #6625 | building (release; tier A) |
 | MUT-kill-5974-owner-4-fu | MUT-kill-5974-owner-4-fu: auto-reply approval shows the reply, not only its filter name; tighten #6744's refusal tests. | #6741, #6744 | queued (release; tier A) |
 | PLAN-control-words | PLAN-control-words: PLAN <plan> OFF/ON control words; the ON reply says consent stays withdrawn and where to give it. Release; from #5279. | #5279, #5215 | queued (release; tier A; needs brief) |
-| OWN-page-session-mut4 | OWN-page-session-mut4: the rest of #5848's old cmd/agentosd survivors (13 files; 4 split to #6873, 2 to #6875) | #5848 | building (release; tier A; after #5848) |
-| TOOL-mutgate-method-name-marks | TOOL-mutgate-method-name-marks: a method call on an imported type's value does not mark a package var | #5848 | queued (release; tier A gate file) |
+| TOOL-mutgate-method-name-marks | TOOL-mutgate-method-name-marks: a method call on an imported type's value does not mark a package var | #5848 | building (release; tier A gate file) |
 | MUT-kill-localui-1 | MUT-kill-localui-1: kill or prove 48 localui survivor lines in recovery.go, agent.go, pages.go, card.go. | #6597 | building (release; tier A) |
-| MUT-kill-localui-2 | MUT-kill-localui-2: kill or prove 50 localui survivor lines in server.go, paused.go, wired.go, accounts.go. | #6597 | building (release; tier A) |
-| MUT-kill-localui-5 | MUT-kill-localui-5: kill or prove 48 localui survivor lines in rotwire.go, backups.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-7 | MUT-kill-localui-7: kill or prove 50 localui survivor lines in setuphooks.go, follow.go. | #6597 | building (release; tier A) |
-| MUT-kill-localui-8 | MUT-kill-localui-8: kill or prove 49 localui survivor lines in homekit.go, connect.go, keepersetup.go. | #6597 | building (release; tier A) |
 | MUT-kill-localui-10 | MUT-kill-localui-10: kill or prove 49 localui survivor lines in accountplan.go, claim.go, ifaddrs_linux.go, plansignin.go, localsrv.go, setup.go, setuptext.go. | #6434, #6597 | building (release; tier A) |
 | MUT-kill-localui-11 | MUT-kill-localui-11: kill or prove 48 localui survivor lines in main_linux.go, nofollow_linux.go, report.go, parse.go. | #6595 | building (release; tier A) |
-| MUT-kill-localui-12 | MUT-kill-localui-12: kill or prove 28 localui survivor lines in guesttask_linux.go, phone_linux.go, pty_linux.go. | #6595 | building (release; tier A) |
 | MOR-clear-owner-fu2 | MOR-clear-owner-fu2: the repeated-failure shutdown line names a fix the owner can act on; a FIFO record cannot hang STATUS. Release; from L3 on #6755. | #6755 | queued (release) |
 | MUT-kill-sim-f1 | MUT-kill-sim-f1: the sim's set-up grants are not backdated, so a run's first day has no live root. Release; from MUT-kill-sim part 2 (#6575). | #6794 | queued (release) |
 | CTL-agent-starting-bound | CTL-agent-starting-bound: STATUS's starting line has a time bound, then names the step that works. Release; from #6753 (UX, L3). | #6176, #6753 | queued (release; tier A) |
 | TOOL-mutgate-symbol-reach | TOOL-mutgate-symbol-reach: mutgate reads linkname and non-Go files across the test binary's deps, so a helper pulled by symbol widens | #6762 | queued (release; tier A gate file) |
-| HEIC-chroma-depth | HEIC-chroma-depth: heic converts chroma at the luma depth when the two differ. Release; from building #6726. | #6726 | queued (release) |
+| HEIC-chroma-depth | HEIC-chroma-depth: heic converts chroma at the luma depth when the two differ. Release; from building #6726. | #6726 | building (release) |
 | INBOX-dkim-bounded-verify-1-restore | INBOX-dkim-bounded-verify-1-restore: restore the DKIM bounded-verify ASSUMPTIONS row that #6514 dropped for a mutgate defect now fixed (#6584). Release. | #6422, #6514, #6584 | building (release; tier A) |
-| VULN-debian-r15-fu | VULN-debian-r15-fu: the four openssl -121481 and -121482 records' why texts name the installed 3.5.9-1~deb13u1, not 3.5.7. Release. | #6479, #6480, #6503 | building (release; tier A) |
 | IMG-machines-rootless | IMG-machines-rootless: gVisor machines run rootless in a user namespace behind a mount helper, with user.overlay xattrs and image ids shifted at build. Release. | #6826 | building (release; tier A) |
 | IMG-quota-out-of-core | IMG-quota-out-of-core: project-quota limits are set by a pre-start step on a fixed ID pool; the core only tags directories and reads use through statfs. Release. | #6826, #6827 | building (release; tier A) |
 | IMG-core-capbound | IMG-core-capbound: agentosd.service drops CAP_SYS_ADMIN, CAP_BPF and every unused capability, from an image-boot measurement. Release. | #6826, #6827 | queued (release; tier A) |
@@ -470,23 +458,21 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | VULN-wrapper-audit-script | VULN-wrapper-audit-script: a tools/ script lists the dlsym callers and reaching exports of each wrapper library, so a pin bump is a reviewable diff. | — | in review (release; tier C) |
 | OWN-page-session-mut5 | OWN-page-session-mut5: #6761's split-off cmd/agentosd survivors (agent, capoff, forgetpage, questions; 38) | #6761 | queued (release; tier A; after #6840, #6753, #6754, #6813) |
 | OWN-page-session-mut6 | OWN-page-session-mut6: #6761's split-off cmd/agentosd survivors (passkeys, recovery; 18) | #6761 | queued (release; tier A; after #6761) |
-| IMG-seccomp-at-boot | IMG-seccomp-at-boot: every confined daemon on a hostcheck boot runs under seccomp (item 2 of #6836). Release. | 2026-11-29 hostcheck image boot | building (release; tier A) |
-| IMG-seccomp-at-boot-fu | IMG-seccomp-at-boot-fu: compare Seccomp_filters counts, and agentosd proves its own seccomp on STATUS every boot. | #6882, #6836 | queued (release; tier A) |
+| IMG-seccomp-at-boot-fu | IMG-seccomp-at-boot-fu: compare Seccomp_filters counts, and agentosd proves its own seccomp on STATUS every boot. | #6882, #6836 | building (release; tier A) |
 | VULN-wrapper-reads-ci | VULN-wrapper-reads-ci: CI re-runs tools/wrapper_reads.py read at the [wrapper] pins and diffs the committed listing. | — | queued (release; tier B) |
-| IMG-usermode-helper-pins | IMG-usermode-helper-pins: the image pins the kernel usermode-helper targets (modprobe, core_pattern and the rest), at build and at boot. | — | building (release; tier A) |
 | IMG-bpf-allowed-empty | IMG-bpf-allowed-empty: each BPF_ALLOWED root "+" step gets its own filtered root oneshot, so the allow list ends empty. | #6896 | building (release; tier A) |
 | CTL-prefix-valid-seed | CTL-prefix-valid-seed: Prefix's fuzz test seeds valid multi-byte strings. | #6898 | queued (release; tier A) |
-| IMG-usermode-helper-pins-fu | IMG-usermode-helper-pins-fu: L3 items on #6903 (nfs reason, TOMOYO, modprobe control, /sbin off the writable root, installed-kernel coverage). | #6903 | queued (release; tier A) |
-| IMG-boot-inputs-signed | IMG-boot-inputs-signed: every boot-time hardening input (the kernel command line first) is signed or measured into the seal, not on an unsigned ESP entry. | — | queued (release; tier A) |
-| UNLOCK-test-seams-struct | UNLOCK-test-seams-struct: agentos-unlock's test-only seams on config live in one struct, so parse can never set a test hook. Release; from #6820 potency review. | #6820 | queued (release; tier A) |
-| PRIVFILE-mode-allow | PRIVFILE-mode-allow: each WriteAtomicMode caller passing a mode other than 0600 needs a reviewed allow line. Release; from #6820 Security review. | #6820 | queued (release; tier A) |
+| IMG-usermode-helper-pins-fu | IMG-usermode-helper-pins-fu: L3 items on #6903 (nfs reason, TOMOYO, modprobe control, /sbin off the writable root, installed-kernel coverage). | #6903 | building (release; tier A) |
+| IMG-boot-inputs-signed | IMG-boot-inputs-signed: every boot-time hardening input (the kernel command line first) is signed or measured into the seal, not on an unsigned ESP entry. | — | building (release; tier A) |
+| UNLOCK-test-seams-struct | UNLOCK-test-seams-struct: agentos-unlock's test-only seams on config live in one struct, so parse can never set a test hook. Release; from #6820 potency review. | #6820 | building (release; tier A) |
+| PRIVFILE-mode-allow | PRIVFILE-mode-allow: each WriteAtomicMode caller passing a mode other than 0600 needs a reviewed allow line. Release; from #6820 Security review. | #6820 | building (release; tier A) |
 | MUT-kill-6679-sipline | MUT-kill-6679-sipline: kill or prove the 178 modem/sipline survivors on main that #6679's mutgate exposed. | #6679 | building (release; tier A) |
 | LOCALUI-setup-wrong-code-flake | LOCALUI-setup-wrong-code-flake: runSetupToHost submits a code it has checked is wrong, not the constant 000000. | #1241 | building (release; tier A) |
 | TEST-imapsmtp-dial-refused-flake | TEST-imapsmtp-dial-refused-flake: the refused-dial test uses a synthetic ECONNREFUSED, not a freed port. | — | building (fix; tier A) |
 | IMG-core-lockdown-integrity | IMG-core-lockdown-integrity: the core box boots with lockdown=integrity and checks /sys/kernel/security/lockdown at boot. | — | building (release; tier A) |
 | IMG-core-lockdown-integrity-fu | IMG-core-lockdown-integrity-fu: updates carry lockdown=integrity, the dropped-word proof is a required check, unsigned drivers fail at build. | #6922 | queued (release; tier A) |
 | IMG-root-units-bounded | IMG-root-units-bounded: every root-run agentOS binary is a measured trusted-core root with a bounded capability set. | #6924 | queued (release; tier A) |
-| TOOL-mutgate-append-scope | TOOL-mutgate-append-scope: mutgate widens an append-only run list from the first appended test, not from the first test that changes an existing one. Release; census 2026-11-30: 54 of 227 broker test packages widen. | #6918 | queued (release; tier A gate file) |
+| TOOL-mutgate-append-scope | TOOL-mutgate-append-scope: mutgate widens an append-only run list from the first appended test, not from the first test that changes an existing one. Release; census 2026-11-30: 54 of 227 broker test packages widen. | #6918 | building (release; tier A gate file) |
 | LOCALUI-wrong-code-sweep | LOCALUI-wrong-code-sweep: every "000000" wrong-code assertion on a random seed submits a checked-wrong code. | #6915 | queued (release; tier A) |
 | SIP-route-pin | SIP-route-pin: refuse a Record-Route naming a host other than the provider; correct SL15. | #6931 | building (release; tier A) |
 | LINT-sipline-key-wipe | LINT-sipline-key-wipe: lint that every sipline SRTP key slice is cleared after use. | #6931 | queued (release; tier B) |
@@ -495,6 +481,35 @@ The board follows the capability-kernel migration (D-139, [PLAN.md](PLAN.md) §3
 | IMG-machines-rootless-on | IMG-machines-rootless-on: machines run rootless: dedicated machine tree, descriptor-passed logs, shifted image ids, clerk peer check on the machine uid. Release. | #6827 | queued (release; tier A) |
 | TOOL-mutgate-dep-closure-migrate | TOOL-mutgate-dep-closure-migrate: write main's 230 dep entries again with their closure, then hold base-less `records` to it. Release. | #6847 | queued (release; tier C) |
 | ROUTE-late-error-owner-log | ROUTE-late-error-owner-log: agentos-egress's audit logs a served call's late provider error reason so the owner hears of quota or billing errors (release; from #6605) | ROUTE-late-error-owner-log | queued (release; tier A; from #6605) |
+| INBOX-dkim-aligned-first | INBOX-dkim-aligned-first: look up and evaluate From-aligned DKIM signatures before the others, within the same bounds (builder of #6961). Release. | #6422, #6940 | queued (release; tier A) |
+| IMG-dbus-need-1 | IMG-dbus-need-1: does the image need dbus-daemon at all? Remove it if not | — | building (release; tier A) |
+| IMG-no-bus-fu-1 | IMG-no-bus-fu-1: kernel takes the reboot-hold lock; fix UPD-10 and IMG-no-bus text | — | queued (release; tier A) |
+| TOOL-mutgate-read-state-survivors | TOOL-mutgate-read-state-survivors: kill or prove the two surviving mutants in #6950's state rule | #6950 | queued (release; tier C) |
+| IMG-boot-measured-digests | IMG-boot-measured-digests: the box approves a boot only when the initrd and kernel measured are the release's own (release item of #6908). | — | queued (release; tier A) |
+| KEY-9-spend-grown-fu | KEY-9-spend-grown-fu: a grown plan that is not held can be re-extended; Rederive re-derives model.reserved | #6978 | queued (release; tier A) |
+| SPEC-trusted-host-secure-boot | SPEC-trusted-host-secure-boot: HW-5a and STO-2 state that a trusted host requires Secure Boot on; SB-off PCs use unknown-host unlock | #6977 | queued (release; tier C) |
+| AGENTOSD-seccomp-self | AGENTOSD-seccomp-self: agentosd proves its own seccomp filters at start and shows them on STATUS (#6890 item 2). | #6990 | queued (release; tier A; lane claude2) |
+| IMG-systemd-version-gate | IMG-systemd-version-gate: mkosi.finalize fails the build, naming the cause, when systemd, libseccomp or the kernel series differs from the versions its models were read at (Lens on #6990). | #6990 | queued (release; tier A) |
+| CMD-test-seams-class | CMD-test-seams-class: every cmd/agentos-* main keeps its test-only func/interface/chan config fields in one testHooks struct, with the two class tests (Lens on #6993). | #6993 | queued (release; tier A) |
+| IMG-seccomp-effective-properties | IMG-seccomp-effective-properties: the boot check binds each listed unit's effective security properties, fails undeclared services, and covers units started after the check (Security on #6990). | #6990 | queued (release; tier A) |
+| PRIVFILE-mode-lint-class | PRIVFILE-mode-lint-class: a mode lint over every file-creating or mode-setting call in broker code, per-call allow lines, cgo files under their real name (Security on #6997). | #6997 | queued (release; tier A) |
+| TIM-1-interval-fu-g | TIM-1-interval-fu-g: an unloaded question's ask-by reads the monotonic clock alone. Release; from #7001. | #5751 | queued (release; tier A) |
+| TIM-1-interval-fu-h | TIM-1-interval-fu-h: question status and held reasons on wide readings; an aged question goes out on a day-wide unverified boot. Release; from #7001. | #5751 | queued (release; tier A) |
+| IMG-initrd-fatal-owner-message | IMG-initrd-fatal-owner-message: an initrd failure leaves a fixed reason the next boot or the recovery card tells the owner (Lens on #7008). | #7008 | queued (release; tier A) |
+| IMG-seccomp-auto-restart-wait | IMG-seccomp-auto-restart-wait: wait on auto-restart units inside the 5 s budget, keep failing failed units at once, match dead-before-auto-restart, NUL-separate cgroups (#6990 follow-up). | #6990 | queued (release; tier A) |
+| IMG-root-links-restore-pins | IMG-root-links-restore-pins: pin the restore unit's full text, fix the conf false-pass, assert the plant took, correct the ASSUMPTIONS and mkosi.conf text, decide the other top-level links (#7008 release items). | #7008 | queued (release; tier A) |
+| VULN-image-pr-delta | VULN-image-pr-delta: a PR's image-vulncheck fails only on findings it adds over main's scan; main's scheduled scan stays strict and files a VULN-debian row for a new no-fix CVE (decision-gated). | — | queued (release; tier A; later) |
+| PREMERGE-records-hold-scope | PREMERGE-records-hold-scope: needs-main-merge for a records-tool PR holds only on main changes its check reads differently (livelock on #6823). | #6716, #6823 | building (tier A) |
+| PREMERGE-records-secretless | PREMERGE-records-secretless: the records read (base's and head's mutgate) runs in a secretless job, so it cannot reach PREMERGE_APP_KEY (Security on #7014). | #7014, #6716 | building (tier A) |
+| PREMERGE-records-uid | PREMERGE-records-uid: the records read runs as a user without sudo, so it cannot reach the records job's runtime token and poison main's caches (#7015). | #7015 | queued (tier A) |
+| PREMERGE-records-hold-classes | PREMERGE-records-hold-classes: a CLASSES edit that only adds a class does not hold a PR as needs-main-merge; one that alters an existing class still does (#6877). | #7013 | queued (release; tier A) |
+| TOOL-mutgate-root-packages | TOOL-mutgate-root-packages: mutgate runs root-needing packages (broker/vm/overlay) as root so root-only mutants are killed, then drops the waivers #6837 added | #6837 | queued (release; tier C) |
+| CI-pin-fetch-exempt-sites | CI-pin-fetch-exempt-sites: FETCH_EXEMPT names exact download sites, not a per-file count; the curl-exit table test covers every CURL_TRANSPORT exit; unreferenced sha256 cache entries are pruned | #7025 | queued (release; tier C) |
+| E2E-boxe2e-card-refusal | E2E-boxe2e-card-refusal: card() reads /setup after confirm and reports the page's refusal line via where(page), not a 2-minute wait and 'enrollment did not take' | #6977 | queued (release; tier A) |
+| LOCALUI-unit-waits-for-port | LOCALUI-unit-waits-for-port: agentos-localui.service waits for its port (condition or device binding) instead of crash-looping on the hostcheck boot; not masked | #6990 | queued (fix; tier A) |
+| IMG-hostcheck-failclosed-unit-state | IMG-hostcheck-failclosed-unit-state: an unlisted unit with no process in start or reload fails the seccomp check; only dead or exited pass, for any unit | #6990 | queued (release; tier A) |
+| IMG-seccomp-isolate-window | IMG-seccomp-isolate-window: the seccomp check waits for agentosd to be running within its budget after an isolate, instead of failing on a core that has not restarted yet | #6990 | building (fix; tier A) |
+| CI-mutgate-stale-base | CI-mutgate-stale-base: mutgate's BASE is the checked-out merge's first parent, so a long-queued run does not count main's changes as the PR's. Release; from #6753. | #6753 | queued (release) |
 
 <!-- board: work-item issues that cannot render, listed by tools/board.py render --repo -->
 
@@ -528,16 +543,21 @@ issue #4954: body has no board-row block
 issue #4982: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #5709: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #5736: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
+issue #5751: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has ['building', 'escalated']
 issue #5756: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #5876: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6005: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6006: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
+issue #6769: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6842: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6850: a second issue for ENF-light-f4 (first is #6756)
 issue #6894: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6902: board-row block: 'section'
 issue #6905: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
-issue #6921: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
 issue #6944: board-row block: 'section'
 issue #6949: board-row block: 'section'
+issue #6964: board-row block: 'section'
+issue #6966: board-row block: 'section'
+issue #7007: needs exactly one state label of queued, building, in review, merged, escalated, dropped, has []
+issue #7022: body has no board-row block
 ```
